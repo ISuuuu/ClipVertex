@@ -22,7 +22,7 @@
 
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -414,11 +414,9 @@ fn run_accept_loop(
                 let current = active.fetch_add(1, Ordering::SeqCst) + 1;
                 if current > max_connections {
                     active.fetch_sub(1, Ordering::SeqCst);
-                    let mut stream = stream;
-                    let _ = write_http(
-                        &mut stream,
+                    reject_connection(
+                        stream,
                         "503 Service Unavailable",
-                        "text/plain; charset=utf-8",
                         b"503 Too Many Connections",
                     );
                     continue;
@@ -455,12 +453,7 @@ fn handle_client(mut stream: TcpStream, peer: SocketAddr, shared: &Shared) {
     let peer_key = peer.ip().to_string();
 
     if shared.limiter.is_blocked(&peer_key) {
-        let _ = write_http(
-            &mut stream,
-            "429 Too Many Requests",
-            "text/plain; charset=utf-8",
-            b"429 Rate Limited",
-        );
+        reject_connection(stream, "429 Too Many Requests", b"429 Rate Limited");
         return;
     }
 
@@ -868,6 +861,24 @@ fn write_http(
         stream.write_all(body)?;
     }
     stream.flush()
+}
+
+/// Writes an early rejection without leaving unread request bytes in the
+/// socket buffer. Closing a socket that still has unread data makes Windows
+/// send an RST, which can discard the response before the peer reads it.
+fn reject_connection(mut stream: TcpStream, status: &str, body: &[u8]) {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let _ = write_http(&mut stream, status, "text/plain; charset=utf-8", body);
+    let _ = stream.shutdown(Shutdown::Write);
+    let deadline = Instant::now() + Duration::from_millis(200);
+    let mut sink = [0u8; 512];
+    while Instant::now() < deadline {
+        match stream.read(&mut sink) {
+            Ok(0) => break,
+            Ok(_) => continue,
+            Err(_) => break,
+        }
+    }
 }
 
 /// Identifies supported image formats by magic bytes only.
