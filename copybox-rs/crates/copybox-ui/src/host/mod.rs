@@ -220,6 +220,7 @@ impl HostState {
         if !foreground.0.is_null() && foreground != self.hwnd {
             self.target_hwnd = foreground;
         }
+        self.clip_flow.set_paste_target(self.target_hwnd);
         self.memory_text = get_formatted_memory_usage();
         self.reload_all();
 
@@ -267,6 +268,9 @@ impl HostState {
         }
         self.sync_edge_timer();
         self.sync_hw_timer();
+        // Present the first frame immediately so the layered window never shows
+        // an empty/black popup before the asynchronous WM_PAINT arrives.
+        wnd_proc::paint(self);
         self.invalidate();
     }
 
@@ -523,6 +527,14 @@ impl HostState {
     pub(crate) fn apply_settings_change(&mut self) {
         let _theme = self.normalized_theme();
         self.lang = self.settings_mgr.settings.language.clone();
+
+        let flow_settings = self.settings_mgr.settings.clone();
+        self.clip_flow.set_settings(flow_settings.clone());
+        self.clip_flow.set_image_root(
+            std::path::PathBuf::from(&flow_settings.storage_directory).join("images"),
+        );
+        self.pool
+            .set_deduplicate_on_copy(flow_settings.deduplicate_on_copy);
 
         let scratchpad = self.settings_mgr.settings.scratchpad_content.clone();
         if self.scratchpad.text != scratchpad {

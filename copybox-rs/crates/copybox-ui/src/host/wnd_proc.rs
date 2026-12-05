@@ -661,7 +661,7 @@ fn open_tray_menu(host: &Rc<RefCell<HostState>>) {
         let state = &*guard;
         (
             state.lang.clone(),
-            state.clip_guard.is_paused(),
+            state.clip_flow.is_paused(),
             state.settings_mgr.settings.is_manual_dnd_mode,
             state.external_batch_active,
         )
@@ -671,6 +671,9 @@ fn open_tray_menu(host: &Rc<RefCell<HostState>>) {
         let Ok(mut guard) = host.try_borrow_mut() else {
             return;
         };
+        // A tracked popup menu runs its own message loop: mark the state as
+        // modal so `WM_ACTIVATE` cannot hide the window beneath the menu.
+        guard.in_modal = true;
         guard.tray.take()
     };
     let command = tray
@@ -682,6 +685,7 @@ fn open_tray_menu(host: &Rc<RefCell<HostState>>) {
             return;
         };
         guard.tray = tray;
+        guard.in_modal = false;
     }
 
     match command {
@@ -701,8 +705,8 @@ fn open_tray_menu(host: &Rc<RefCell<HostState>>) {
             let Ok(mut guard) = host.try_borrow_mut() else {
                 return;
             };
-            let paused = !guard.clip_guard.is_paused();
-            guard.clip_guard.set_paused(paused);
+            let paused = !guard.clip_flow.is_paused();
+            guard.clip_flow.set_paused(paused);
             guard.lan_flow.set_paused(paused);
             guard.invalidate();
         }
@@ -712,7 +716,7 @@ fn open_tray_menu(host: &Rc<RefCell<HostState>>) {
             };
             let enabled = !guard.settings_mgr.settings.is_manual_dnd_mode;
             guard.settings_mgr.settings.is_manual_dnd_mode = enabled;
-            guard.clip_guard.set_paused(enabled);
+            guard.clip_flow.set_paused(enabled);
             guard.apply_settings_change();
         }
         TRAY_CMD_CLEAR => commands::dispatch(host, UiCommand::ClearHistoryConfirm),

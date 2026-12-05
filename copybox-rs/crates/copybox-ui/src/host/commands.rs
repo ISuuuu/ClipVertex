@@ -160,7 +160,7 @@ pub(crate) fn copy_card(host: &Rc<RefCell<HostState>>, id: i64, plain: bool) {
         copy_item_to_clipboard(
             &item,
             &state.settings_mgr.settings,
-            &state.clip_guard,
+            state.clip_flow.guard(),
             None,
             plain,
         )
@@ -237,7 +237,7 @@ fn paste_item_direct(
         &item,
         target,
         &state.settings_mgr.settings,
-        &state.clip_guard,
+        state.clip_flow.guard(),
         input_values,
         plain,
         || {},
@@ -262,7 +262,7 @@ fn copy_card_snapshot(
         copy_item_to_clipboard(
             &item,
             &state.settings_mgr.settings,
-            &state.clip_guard,
+            state.clip_flow.guard(),
             None,
             plain,
         )
@@ -1058,7 +1058,7 @@ fn copy_multi_borrowed(state: &mut HostState, paste: bool) {
             &items,
             target,
             &state.settings_mgr.settings,
-            &state.clip_guard,
+            state.clip_flow.guard(),
             || {},
         );
         if ok {
@@ -1066,8 +1066,11 @@ fn copy_multi_borrowed(state: &mut HostState, paste: bool) {
         }
         return;
     }
-    let (ok, as_files) =
-        copy_multiple_items_to_clipboard(&items, &state.settings_mgr.settings, &state.clip_guard);
+    let (ok, as_files) = copy_multiple_items_to_clipboard(
+        &items,
+        &state.settings_mgr.settings,
+        state.clip_flow.guard(),
+    );
     if ok {
         play_copy_cue(&state.settings_mgr.settings);
         let lang = state.lang.clone();
@@ -1090,7 +1093,7 @@ fn paste_item_direct_borrowed(
         if copy_item_to_clipboard(
             &item,
             &state.settings_mgr.settings,
-            &state.clip_guard,
+            state.clip_flow.guard(),
             None,
             false,
         ) {
@@ -1103,7 +1106,7 @@ fn paste_item_direct_borrowed(
         &item,
         target,
         &state.settings_mgr.settings,
-        &state.clip_guard,
+        state.clip_flow.guard(),
         None,
         false,
         || {},
@@ -1220,7 +1223,7 @@ fn map_system_uri(uri: crate::contracts::SystemUri) -> copybox_win::sys_ctrl::Sy
 
 fn apply_patch(state: &mut HostState, patch: SettingPatch) {
     if let SettingPatch::ManualDnd(enabled) = &patch {
-        state.clip_guard.set_paused(*enabled);
+        state.clip_flow.set_paused(*enabled);
     }
     let settings = &mut state.settings_mgr.settings;
     match patch {

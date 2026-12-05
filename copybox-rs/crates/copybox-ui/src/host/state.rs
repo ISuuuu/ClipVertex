@@ -19,7 +19,6 @@ use copybox_core::database::DatabaseService;
 use copybox_core::models::{AppSettings, CustomTagItem, DbStats, ThemeKind, WindowMode};
 use copybox_core::settings::SettingsManager;
 use copybox_core::theme::normalize_window_opacity;
-use copybox_win::clipboard::ClipboardGuard;
 use copybox_win::tray::TrayIcon;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget;
@@ -243,7 +242,6 @@ pub struct HostState {
     // Services and child windows.
     pub pool: WorkerPool,
     pub clip_flow: ClipboardFlow,
-    pub clip_guard: ClipboardGuard,
     pub lan_flow: LanFlow,
     pub preview: PreviewWindow,
     pub pins: PinWindowManager,
@@ -290,7 +288,8 @@ impl HostState {
     pub fn try_new(config: HostRuntimeConfig, hwnd: HWND) -> Result<Self, String> {
         let mut settings_mgr = SettingsManager::load_with_root(config.settings_root.clone());
         settings_mgr.ensure_storage_directory_ready();
-        let db = DatabaseService::open(&config.database_root).map_err(|err| err.to_string())?;
+        let db =
+            Arc::new(DatabaseService::open(&config.database_root).map_err(|err| err.to_string())?);
         if let Err(err) = std::fs::create_dir_all(&config.image_root) {
             return Err(format!("create image dir failed: {err}"));
         }
@@ -299,11 +298,15 @@ impl HostState {
         let scratchpad = settings_mgr.settings.scratchpad_content.clone();
         let blacklist = settings_mgr.settings.custom_privacy_blacklist.clone();
 
+        let mut clip_flow = ClipboardFlow::new();
+        clip_flow.set_settings(settings_mgr.settings.clone());
+        clip_flow.set_image_root(config.image_root.clone());
+
         let mut state = Self {
             config,
             hwnd,
             settings_mgr,
-            db: Arc::new(db),
+            db: db.clone(),
             cards: Vec::new(),
             custom_tags: Vec::new(),
             stats: DbStats::default(),
@@ -351,9 +354,8 @@ impl HostState {
             lan_token: String::new(),
             ocr_backfill_progress: None,
             layout: FrameLayoutOutput::default(),
-            pool: WorkerPool::new(hwnd),
-            clip_flow: ClipboardFlow::new(),
-            clip_guard: ClipboardGuard::new(),
+            pool: WorkerPool::with_database(hwnd, db),
+            clip_flow,
             lan_flow: LanFlow::new(),
             preview: PreviewWindow::new(),
             pins: PinWindowManager::new(),
@@ -384,6 +386,9 @@ impl HostState {
             anim_generation: AtomicU64::new(0),
             slider_capture_lost: false,
         };
+        state
+            .pool
+            .set_deduplicate_on_copy(state.settings_mgr.settings.deduplicate_on_copy);
         state.reload_all();
         Ok(state)
     }

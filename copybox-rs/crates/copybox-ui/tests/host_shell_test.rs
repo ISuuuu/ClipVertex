@@ -14,6 +14,7 @@ use copybox_core::models::{now_iso_string, ClipboardItem, ItemType, ThemeKind};
 use copybox_ui::contracts::{FocusedField, SettingPatch, SidebarView, UiCommand};
 use copybox_ui::host::commands;
 use copybox_ui::host::state::{HostState, SETTINGS_SAVE_DEBOUNCE};
+use copybox_ui::host::types::{ClipboardCapturePayload, WorkerRequest, WorkerResponse};
 use copybox_ui::host::HostRuntimeConfig;
 use windows::Win32::Foundation::HWND;
 
@@ -184,4 +185,77 @@ fn command_dispatch_does_not_panic_or_hold_a_borrow() {
     assert!(state.settings_mgr.settings.window_opacity >= 0.15);
     assert!(state.card(item.id).is_none(), "card deleted");
     assert_eq!(state.selected_index, 0);
+}
+
+#[test]
+fn worker_pool_persists_and_updates_the_list() {
+    let mut state = build_state("persist");
+    let content = "persisted through the bounded worker pool";
+    let payload = ClipboardCapturePayload {
+        request_id: 7,
+        item_type: ItemType::Text,
+        content: content.to_string(),
+        image_path: None,
+        source_app: "UnitTest".to_string(),
+        source_process: "unit.exe".to_string(),
+        sha256: copybox_core::lan_crypto::sha256_hex(content.as_bytes()),
+        char_count: content.chars().count() as i64,
+        captured_at: now_iso_string(),
+        from_private_source: false,
+    };
+    assert!(
+        state
+            .pool
+            .submit(WorkerRequest::PersistClipboard { payload }),
+        "persist request accepted"
+    );
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut stored_id = None;
+    while std::time::Instant::now() < deadline {
+        for response in state.pool.drain_responses() {
+            match response {
+                WorkerResponse::ClipboardStored { item_id, .. } => stored_id = Some(item_id),
+                WorkerResponse::Failed { message, .. } => panic!("worker failed: {message}"),
+                _ => {}
+            }
+        }
+        if stored_id.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let item_id = stored_id.expect("ClipboardStored response");
+    assert!(state
+        .db
+        .get_item_by_id(item_id)
+        .expect("db lookup")
+        .is_some());
+    state.reload_all();
+    assert!(state
+        .cards
+        .iter()
+        .any(|card| card.id == item_id && card.content == content));
+}
+
+#[test]
+fn shutdown_sequences_are_idempotent_and_panic_free() {
+    let mut state = build_state("shutdown");
+    state.mark_settings_dirty();
+
+    // A missing image path must be rejected by the pin manager without panicking.
+    let _ = state
+        .pins
+        .spawn_image(std::path::Path::new("C:/nonexistent/copybox-pin.png"));
+
+    state.pool.shutdown();
+    state.pins.destroy_all();
+    state.preview.destroy();
+    state.lan_flow.stop();
+    state.flush_settings_now();
+
+    // Repeated teardown (the `Drop` impl runs it again) must be a no-op.
+    state.pool.shutdown();
+    state.flush_settings_now();
+    drop(state);
 }
