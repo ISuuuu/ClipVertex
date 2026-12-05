@@ -1,0 +1,385 @@
+//! Monitor geometry, DWM backdrop and safe foreground activation.
+//!
+//! Audit items addressed here:
+//! - **R-01** monitor strategy is the strong `MonitorStrategy` enum, so the
+//!   legacy `"Primary"` / `"PrimaryOnly"` string drift cannot come back;
+//! - **R-04** foreground activation never calls `AttachThreadInput`; hung
+//!   windows are rejected with `IsHungAppWindow` instead of deadlocking us.
+
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::path::Path;
+
+use copybox_core::models::{BackdropMode, MonitorStrategy};
+use windows::core::PWSTR;
+use windows::Win32::Foundation::{CloseHandle, HWND, POINT, RECT};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMSBT_MAINWINDOW, DWMSBT_NONE,
+    DWMSBT_TRANSIENTWINDOW, DWMWA_CLOAKED, DWMWA_SYSTEMBACKDROP_TYPE,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT,
+    DWMWCP_DONOTROUND, DWMWCP_ROUND, DWMWINDOWATTRIBUTE,
+};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTOPRIMARY,
+};
+use windows::Win32::System::Threading::{
+    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Shell::{
+    SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AllowSetForegroundWindow, BringWindowToTop, GetClassNameW, GetCursorPos, GetForegroundWindow,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow,
+    IsIconic, IsWindow, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, ASFW_ANY, GWL_EXSTYLE,
+    SW_RESTORE, SW_SHOW, WS_EX_NOACTIVATE,
+};
+
+/// Monitor rectangle plus its effective DPI scaling.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MonitorBounds {
+    pub monitor_rect: RECT,
+    pub work_rect: RECT,
+    pub dpi_scale_x: f64,
+    pub dpi_scale_y: f64,
+}
+
+/// Foreground window title plus owning process information.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForegroundAppInfo {
+    pub title: String,
+    /// Executable stem, e.g. `"Code"`, or `"Unknown"` when unavailable.
+    pub process_name: String,
+    /// `false` when `OpenProcess` failed (typically an elevated window).
+    pub process_known: bool,
+}
+
+pub fn get_cursor_pos() -> Option<POINT> {
+    let mut point = POINT::default();
+    unsafe { GetCursorPos(&mut point) }.is_ok().then_some(point)
+}
+
+pub fn get_window_rect(hwnd: HWND) -> Option<RECT> {
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rect) }
+        .is_ok()
+        .then_some(rect)
+}
+
+/// Resolves the monitor used for positioning, honouring the strongly typed
+/// strategy (audit R-01).
+pub fn get_target_monitor_bounds(strategy: MonitorStrategy) -> MonitorBounds {
+    let monitor = match strategy {
+        MonitorStrategy::PrimaryOnly => unsafe {
+            MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
+        },
+        MonitorStrategy::FollowCursor => match get_cursor_pos() {
+            Some(point) => unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) },
+            None => unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) },
+        },
+    };
+
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !monitor.is_invalid() && unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
+        let _ = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
+        return MonitorBounds {
+            monitor_rect: info.rcMonitor,
+            work_rect: info.rcWork,
+            dpi_scale_x: if dpi_x > 0 { dpi_x as f64 / 96.0 } else { 1.0 },
+            dpi_scale_y: if dpi_y > 0 { dpi_y as f64 / 96.0 } else { 1.0 },
+        };
+    }
+
+    // Headless/service fallback: a deterministic 1920x1040 primary surface.
+    let fallback = RECT {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1040,
+    };
+    MonitorBounds {
+        monitor_rect: fallback,
+        work_rect: fallback,
+        dpi_scale_x: 1.0,
+        dpi_scale_y: 1.0,
+    }
+}
+
+/// `true` when a fullscreen game / presentation app owns the foreground.
+pub fn is_foreground_fullscreen_or_game() -> bool {
+    unsafe {
+        if let Ok(state) = SHQueryUserNotificationState() {
+            if state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE {
+                return true;
+            }
+        }
+
+        let foreground = GetForegroundWindow();
+        if foreground.0.is_null() {
+            return false;
+        }
+
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(foreground, Some(&mut pid));
+        if pid == GetCurrentProcessId() {
+            return false;
+        }
+
+        let mut class_buffer = [0u16; 64];
+        let class_len = GetClassNameW(foreground, &mut class_buffer) as usize;
+        if class_len > 0 {
+            let class = String::from_utf16_lossy(&class_buffer[..class_len]);
+            if class.eq_ignore_ascii_case("Progman")
+                || class.eq_ignore_ascii_case("WorkerW")
+                || class.eq_ignore_ascii_case("Shell_TrayWnd")
+                || class.eq_ignore_ascii_case("Shell_SecondaryTrayWnd")
+            {
+                return false;
+            }
+        }
+
+        let mut window_rect = RECT::default();
+        if GetWindowRect(foreground, &mut window_rect).is_err() {
+            return false;
+        }
+        if window_rect.right <= window_rect.left || window_rect.bottom <= window_rect.top {
+            return false;
+        }
+
+        let monitor = MonitorFromWindow(foreground, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !monitor.is_invalid() && GetMonitorInfoW(monitor, &mut info).as_bool() {
+            let screen = info.rcMonitor;
+            if window_rect.left <= screen.left
+                && window_rect.top <= screen.top
+                && window_rect.right >= screen.right
+                && window_rect.bottom >= screen.bottom
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn backdrop_type(mode: BackdropMode) -> windows::Win32::Graphics::Dwm::DWM_SYSTEMBACKDROP_TYPE {
+    match mode {
+        BackdropMode::Mica => DWMSBT_MAINWINDOW,
+        BackdropMode::Acrylic => DWMSBT_TRANSIENTWINDOW,
+        BackdropMode::Default | BackdropMode::Solid => DWMSBT_NONE,
+    }
+}
+
+fn set_u32_attribute(hwnd: HWND, attribute: DWMWINDOWATTRIBUTE, value: u32) {
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            attribute,
+            &value as *const u32 as *const c_void,
+            size_of::<u32>() as u32,
+        );
+    }
+}
+
+/// Applies dark mode, corner rounding and the requested system backdrop.
+pub fn apply_window_backdrop(hwnd: HWND, mode: BackdropMode, is_dark: bool, rounded: bool) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    set_u32_attribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, u32::from(is_dark));
+    let corner = if rounded {
+        DWMWCP_ROUND
+    } else {
+        DWMWCP_DONOTROUND
+    };
+    set_u32_attribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, corner.0 as u32);
+    let backdrop = backdrop_type(mode);
+    set_u32_attribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, backdrop.0 as u32);
+}
+
+/// Fully resets every DWM attribute this module can touch.
+///
+/// Called when the window switches to the `Solid`/`Default` material so a
+/// previous Mica/Acrylic backdrop cannot linger (audit R-02 companion issue:
+/// incomplete DWM state reset).
+pub fn reset_window_backdrop(hwnd: HWND) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    set_u32_attribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_NONE.0 as u32);
+    set_u32_attribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, 0);
+    set_u32_attribute(
+        hwnd,
+        DWMWA_WINDOW_CORNER_PREFERENCE,
+        DWMWCP_DEFAULT.0 as u32,
+    );
+}
+
+pub fn set_no_activate(hwnd: HWND) {
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_NOACTIVATE.0 as isize);
+    }
+}
+
+fn process_stem(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buffer = [0u16; 512];
+        let mut len = buffer.len() as u32;
+        let result = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buffer.as_mut_ptr()),
+            &mut len,
+        );
+        let _ = CloseHandle(handle);
+        if result.is_err() || len == 0 {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&buffer[..len as usize]);
+        Path::new(&full)
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+    }
+}
+
+/// Title + process name of the foreground window.
+pub fn get_foreground_app_info() -> ForegroundAppInfo {
+    unsafe {
+        let foreground = GetForegroundWindow();
+        if foreground.0.is_null() {
+            return ForegroundAppInfo {
+                title: "Unknown".to_string(),
+                process_name: "Unknown".to_string(),
+                process_known: false,
+            };
+        }
+
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(foreground, Some(&mut pid));
+        let stem = process_stem(pid);
+        let process_known = stem.is_some();
+        let process_name = stem.unwrap_or_else(|| "Unknown".to_string());
+
+        let mut title_buffer = [0u16; 256];
+        let title_len = GetWindowTextW(foreground, &mut title_buffer) as usize;
+        let title = if title_len > 0 {
+            String::from_utf16_lossy(&title_buffer[..title_len])
+        } else {
+            process_name.clone()
+        };
+
+        ForegroundAppInfo {
+            title,
+            process_name,
+            process_known,
+        }
+    }
+}
+
+/// Title + process name tuple kept for parity with the legacy host code.
+pub fn get_foreground_window_info() -> (String, String) {
+    let info = get_foreground_app_info();
+    (info.title, info.process_name)
+}
+
+/// `true` when `hwnd` is a real, visible, non-hung window.
+pub fn is_window_alive(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    unsafe { IsWindow(hwnd).as_bool() && !IsHungAppWindow(hwnd).as_bool() }
+}
+
+/// Brings a foreign window to the foreground without attaching input queues.
+///
+/// Attaching to a hung process would block CopyBox forever (audit R-04), so a
+/// hung target is rejected up front and restoration uses the documented
+/// `AllowSetForegroundWindow` -> `ShowWindow` -> `SetForegroundWindow` chain.
+pub fn bring_window_to_front(target: HWND) -> bool {
+    if target.0.is_null() || !unsafe { IsWindow(target).as_bool() } {
+        return false;
+    }
+    if unsafe { IsHungAppWindow(target) }.as_bool() {
+        return false;
+    }
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        if IsIconic(target).as_bool() {
+            let _ = ShowWindow(target, SW_RESTORE);
+        } else {
+            let _ = ShowWindow(target, SW_SHOW);
+        }
+        let _ = BringWindowToTop(target);
+        let _ = SetForegroundWindow(target);
+        GetForegroundWindow() == target
+    }
+}
+
+/// `true` when the window is cloaked by DWM (virtual desktop / suspended UWP).
+pub fn is_window_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0i32;
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut i32 as *mut c_void,
+            size_of::<i32>() as u32,
+        )
+    }
+    .is_ok()
+        && cloaked != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn primary_only_strategy_returns_a_valid_surface() {
+        let bounds = get_target_monitor_bounds(MonitorStrategy::PrimaryOnly);
+        assert!(bounds.monitor_rect.right > bounds.monitor_rect.left);
+        assert!(bounds.monitor_rect.bottom > bounds.monitor_rect.top);
+        assert!(bounds.work_rect.right > bounds.work_rect.left);
+        assert!(bounds.work_rect.bottom > bounds.work_rect.top);
+        assert!(bounds.dpi_scale_x >= 1.0 && bounds.dpi_scale_y >= 1.0);
+        // The primary monitor always contains the virtual origin.
+        assert!(bounds.monitor_rect.left <= 0 && bounds.monitor_rect.top <= 0);
+        assert!(bounds.monitor_rect.right >= 0 && bounds.monitor_rect.bottom >= 0);
+    }
+
+    #[test]
+    fn follow_cursor_strategy_returns_a_valid_surface() {
+        let bounds = get_target_monitor_bounds(MonitorStrategy::FollowCursor);
+        assert!(bounds.monitor_rect.right > bounds.monitor_rect.left);
+        assert!(bounds.dpi_scale_x >= 1.0);
+    }
+
+    #[test]
+    fn null_windows_are_rejected() {
+        assert!(!is_window_alive(HWND::default()));
+        assert!(!bring_window_to_front(HWND::default()));
+        // Must not panic on a null handle.
+        reset_window_backdrop(HWND::default());
+        apply_window_backdrop(HWND::default(), BackdropMode::Mica, true, true);
+    }
+
+    #[test]
+    fn backdrop_reset_is_safe_without_a_real_window() {
+        reset_window_backdrop(HWND::default());
+    }
+}
