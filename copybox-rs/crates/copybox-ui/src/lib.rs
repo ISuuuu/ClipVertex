@@ -5,6 +5,7 @@
 
 pub mod contracts;
 pub mod gfx;
+pub mod host;
 pub mod views;
 
 pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
