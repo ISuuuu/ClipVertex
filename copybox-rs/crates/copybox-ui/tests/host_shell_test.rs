@@ -259,3 +259,29 @@ fn shutdown_sequences_are_idempotent_and_panic_free() {
     state.flush_settings_now();
     drop(state);
 }
+
+#[test]
+fn manual_dnd_pauses_clipboard_and_lan_together() {
+    let state = build_state("pause");
+    let host = Rc::new(RefCell::new(state));
+
+    commands::dispatch(
+        &host,
+        UiCommand::UpdateSetting(SettingPatch::ManualDnd(true)),
+    );
+    {
+        let state = host.borrow();
+        assert!(state.clip_flow.is_paused(), "clipboard monitor paused");
+        assert!(state.lan_flow.is_paused(), "LAN receiver paused");
+    }
+
+    commands::dispatch(
+        &host,
+        UiCommand::UpdateSetting(SettingPatch::ManualDnd(false)),
+    );
+    {
+        let state = host.borrow();
+        assert!(!state.clip_flow.is_paused());
+        assert!(!state.lan_flow.is_paused());
+    }
+}

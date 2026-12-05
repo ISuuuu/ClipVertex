@@ -706,8 +706,7 @@ fn open_tray_menu(host: &Rc<RefCell<HostState>>) {
                 return;
             };
             let paused = !guard.clip_flow.is_paused();
-            guard.clip_flow.set_paused(paused);
-            guard.lan_flow.set_paused(paused);
+            guard.apply_pause(paused);
             guard.invalidate();
         }
         TRAY_CMD_DND => {
@@ -716,7 +715,7 @@ fn open_tray_menu(host: &Rc<RefCell<HostState>>) {
             };
             let enabled = !guard.settings_mgr.settings.is_manual_dnd_mode;
             guard.settings_mgr.settings.is_manual_dnd_mode = enabled;
-            guard.clip_flow.set_paused(enabled);
+            guard.apply_pause(enabled);
             guard.apply_settings_change();
         }
         TRAY_CMD_CLEAR => commands::dispatch(host, UiCommand::ClearHistoryConfirm),
