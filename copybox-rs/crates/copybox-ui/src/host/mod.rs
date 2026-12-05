@@ -190,10 +190,21 @@ impl HostState {
         let settings = &self.settings_mgr.settings;
         let dark = !settings.theme_mode.is_light();
         apply_window_backdrop(self.hwnd, settings.backdrop_material, dark, true);
-        let alphas = compute_alphas(settings.backdrop_material.as_str(), settings.window_opacity);
-        unsafe {
-            let _ =
-                SetLayeredWindowAttributes(self.hwnd, COLORREF(0), alphas.canvas_alpha, LWA_ALPHA);
+        // Centered mode presents through UpdateLayeredWindow, which owns the
+        // per-pixel alpha. Calling SetLayeredWindowAttributes on the same window
+        // makes UpdateLayeredWindow fail with E_INVALIDARG, so only the sidebar
+        // (HWND render target) uses constant alpha.
+        if self.is_sidebar() {
+            let alphas =
+                compute_alphas(settings.backdrop_material.as_str(), settings.window_opacity);
+            unsafe {
+                let _ = SetLayeredWindowAttributes(
+                    self.hwnd,
+                    COLORREF(0),
+                    alphas.canvas_alpha,
+                    LWA_ALPHA,
+                );
+            }
         }
         unsafe {
             let _ = InvalidateRect(self.hwnd, None, false);

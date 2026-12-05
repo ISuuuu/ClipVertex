@@ -18,9 +18,9 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, AC_SRC_ALPHA,
-    AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC,
-    HGDIOBJ,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
+    AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
+    HBITMAP, HDC, HGDIOBJ,
 };
 use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
 
@@ -154,9 +154,10 @@ impl LayeredSurface {
                 SourceConstantAlpha: 255,
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
-            UpdateLayeredWindow(
+            let screen = GetDC(HWND::default());
+            let res = UpdateLayeredWindow(
                 hwnd,
-                HDC::default(),
+                screen,
                 None,
                 Some(&size),
                 self.hdc,
@@ -164,7 +165,9 @@ impl LayeredSurface {
                 COLORREF(0),
                 Some(&blend),
                 ULW_ALPHA,
-            )?;
+            );
+            ReleaseDC(HWND::default(), screen);
+            res?;
         }
         Ok(())
     }
