@@ -272,7 +272,14 @@ fn connection_limit_returns_503() {
     let mut slow = TcpStream::connect(("127.0.0.1", server.active_port)).expect("slow connect");
     slow.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n")
         .expect("partial write");
-    std::thread::sleep(Duration::from_millis(200));
+    let wait_started = Instant::now();
+    while server.active_connection_count() == 0 {
+        assert!(
+            wait_started.elapsed() < Duration::from_secs(2),
+            "slow connection was never accepted"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 
     let response = http_request(
         server.active_port,
