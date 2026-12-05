@@ -942,7 +942,7 @@ fn toggle_lan(state: &mut HostState) {
         let settings = &state.settings_mgr.settings;
         let config = LanFlowConfig {
             bind_ip: copybox_win::sys_ctrl::get_best_lan_ip(),
-            preferred_port: 0,
+            preferred_port: copybox_core::lan_sync::DEFAULT_HTTP_PORT,
             auto_mask: settings.auto_mask_sensitive_data,
             peer_pin: None,
             request_timeout_ms: 3_000,
@@ -952,6 +952,7 @@ fn toggle_lan(state: &mut HostState) {
             return;
         }
     }
+    state.lan_flow.set_paused(state.clip_flow.is_paused());
     state.sync_lan_view();
     state.overlay = crate::contracts::ActiveOverlay::LanSync;
     state.invalidate();
@@ -1223,7 +1224,7 @@ fn map_system_uri(uri: crate::contracts::SystemUri) -> copybox_win::sys_ctrl::Sy
 
 fn apply_patch(state: &mut HostState, patch: SettingPatch) {
     if let SettingPatch::ManualDnd(enabled) = &patch {
-        state.clip_flow.set_paused(*enabled);
+        state.apply_pause(*enabled);
     }
     let settings = &mut state.settings_mgr.settings;
     match patch {

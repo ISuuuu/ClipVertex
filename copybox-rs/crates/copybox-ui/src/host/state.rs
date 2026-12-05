@@ -297,6 +297,7 @@ impl HostState {
         let lang = settings_mgr.settings.language.clone();
         let scratchpad = settings_mgr.settings.scratchpad_content.clone();
         let blacklist = settings_mgr.settings.custom_privacy_blacklist.clone();
+        let paused_at_start = settings_mgr.settings.is_manual_dnd_mode;
 
         let mut clip_flow = ClipboardFlow::new();
         clip_flow.set_settings(settings_mgr.settings.clone());
@@ -389,6 +390,7 @@ impl HostState {
         state
             .pool
             .set_deduplicate_on_copy(state.settings_mgr.settings.deduplicate_on_copy);
+        state.apply_pause(paused_at_start);
         state.reload_all();
         Ok(state)
     }
@@ -594,6 +596,17 @@ impl HostState {
 
     pub fn anim_generation(&self) -> u64 {
         self.anim_generation.load(Ordering::SeqCst)
+    }
+
+    /// Single source of truth for "paused" (audit R-07).
+    ///
+    /// The clipboard monitor and the LAN receiver must never disagree: while
+    /// paused, a remote text event that slipped into `drain_events()` could
+    /// otherwise overwrite the local clipboard. Both services are updated
+    /// together here, and every pause toggle goes through this method.
+    pub fn apply_pause(&mut self, paused: bool) {
+        self.clip_flow.set_paused(paused);
+        self.lan_flow.set_paused(paused);
     }
 
     /// Applies a worker response to the UI state. Returns `true` when a repaint
