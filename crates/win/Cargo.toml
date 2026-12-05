@@ -1,0 +1,9 @@
+[package]
+name = "win"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+domain = { path = "../domain" }
+windows.workspace = true
+windows-core.workspace = true

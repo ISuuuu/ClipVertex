@@ -1,0 +1,308 @@
+//! Clipboard capture flow (Wave 2-B).
+//!
+//! Audit items addressed here:
+//! - **S-05** the three Windows privacy clipboard formats are honoured by
+//!   `win::clipboard::capture_clipboard` before anything is recorded;
+//! - **R-07** self-writes are suppressed by `GetClipboardSequenceNumber()` plus
+//!   the content SHA-256, not by a blind timeout window;
+//! - **R-11** the expensive part (database insert, OCR) is handed to the bounded
+//!   [`WorkerPool`]; the UI thread only reads the clipboard and writes the PNG
+//!   file, because the frozen `ClipboardCapturePayload` carries no pixel buffer.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use domain::models::{sha256_hex, AppSettings, ItemType};
+use win::clipboard::{
+    capture_clipboard, clipboard_sequence_number, privacy_blocks_capture, set_clipboard_text,
+    ClipboardCapture, ClipboardGuard, ClipboardPayload, ClipboardPrivacyFlags,
+};
+use win::paste::{record_foreground_window, simulate_ctrl_v};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::{IsWindow, SetForegroundWindow};
+
+use crate::host::types::{ClipboardCapturePayload, WorkerRequest};
+use crate::host::workers::WorkerPool;
+
+/// Delay before the synthetic `Ctrl+V` so the target window is foreground again.
+const PASTE_DELAY: Duration = Duration::from_millis(65);
+
+/// Owns the clipboard monitor state: guard, settings snapshot, image root.
+pub struct ClipboardFlow {
+    guard: ClipboardGuard,
+    settings: AppSettings,
+    image_root: Option<PathBuf>,
+    next_request_id: u64,
+    last_sequence: u32,
+    paste_target: Option<HWND>,
+}
+
+impl std::fmt::Debug for ClipboardFlow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClipboardFlow")
+            .field("paused", &self.guard.is_paused())
+            .field("image_root", &self.image_root)
+            .field("paste_target", &self.paste_target)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for ClipboardFlow {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ClipboardFlow {
+    pub fn new() -> Self {
+        Self {
+            guard: ClipboardGuard::new(),
+            settings: AppSettings::default(),
+            image_root: None,
+            next_request_id: 1,
+            last_sequence: 0,
+            paste_target: None,
+        }
+    }
+
+    /// Refreshes the settings snapshot used for the privacy blacklist and the
+    /// storage fallback. Call it from `apply_settings_change`.
+    pub fn set_settings(&mut self, settings: AppSettings) {
+        self.settings = settings;
+    }
+
+    pub fn settings(&self) -> &AppSettings {
+        &self.settings
+    }
+
+    /// Absolute `.../images` directory that receives captured PNG files.
+    pub fn set_image_root(&mut self, image_root: impl Into<PathBuf>) {
+        self.image_root = Some(image_root.into());
+    }
+
+    /// Shared guard so the host's own copy/paste helpers use the same
+    /// self-write suppression as the clipboard monitor.
+    pub fn guard(&self) -> &ClipboardGuard {
+        &self.guard
+    }
+
+    pub fn guard_mut(&mut self) -> &mut ClipboardGuard {
+        &mut self.guard
+    }
+
+    /// Window that receives the synthetic `Ctrl+V` for [`Self::paste_plain`].
+    pub fn set_paste_target(&mut self, target: HWND) {
+        self.paste_target = Some(target);
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.guard.set_paused(paused);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.guard.is_paused()
+    }
+
+    /// Called from `WM_CLIPBOARDUPDATE`; must filter privacy formats and
+    /// suppress self-write loops before queueing a persistence job.
+    pub fn on_clipboard_update(&mut self, pool: &WorkerPool) {
+        if self.guard.is_paused() {
+            return;
+        }
+        let sequence = clipboard_sequence_number();
+        // The same clipboard revision must not be captured twice (our own write
+        // already bumped the sequence while we were on the stack).
+        if sequence != 0 && sequence == self.last_sequence {
+            return;
+        }
+        self.last_sequence = sequence;
+        if let Some(payload) = self.poll_and_capture() {
+            pool.submit(WorkerRequest::PersistClipboard { payload });
+        }
+    }
+
+    /// Reads the clipboard once and builds an owned payload for the worker.
+    /// Returns `None` for a paused monitor, a privacy-blocked payload, a
+    /// blacklisted source process or a self-write loop.
+    pub fn poll_and_capture(&mut self) -> Option<ClipboardCapturePayload> {
+        if self.guard.is_paused() {
+            return None;
+        }
+        let capture = capture_clipboard(&self.settings, &self.guard)?;
+        self.last_sequence = clipboard_sequence_number();
+        self.build_payload(capture)
+    }
+
+    fn build_payload(&mut self, capture: ClipboardCapture) -> Option<ClipboardCapturePayload> {
+        let request_id = self.next_request_id;
+        let from_private_source = capture.force_mask || !capture.source_process_known;
+
+        let (item_type, content, image_path, sha256, char_count) = match capture.payload {
+            ClipboardPayload::Text {
+                text,
+                is_code,
+                sha256,
+            } => {
+                let item_type = if is_code {
+                    ItemType::Code
+                } else {
+                    ItemType::Text
+                };
+                let char_count = text.chars().count() as i64;
+                (item_type, text, None, sha256, char_count)
+            }
+            ClipboardPayload::Image { png, sha256, .. } => {
+                let (relative, full) = self.persist_png(&png, &sha256)?;
+                (
+                    ItemType::Image,
+                    relative,
+                    Some(full),
+                    sha256,
+                    png.len() as i64,
+                )
+            }
+            ClipboardPayload::Files { paths, sha256 } => {
+                let content = paths.join("\r\n");
+                let char_count = content.chars().count() as i64;
+                (ItemType::File, content, None, sha256, char_count)
+            }
+        };
+
+        self.next_request_id = self.next_request_id.wrapping_add(1);
+        Some(ClipboardCapturePayload {
+            request_id,
+            item_type,
+            content,
+            image_path,
+            source_app: capture.source_app,
+            source_process: capture.source_process,
+            sha256,
+            char_count,
+            captured_at: domain::models::now_iso_string(),
+            from_private_source,
+        })
+    }
+
+    /// Writes `<images>/<sha>.png` if needed and returns `(content, full_path)`.
+    fn persist_png(&self, png: &[u8], sha256: &str) -> Option<(String, PathBuf)> {
+        let image_root = self.resolved_image_root()?;
+        std::fs::create_dir_all(&image_root).ok()?;
+        let file_name = format!("{sha256}.png");
+        let full_path = image_root.join(&file_name);
+        if !full_path.is_file() {
+            std::fs::write(&full_path, png).ok()?;
+        }
+        Some((format!("images/{file_name}"), full_path))
+    }
+
+    fn resolved_image_root(&self) -> Option<PathBuf> {
+        if let Some(root) = &self.image_root {
+            return Some(root.clone());
+        }
+        let configured = self.settings.storage_directory.trim();
+        if configured.is_empty() {
+            None
+        } else {
+            Some(Path::new(configured).join("images"))
+        }
+    }
+
+    /// Puts plain text on the clipboard and records the expected self-write.
+    pub fn copy_text(&mut self, text: &str) -> bool {
+        if !set_clipboard_text(text) {
+            return false;
+        }
+        let hash = sha256_hex(text.as_bytes());
+        self.guard.expect_self_write(&hash);
+        self.last_sequence = clipboard_sequence_number();
+        true
+    }
+
+    /// Copies `text` and pastes it into the recorded target window.
+    pub fn paste_plain(&mut self, text: &str) -> bool {
+        let target = self.paste_target.unwrap_or_else(record_foreground_window);
+        if target.0.is_null() || !unsafe { IsWindow(target).as_bool() } {
+            return false;
+        }
+        if !self.copy_text(text) {
+            return false;
+        }
+        unsafe {
+            let _ = SetForegroundWindow(target);
+        }
+        std::thread::spawn(move || {
+            std::thread::sleep(PASTE_DELAY);
+            simulate_ctrl_v();
+        });
+        true
+    }
+
+    pub fn shutdown(&mut self) {
+        self.guard.clear();
+        self.paste_target = None;
+    }
+}
+
+/// Pure privacy gate kept next to the flow so the decision is unit-testable
+/// without a live clipboard. Mirrors `win::clipboard` policy and adds
+/// the pause and self-write dimensions owned by the host.
+pub fn capture_allowed(
+    paused: bool,
+    privacy: ClipboardPrivacyFlags,
+    source_blacklisted: bool,
+    self_write: bool,
+) -> bool {
+    !paused
+        && !source_blacklisted
+        && !self_write
+        && !privacy_blocks_capture(
+            privacy.excluded_from_monitoring,
+            privacy.can_include_in_history,
+            privacy.can_upload_to_cloud,
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn privacy_flags_block_capture() {
+        assert!(!capture_allowed(
+            false,
+            ClipboardPrivacyFlags {
+                excluded_from_monitoring: Some(true),
+                ..Default::default()
+            },
+            false,
+            false,
+        ));
+        assert!(!capture_allowed(
+            false,
+            ClipboardPrivacyFlags {
+                can_include_in_history: Some(false),
+                ..Default::default()
+            },
+            false,
+            false,
+        ));
+        assert!(!capture_allowed(
+            false,
+            ClipboardPrivacyFlags {
+                can_upload_to_cloud: Some(false),
+                ..Default::default()
+            },
+            false,
+            false,
+        ));
+    }
+
+    #[test]
+    fn pause_blacklist_and_self_write_all_block_capture() {
+        let clean = ClipboardPrivacyFlags::default();
+        assert!(capture_allowed(false, clean, false, false));
+        assert!(!capture_allowed(true, clean, false, false));
+        assert!(!capture_allowed(false, clean, true, false));
+        assert!(!capture_allowed(false, clean, false, true));
+    }
+}

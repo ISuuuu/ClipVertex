@@ -1,0 +1,11 @@
+[package]
+name = "ui"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+domain = { path = "../domain" }
+win = { path = "../win" }
+chrono.workspace = true
+windows.workspace = true
+windows-core.workspace = true

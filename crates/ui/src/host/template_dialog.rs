@@ -1,0 +1,622 @@
+//! Template input dialog (Wave 2-C).
+//!
+//! Audit items addressed here:
+//!
+//! - **M-01** the dialog state lives in an `Rc<RefCell<TemplateState>>` stored
+//!   in `GWLP_USERDATA` and is only touched through `try_borrow_mut()`. The
+//!   window-drag branch releases the borrow before calling
+//!   `WM_NCLBUTTONDOWN`, so the nested move loop cannot alias the state;
+//! - **R-10** `WM_CLOSE` (i.e. `Alt+F4`) and `WM_DESTROY` always terminate the
+//!   local modal loop as a *cancel* instead of leaving the UI thread pumping
+//!   forever;
+//! - **R-13** the visible field limit (the frozen painter draws at most
+//!   [`MAX_VISIBLE_FIELDS`]) is shared with the `Tab` order and the click hit
+//!   test, so focus can never land on an invisible field.
+//!
+//! Painting is delegated to the frozen [`crate::views::template_paint`].
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Once;
+
+use domain::macros::TemplateInputPrompt;
+use domain::models::{BackdropMode, MonitorStrategy, ThemeKind};
+use domain::theme::{get_spec, PaletteSpec};
+use win::window_fx::{apply_window_backdrop, get_target_monitor_bounds};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
+use windows::Win32::Graphics::Direct2D::{ID2D1HwndRenderTarget, ID2D1RenderTarget};
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetFocus, VK_BACK, VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE,
+    VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_V,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
+    GetWindowLongPtrW, LoadCursorW, RegisterClassW, SendMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
+    HTCAPTION, IDC_ARROW, MSG, SW_SHOW, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_IME_STARTCOMPOSITION,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT, WM_SIZE,
+    WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+
+use crate::contracts::{RectF, TextBufferView};
+use crate::gfx::{Canvas, GfxContext, ThumbCache};
+use crate::host::types::TemplateDialogResult;
+use crate::views::template_paint::paint_template_dialog;
+use crate::views::text_input::position_ime_window;
+
+static DIALOG_CLASS: Once = Once::new();
+const DIALOG_CLASS_NAME: PCWSTR = w!("ClipVertexTemplateInputDialog");
+
+/// Fields the frozen painter renders; focus order is restricted to these.
+const MAX_VISIBLE_FIELDS: usize = 7;
+
+const DIALOG_DIP_W: f32 = 380.0;
+/// Title bar + button row; each visible field adds one label and one input row.
+const DIALOG_CHROME_DIP_H: f32 = 108.0;
+const FIELD_ROW_DIP_H: f32 = 58.0;
+
+/// Single-line editable text buffer (character-indexed cursor).
+#[derive(Debug, Clone, Default)]
+struct TextBuffer {
+    text: String,
+    cursor: usize,
+}
+
+impl TextBuffer {
+    fn new(initial: &str) -> Self {
+        Self {
+            text: initial.to_string(),
+            cursor: initial.chars().count(),
+        }
+    }
+
+    fn byte_index(&self, char_index: usize) -> usize {
+        self.text
+            .char_indices()
+            .nth(char_index)
+            .map(|(byte, _)| byte)
+            .unwrap_or(self.text.len())
+    }
+
+    fn insert_char(&mut self, ch: char) {
+        if ch.is_control() {
+            return;
+        }
+        let at = self.byte_index(self.cursor);
+        self.text.insert(at, ch);
+        self.cursor += 1;
+    }
+
+    fn insert_str(&mut self, value: &str) {
+        let at = self.byte_index(self.cursor);
+        self.text.insert_str(at, value);
+        self.cursor += value.chars().count();
+    }
+
+    fn backspace(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let start = self.byte_index(self.cursor - 1);
+        let end = self.byte_index(self.cursor);
+        self.text.replace_range(start..end, "");
+        self.cursor -= 1;
+    }
+
+    fn delete(&mut self) {
+        if self.cursor >= self.text.chars().count() {
+            return;
+        }
+        let start = self.byte_index(self.cursor);
+        let end = self.byte_index(self.cursor + 1);
+        self.text.replace_range(start..end, "");
+    }
+
+    fn move_left(&mut self) {
+        if self.cursor > 0 {
+            self.cursor -= 1;
+        }
+    }
+
+    fn move_right(&mut self) {
+        if self.cursor < self.text.chars().count() {
+            self.cursor += 1;
+        }
+    }
+
+    fn move_home(&mut self) {
+        self.cursor = 0;
+    }
+
+    fn move_end(&mut self) {
+        self.cursor = self.text.chars().count();
+    }
+
+    fn view(&self) -> TextBufferView<'_> {
+        TextBufferView {
+            text: &self.text,
+            cursor: self.cursor,
+        }
+    }
+}
+
+struct TemplateState {
+    gfx: GfxContext,
+    rt: Option<ID2D1HwndRenderTarget>,
+    spec: PaletteSpec,
+    lang: String,
+    prompts: Vec<TemplateInputPrompt>,
+    fields: Vec<TextBuffer>,
+    focused_idx: usize,
+    field_rects: Vec<RectF>,
+    ok_rect: RectF,
+    cancel_rect: RectF,
+    header_rect: RectF,
+    hover_pt: Option<(f32, f32)>,
+    caret_anchor: (f32, f32),
+    dpi_scale: f32,
+    done: bool,
+    confirmed: bool,
+}
+
+impl TemplateState {
+    fn visible_fields(&self) -> usize {
+        self.prompts.len().min(MAX_VISIBLE_FIELDS)
+    }
+
+    fn cycle_focus(&mut self, backwards: bool) {
+        let visible = self.visible_fields();
+        if visible == 0 {
+            self.focused_idx = 0;
+            return;
+        }
+        self.focused_idx = if backwards {
+            (self.focused_idx + visible - 1) % visible
+        } else {
+            (self.focused_idx + 1) % visible
+        };
+    }
+
+    fn field_at(&self, x: f32, y: f32) -> Option<usize> {
+        (0..self.visible_fields()).find(|index| {
+            self.field_rects
+                .get(*index)
+                .is_some_and(|rect| rect.contains(x, y))
+        })
+    }
+
+    fn finish(&mut self, confirmed: bool) {
+        self.confirmed = confirmed;
+        self.done = true;
+    }
+
+    fn values(&self) -> HashMap<String, String> {
+        self.prompts
+            .iter()
+            .zip(self.fields.iter())
+            .map(|(prompt, field)| (prompt.key.clone(), field.text.clone()))
+            .collect()
+    }
+}
+
+/// Shows the modal input dialog for `{{input:Field=Default}}` prompts.
+pub fn show_template_dialog(
+    prompts: &[TemplateInputPrompt],
+    theme: ThemeKind,
+    lang: &str,
+) -> TemplateDialogResult {
+    if prompts.is_empty() {
+        // Nothing to ask for: behave like the reference "accepted empty" path.
+        return TemplateDialogResult {
+            confirmed: true,
+            values: HashMap::new(),
+        };
+    }
+    show_dialog(prompts, theme, lang).unwrap_or_else(TemplateDialogResult::cancelled)
+}
+
+fn show_dialog(
+    prompts: &[TemplateInputPrompt],
+    theme: ThemeKind,
+    lang: &str,
+) -> Option<TemplateDialogResult> {
+    let gfx = GfxContext::new().ok()?;
+    let spec = get_spec(theme.as_str());
+
+    unsafe {
+        let instance = GetModuleHandleW(None).ok()?;
+        DIALOG_CLASS.call_once(|| {
+            let class = WNDCLASSW {
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(dialog_wnd_proc),
+                hInstance: instance.into(),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                lpszClassName: DIALOG_CLASS_NAME,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&class);
+        });
+
+        let bounds = get_target_monitor_bounds(MonitorStrategy::FollowCursor);
+        let dpi_scale = (bounds.dpi_scale_x.max(1.0)) as f32;
+        let visible_fields = prompts.len().min(MAX_VISIBLE_FIELDS);
+        let dip_w = DIALOG_DIP_W;
+        let dip_h = DIALOG_CHROME_DIP_H + visible_fields as f32 * FIELD_ROW_DIP_H;
+        let px_w = (dip_w * dpi_scale).round() as i32;
+        let px_h = (dip_h * dpi_scale).round() as i32;
+        let window_x =
+            bounds.work_rect.left + ((bounds.work_rect.right - bounds.work_rect.left) - px_w) / 2;
+        let window_y =
+            bounds.work_rect.top + ((bounds.work_rect.bottom - bounds.work_rect.top) - px_h) / 2;
+
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            DIALOG_CLASS_NAME,
+            w!("ClipVertex Template Input"),
+            WS_POPUP,
+            window_x,
+            window_y,
+            px_w,
+            px_h,
+            None,
+            None,
+            instance,
+            None,
+        )
+        .ok()?;
+
+        apply_window_backdrop(hwnd, BackdropMode::Default, !spec.is_light, true);
+        let rt = gfx
+            .create_hwnd_target(hwnd, px_w as u32, px_h as u32, 96.0 * dpi_scale)
+            .ok();
+
+        let fields: Vec<TextBuffer> = prompts
+            .iter()
+            .map(|prompt| TextBuffer::new(&prompt.default_value))
+            .collect();
+
+        let state = Rc::new(RefCell::new(TemplateState {
+            gfx,
+            rt,
+            spec,
+            lang: lang.to_string(),
+            prompts: prompts.to_vec(),
+            fields,
+            focused_idx: 0,
+            field_rects: vec![RectF::default(); prompts.len()],
+            ok_rect: RectF::default(),
+            cancel_rect: RectF::default(),
+            header_rect: RectF::new(0.0, 0.0, dip_w, 40.0),
+            hover_pt: None,
+            caret_anchor: (24.0, 82.0),
+            dpi_scale,
+            done: false,
+            confirmed: false,
+        }));
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, Rc::into_raw(state.clone()) as isize);
+
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(hwnd);
+        let _ = InvalidateRect(hwnd, None, false);
+
+        // Local modal loop. `GetMessageW` is compared to 0 so a `-1` error or a
+        // posted `WM_QUIT` can never keep the thread spinning on stale input.
+        let mut message = MSG::default();
+        loop {
+            let finished = state.try_borrow().map(|st| st.done).unwrap_or(true);
+            if finished {
+                break;
+            }
+            let result = GetMessageW(&mut message, None, 0, 0);
+            if result.0 <= 0 {
+                break;
+            }
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+
+        let result = match state.try_borrow() {
+            Ok(st) => TemplateDialogResult {
+                confirmed: st.confirmed,
+                values: st.values(),
+            },
+            Err(_) => TemplateDialogResult::cancelled(),
+        };
+
+        let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<TemplateState>;
+        if !raw.is_null() {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            drop(Rc::from_raw(raw));
+        }
+        let _ = DestroyWindow(hwnd);
+        Some(result)
+    }
+}
+
+/// Clones the shared dialog state out of `GWLP_USERDATA`.
+unsafe fn dialog_state(hwnd: HWND) -> Option<Rc<RefCell<TemplateState>>> {
+    let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<TemplateState>;
+    if raw.is_null() {
+        return None;
+    }
+    let borrowed = Rc::from_raw(raw);
+    let cloned = Rc::clone(&borrowed);
+    std::mem::forget(borrowed);
+    Some(cloned)
+}
+
+fn dip_point(lparam: LPARAM, dpi_scale: f32) -> (f32, f32) {
+    let x = (lparam.0 & 0xFFFF) as i16 as f32 / dpi_scale;
+    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / dpi_scale;
+    (x, y)
+}
+
+/// What a left click resolved to, decided while holding the borrow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClickAction {
+    None,
+    Confirm,
+    Cancel,
+    Focus(usize),
+    Drag,
+}
+
+unsafe extern "system" fn dialog_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let _ = BeginPaint(hwnd, &mut ps);
+            if let Some(state) = dialog_state(hwnd) {
+                if let Ok(mut st) = state.try_borrow_mut() {
+                    paint_dialog(hwnd, &mut st);
+                }
+            }
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        WM_SIZE => {
+            if let Some(state) = dialog_state(hwnd) {
+                if let Ok(st) = state.try_borrow() {
+                    let mut rect = RECT::default();
+                    if GetClientRect(hwnd, &mut rect).is_ok() {
+                        if let Some(target) = st.rt.as_ref() {
+                            let width = (rect.right - rect.left).max(1) as u32;
+                            let height = (rect.bottom - rect.top).max(1) as u32;
+                            let _ = target.Resize(&D2D_SIZE_U { width, height });
+                        }
+                    }
+                }
+            }
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            if let Some(state) = dialog_state(hwnd) {
+                if let Ok(mut st) = state.try_borrow_mut() {
+                    st.hover_pt = Some(dip_point(lparam, st.dpi_scale));
+                }
+            }
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let action = match dialog_state(hwnd) {
+                Some(state) => match state.try_borrow() {
+                    Ok(st) => {
+                        let (px, py) = dip_point(lparam, st.dpi_scale);
+                        if st.ok_rect.contains(px, py) {
+                            ClickAction::Confirm
+                        } else if st.cancel_rect.contains(px, py) {
+                            ClickAction::Cancel
+                        } else if let Some(index) = st.field_at(px, py) {
+                            ClickAction::Focus(index)
+                        } else if st.header_rect.contains(px, py) {
+                            ClickAction::Drag
+                        } else {
+                            ClickAction::None
+                        }
+                    }
+                    Err(_) => ClickAction::None,
+                },
+                None => ClickAction::None,
+            };
+            match action {
+                ClickAction::Confirm | ClickAction::Cancel => {
+                    let confirmed = matches!(action, ClickAction::Confirm);
+                    if let Some(state) = dialog_state(hwnd) {
+                        if let Ok(mut st) = state.try_borrow_mut() {
+                            st.finish(confirmed);
+                        }
+                    }
+                }
+                ClickAction::Focus(index) => {
+                    if let Some(state) = dialog_state(hwnd) {
+                        if let Ok(mut st) = state.try_borrow_mut() {
+                            st.focused_idx = index;
+                        }
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                ClickAction::Drag => {
+                    // Borrow released above: the system drag may re-enter freely.
+                    let _ = ReleaseCapture();
+                    let _ = SendMessageW(
+                        hwnd,
+                        WM_NCLBUTTONDOWN,
+                        WPARAM(HTCAPTION as usize),
+                        LPARAM(0),
+                    );
+                }
+                ClickAction::None => {}
+            }
+            LRESULT(0)
+        }
+        WM_IME_STARTCOMPOSITION => {
+            if let Some(state) = dialog_state(hwnd) {
+                if let Ok(st) = state.try_borrow() {
+                    position_ime_window(hwnd, st.caret_anchor.0, st.caret_anchor.1, st.dpi_scale);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_KEYDOWN => {
+            let mut needs_paint = false;
+            if let Some(state) = dialog_state(hwnd) {
+                if let Ok(mut st) = state.try_borrow_mut() {
+                    needs_paint = handle_key_down(&mut st, wparam);
+                }
+            }
+            if needs_paint {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            if let Some(state) = dialog_state(hwnd) {
+                if let Ok(mut st) = state.try_borrow_mut() {
+                    let focused = st.focused_idx;
+                    if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                        if !ch.is_control() {
+                            if let Some(field) = st.fields.get_mut(focused) {
+                                field.insert_char(ch);
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            // Alt+F4 / system close: cancel and leave the modal loop. The outer
+            // function destroys the window once no borrow is outstanding.
+            if let Some(state) = dialog_state(hwnd) {
+                if let Ok(mut st) = state.try_borrow_mut() {
+                    st.finish(false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            if let Some(state) = dialog_state(hwnd) {
+                if let Ok(mut st) = state.try_borrow_mut() {
+                    if !st.done {
+                        st.finish(false);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_NCDESTROY => {
+            let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<TemplateState>;
+            if !raw.is_null() {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                drop(Rc::from_raw(raw));
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// Applies one `WM_KEYDOWN`; returns whether the dialog needs a repaint.
+fn handle_key_down(st: &mut TemplateState, wparam: WPARAM) -> bool {
+    let vk = wparam.0 as u16;
+    let ctrl = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
+    let shift = unsafe { (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 };
+
+    if vk == VK_ESCAPE.0 {
+        st.finish(false);
+        return false;
+    }
+    if vk == VK_RETURN.0 {
+        st.finish(true);
+        return false;
+    }
+    if vk == VK_TAB.0 {
+        st.cycle_focus(shift);
+        return true;
+    }
+    if ctrl && vk == VK_V.0 {
+        if let Some(clip) = win::clipboard::get_clipboard_text() {
+            let single = clip.replace(['\r', '\n'], " ");
+            let focused = st.focused_idx;
+            if let Some(field) = st.fields.get_mut(focused) {
+                field.insert_str(&single);
+            }
+        }
+        return true;
+    }
+
+    let focused = st.focused_idx;
+    let Some(field) = st.fields.get_mut(focused) else {
+        return false;
+    };
+    if vk == VK_BACK.0 {
+        field.backspace();
+    } else if vk == VK_DELETE.0 {
+        field.delete();
+    } else if vk == VK_LEFT.0 {
+        field.move_left();
+    } else if vk == VK_RIGHT.0 {
+        field.move_right();
+    } else if vk == VK_HOME.0 {
+        field.move_home();
+    } else if vk == VK_END.0 {
+        field.move_end();
+    }
+    true
+}
+
+unsafe fn paint_dialog(hwnd: HWND, st: &mut TemplateState) {
+    let mut rect = RECT::default();
+    if GetClientRect(hwnd, &mut rect).is_err() {
+        return;
+    }
+    let dip_w = (rect.right - rect.left) as f32 / st.dpi_scale;
+    let dip_h = (rect.bottom - rect.top) as f32 / st.dpi_scale;
+
+    let (layout, lost_device) = {
+        let Some(target) = st.rt.as_ref() else {
+            return;
+        };
+        target.BeginDraw();
+        let layout = {
+            let mut thumbs = ThumbCache::new();
+            let base: &ID2D1RenderTarget = target;
+            let canvas = Canvas::new(&st.gfx, base, &mut thumbs);
+            let views: Vec<TextBufferView<'_>> = st.fields.iter().map(TextBuffer::view).collect();
+            paint_template_dialog(
+                &canvas,
+                &st.spec,
+                &st.lang,
+                &st.prompts,
+                &views,
+                st.focused_idx,
+                st.hover_pt,
+                dip_w,
+                dip_h,
+            )
+        };
+        (layout, target.EndDraw(None, None).is_err())
+    };
+
+    st.field_rects = layout.field_rects;
+    st.cancel_rect = layout.cancel_rect;
+    st.ok_rect = layout.ok_rect;
+    st.caret_anchor = layout.caret_anchor;
+    if lost_device {
+        st.rt = None;
+    }
+}

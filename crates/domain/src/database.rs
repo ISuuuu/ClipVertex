@@ -1,0 +1,1078 @@
+//! Transactional SQLite persistence for clipboard history.
+//!
+//! Hardening goals (audit R-05 / S-02):
+//! * every mutex access tolerates poisoning — no `.lock().unwrap()` anywhere;
+//! * WAL journal + explicit checkpoint helper for safe storage migration;
+//! * `LIKE` search escapes `%`, `_`, `\` and uses `ESCAPE '\'`;
+//! * image paths are restricted to `images/<safe_name>` (no absolute paths,
+//!   no `..`, no nested components);
+//! * a `AppMeta(seeded)` marker prevents demo cards from resurrecting after the
+//!   user clears history;
+//! * backup merging runs in one transaction and only accepts whitelisted
+//!   [`ItemType`] values;
+//! * `ocr_status` prevents endless OCR retries on empty images;
+//! * orphan image GC is split out (`collect_orphan_image_paths`) so card
+//!   deletion never scans the disk while holding the DB lock.
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, SystemTime};
+
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
+use uuid::Uuid;
+
+use crate::error::CoreResult;
+use crate::models::{
+    now_iso_string, CategoryFilter, ClipboardItem, CustomTagItem, DbStats, ItemType, OcrStatus,
+};
+
+const ITEM_COLUMNS: &str =
+    "Id, ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, \
+     CharCount, Sha256, CustomTag, OcrText, OcrStatus";
+
+const ORPHAN_FILE_MIN_AGE: Duration = Duration::from_secs(15);
+
+/// Result of merging an imported backup package.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MergeResult {
+    pub tags_added: usize,
+    pub items_added: usize,
+}
+
+pub struct DatabaseService {
+    inner: Mutex<DbInner>,
+}
+
+struct DbInner {
+    storage_dir: PathBuf,
+    db_path: PathBuf,
+    conn: Connection,
+}
+
+impl DatabaseService {
+    pub fn open(storage_dir: impl AsRef<Path>) -> CoreResult<Self> {
+        let inner = open_inner(storage_dir.as_ref())?;
+        Ok(Self {
+            inner: Mutex::new(inner),
+        })
+    }
+
+    /// Poison-tolerant lock. A panicking writer must never take the whole app
+    /// down (`panic = "abort"` builds turn `unwrap` on a poisoned lock into a
+    /// hard crash), so we recover the guard instead.
+    fn lock(&self) -> MutexGuard<'_, DbInner> {
+        match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    /// Test hook: panic while holding the inner lock to prove recovery works.
+    #[cfg(test)]
+    pub(crate) fn __test_poison_lock(&self) {
+        let _guard = self.lock();
+        panic!("intentional test panic while holding db lock");
+    }
+
+    pub fn switch_storage_directory(&self, new_dir: impl AsRef<Path>) -> CoreResult<()> {
+        let mut guard = self.lock();
+        // Flush WAL into the main database before abandoning the old handle so
+        // no committed rows are lost when the directory is later migrated.
+        let _ = guard.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let new_inner = open_inner(new_dir.as_ref())?;
+        *guard = new_inner;
+        Ok(())
+    }
+
+    /// Flush the write-ahead log into the main db file (used before migration).
+    pub fn checkpoint_truncate(&self) -> CoreResult<()> {
+        let guard = self.lock();
+        guard
+            .conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        Ok(())
+    }
+
+    pub fn storage_dir(&self) -> PathBuf {
+        self.lock().storage_dir.clone()
+    }
+
+    pub fn db_path(&self) -> PathBuf {
+        self.lock().db_path.clone()
+    }
+
+    pub fn insert_item(&self, item: &mut ClipboardItem) -> CoreResult<i64> {
+        let guard = self.lock();
+        if item.created_at.trim().is_empty() {
+            item.created_at = now_iso_string();
+        }
+        guard.conn.execute(
+            "INSERT INTO ClipboardItems
+             (ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText, OcrStatus)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                item.item_type.as_str(),
+                item.content,
+                item.summary,
+                item.source_app,
+                item.source_process,
+                item.created_at,
+                i64::from(item.is_pinned),
+                item.char_count,
+                item.sha256,
+                item.custom_tag,
+                item.ocr_text,
+                item.ocr_status.as_str(),
+            ],
+        )?;
+        let id = guard.conn.last_insert_rowid();
+        item.id = id;
+        if item.item_type.is_image() {
+            item.full_image_path = resolve_image_path(&guard.storage_dir, &item.content)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+        }
+        Ok(id)
+    }
+
+    /// Strongly-typed query entry point.
+    pub fn get_items(
+        &self,
+        search: &str,
+        category: &CategoryFilter,
+        limit: usize,
+    ) -> CoreResult<Vec<ClipboardItem>> {
+        let guard = self.lock();
+        let storage = guard.storage_dir.clone();
+        let trimmed_search = search.trim();
+        let has_search = !trimmed_search.is_empty();
+        let search_lower = trimmed_search.to_lowercase();
+
+        let mut conditions: Vec<String> = Vec::new();
+        let mut bind_vals: Vec<String> = Vec::new();
+
+        if has_search {
+            let idx = bind_vals.len() + 1;
+            conditions.push(format!(
+                "(Content LIKE ?{idx} ESCAPE '\\' OR Summary LIKE ?{idx} ESCAPE '\\' \
+                 OR SourceApp LIKE ?{idx} ESCAPE '\\' OR CustomTag LIKE ?{idx} ESCAPE '\\' \
+                 OR OcrText LIKE ?{idx} ESCAPE '\\')"
+            ));
+            bind_vals.push(format!("%{}%", escape_like(trimmed_search)));
+        }
+
+        match category {
+            CategoryFilter::All => {}
+            CategoryFilter::Pinned => conditions.push("IsPinned = 1".to_string()),
+            CategoryFilter::Images => conditions.push("ItemType = 'Image'".to_string()),
+            CategoryFilter::Custom(tag) => {
+                let clean = tag.trim();
+                if !clean.is_empty() {
+                    let idx = bind_vals.len() + 1;
+                    conditions.push(format!("LOWER(CustomTag) = LOWER(?{idx})"));
+                    bind_vals.push(clean.to_string());
+                }
+            }
+        }
+
+        let where_clause = if conditions.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", conditions.join(" AND "))
+        };
+
+        let sql = format!(
+            "SELECT {ITEM_COLUMNS} FROM ClipboardItems {where_clause} \
+             ORDER BY IsPinned DESC, CreatedAt DESC, Id DESC LIMIT {limit}"
+        );
+
+        let mut stmt = guard.conn.prepare(&sql)?;
+        let params_refs: Vec<&dyn rusqlite::ToSql> = bind_vals
+            .iter()
+            .map(|s| s as &dyn rusqlite::ToSql)
+            .collect();
+        let rows = stmt.query_map(params_refs.as_slice(), |row| read_item_row(row, &storage))?;
+
+        let mut out = Vec::new();
+        for r in rows {
+            let mut it = r?;
+            if it.is_image()
+                && has_search
+                && !it.ocr_text.trim().is_empty()
+                && it.ocr_text.to_lowercase().contains(&search_lower)
+            {
+                it.is_ocr_keyword_matched = true;
+            }
+            out.push(it);
+        }
+        Ok(out)
+    }
+
+    /// Legacy-compatible wrapper that accepts the old string category filter,
+    /// including the `tag:<name>` prefix form.
+    pub fn get_recent_items(
+        &self,
+        search: &str,
+        category: &str,
+        limit: usize,
+    ) -> CoreResult<Vec<ClipboardItem>> {
+        let trimmed = category.trim();
+        let filter = if trimmed.len() >= 4 && trimmed.as_bytes()[..4].eq_ignore_ascii_case(b"tag:")
+        {
+            CategoryFilter::Custom(trimmed[4..].trim().to_string())
+        } else {
+            CategoryFilter::from_legacy(trimmed)
+        };
+        self.get_items(search, &filter, limit)
+    }
+
+    pub fn get_item_by_id(&self, id: i64) -> CoreResult<Option<ClipboardItem>> {
+        let guard = self.lock();
+        let storage = guard.storage_dir.clone();
+        let mut stmt = guard.conn.prepare(&format!(
+            "SELECT {ITEM_COLUMNS} FROM ClipboardItems WHERE Id = ?1 LIMIT 1"
+        ))?;
+        let mut rows = stmt.query(params![id])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(read_item_row(row, &storage)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Batch lookup used to eliminate the per-item N+1 query pattern.
+    pub fn get_items_by_ids(&self, ids: &[i64]) -> CoreResult<Vec<ClipboardItem>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let guard = self.lock();
+        let storage = guard.storage_dir.clone();
+        let placeholders = vec!["?"; ids.len()].join(",");
+        let sql = format!("SELECT {ITEM_COLUMNS} FROM ClipboardItems WHERE Id IN ({placeholders})");
+        let mut stmt = guard.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(ids.iter()), |row| {
+            read_item_row(row, &storage)
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_latest_item_hash(&self) -> Option<String> {
+        let guard = self.lock();
+        guard
+            .conn
+            .query_row(
+                "SELECT Sha256 FROM ClipboardItems ORDER BY CreatedAt DESC, Id DESC LIMIT 1",
+                [],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .flatten()
+    }
+
+    pub fn toggle_pin(&self, id: i64) -> CoreResult<()> {
+        let guard = self.lock();
+        guard.conn.execute(
+            "UPDATE ClipboardItems SET IsPinned = CASE WHEN IsPinned = 1 THEN 0 ELSE 1 END WHERE Id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+
+    pub fn promote_duplicate_by_hash(
+        &self,
+        sha256: &str,
+        source_app: &str,
+        source_process: &str,
+    ) -> CoreResult<Option<ClipboardItem>> {
+        if sha256.trim().is_empty() {
+            return Ok(None);
+        }
+        let guard = self.lock();
+        let storage = guard.storage_dir.clone();
+        let found: Option<ClipboardItem> = guard
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT {ITEM_COLUMNS} FROM ClipboardItems WHERE Sha256 = ?1 \
+                     ORDER BY CreatedAt DESC, Id DESC LIMIT 1"
+                ),
+                params![sha256],
+                |row| read_item_row(row, &storage),
+            )
+            .optional()?;
+
+        let Some(mut item) = found else {
+            return Ok(None);
+        };
+
+        let now = now_iso_string();
+        let next_app = if source_app.is_empty() {
+            item.source_app.clone()
+        } else {
+            source_app.to_string()
+        };
+        let next_proc = if source_process.is_empty() {
+            item.source_process.clone()
+        } else {
+            source_process.to_string()
+        };
+
+        guard.conn.execute(
+            "UPDATE ClipboardItems SET CreatedAt = ?1, SourceApp = ?2, SourceProcess = ?3 WHERE Id = ?4",
+            params![now, next_app, next_proc, item.id],
+        )?;
+
+        item.created_at = now;
+        item.source_app = next_app;
+        item.source_process = next_proc;
+        Ok(Some(item))
+    }
+
+    /// Deletes one item. Disk GC is deliberately not performed here; callers
+    /// use [`Self::collect_orphan_image_paths`] from a background task.
+    pub fn delete_item(&self, id: i64) -> CoreResult<()> {
+        let guard = self.lock();
+        guard
+            .conn
+            .execute("DELETE FROM ClipboardItems WHERE Id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn clear_all(&self) -> CoreResult<()> {
+        let guard = self.lock();
+        // Pinned and tagged items are protected from a "clear history" action;
+        // `seeded` prevents the demo cards from being re-inserted afterwards.
+        guard.conn.execute(
+            "DELETE FROM ClipboardItems WHERE IsPinned = 0 AND (CustomTag IS NULL OR CustomTag = '')",
+            [],
+        )?;
+        Ok(())
+    }
+
+    pub fn prune_old_items(&self, max_non_protected: i32) -> CoreResult<usize> {
+        let guard = self.lock();
+        if max_non_protected <= 0 {
+            return Ok(0);
+        }
+        let deleted = guard.conn.execute(
+            "DELETE FROM ClipboardItems
+             WHERE Id IN (
+                 SELECT Id FROM ClipboardItems
+                 WHERE IsPinned = 0 AND (CustomTag IS NULL OR CustomTag = '')
+                 ORDER BY CreatedAt DESC, Id DESC
+                 LIMIT -1 OFFSET ?1
+             )",
+            params![max_non_protected],
+        )?;
+        Ok(deleted)
+    }
+
+    pub fn count_images_missing_ocr(&self) -> i64 {
+        let guard = self.lock();
+        guard
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM ClipboardItems WHERE ItemType = 'Image' AND OcrStatus = 'Pending'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0)
+    }
+
+    pub fn get_images_missing_ocr(&self, limit: usize) -> CoreResult<Vec<ClipboardItem>> {
+        let guard = self.lock();
+        let storage = guard.storage_dir.clone();
+        let mut stmt = guard.conn.prepare(&format!(
+            "SELECT {ITEM_COLUMNS} FROM ClipboardItems \
+             WHERE ItemType = 'Image' AND OcrStatus = 'Pending' \
+             ORDER BY CreatedAt DESC, Id DESC LIMIT ?1"
+        ))?;
+        let rows = stmt.query_map(params![limit as i64], |r| read_item_row(r, &storage))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_pinned_and_tagged_text_items(&self) -> CoreResult<Vec<ClipboardItem>> {
+        let guard = self.lock();
+        let storage = guard.storage_dir.clone();
+        let mut stmt = guard.conn.prepare(&format!(
+            "SELECT {ITEM_COLUMNS} FROM ClipboardItems \
+             WHERE ItemType != 'Image' AND (IsPinned = 1 OR (CustomTag IS NOT NULL AND CustomTag != '')) \
+             ORDER BY CreatedAt DESC, Id DESC"
+        ))?;
+        let rows = stmt.query_map([], |r| read_item_row(r, &storage))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Merge imported tags + snippets inside a single transaction. Snippet item
+    /// types are validated against the [`ItemType`] whitelist; images are
+    /// skipped because their bytes are not part of the backup package.
+    pub fn merge_backup_tags_and_items(
+        &self,
+        tags: &[CustomTagItem],
+        snippets: &[ClipboardItem],
+    ) -> CoreResult<MergeResult> {
+        let mut guard = self.lock();
+        let tx = guard.conn.transaction()?;
+        let mut result = MergeResult::default();
+
+        for t in tags {
+            let name = t.tag_name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let icon = if t.tag_icon.trim().is_empty() {
+                "🏷️"
+            } else {
+                t.tag_icon.trim()
+            };
+            let created = if t.created_at.trim().is_empty() {
+                now_iso_string()
+            } else {
+                t.created_at.clone()
+            };
+            let inserted = tx.execute(
+                "INSERT OR IGNORE INTO CustomTags (TagName, TagIcon, SortOrder, CreatedAt) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![name, icon, t.sort_order, created],
+            )?;
+            result.tags_added += inserted;
+        }
+
+        for s in snippets {
+            if s.content.is_empty() || s.item_type.is_image() {
+                continue;
+            }
+            // Re-parse the on-disk type string as a defense-in-depth whitelist
+            // check (deserialization already produced a strong enum).
+            if ItemType::from_str(s.item_type.as_str()).is_err() {
+                continue;
+            }
+            if !s.sha256.trim().is_empty() {
+                let exists: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM ClipboardItems WHERE Sha256 = ?1 AND Content = ?2",
+                    params![s.sha256, s.content],
+                    |r| r.get(0),
+                )?;
+                if exists > 0 {
+                    continue;
+                }
+            }
+            let app = if s.source_app.trim().is_empty() {
+                "BackupImport"
+            } else {
+                s.source_app.as_str()
+            };
+            let created = if s.created_at.trim().is_empty() {
+                now_iso_string()
+            } else {
+                s.created_at.clone()
+            };
+            let chars = if s.char_count > 0 {
+                s.char_count
+            } else {
+                s.content.chars().count() as i64
+            };
+            let ocr_status = if s.ocr_text.trim().is_empty() {
+                OcrStatus::Pending
+            } else {
+                OcrStatus::Done
+            };
+            tx.execute(
+                "INSERT INTO ClipboardItems
+                 (ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText, OcrStatus)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    s.item_type.as_str(),
+                    s.content,
+                    s.summary,
+                    app,
+                    s.source_process,
+                    created,
+                    i64::from(s.is_pinned),
+                    chars,
+                    s.sha256,
+                    s.custom_tag,
+                    s.ocr_text,
+                    ocr_status.as_str(),
+                ],
+            )?;
+            result.items_added += 1;
+        }
+
+        tx.commit()?;
+        Ok(result)
+    }
+
+    pub fn get_custom_tags(&self) -> CoreResult<Vec<CustomTagItem>> {
+        let guard = self.lock();
+        let mut stmt = guard.conn.prepare(
+            "SELECT Id, TagName, TagIcon, SortOrder, CreatedAt FROM CustomTags ORDER BY SortOrder ASC, Id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(CustomTagItem {
+                id: r.get(0)?,
+                tag_name: r.get(1)?,
+                tag_icon: r
+                    .get::<_, Option<String>>(2)?
+                    .unwrap_or_else(|| "🏷️".to_string()),
+                sort_order: r.get::<_, Option<i32>>(3)?.unwrap_or(0),
+                created_at: r
+                    .get::<_, Option<String>>(4)?
+                    .unwrap_or_else(now_iso_string),
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn add_custom_tag(&self, tag_name: &str, tag_icon: &str) -> CoreResult<bool> {
+        let clean = tag_name.trim();
+        if clean.is_empty() {
+            return Ok(false);
+        }
+        let icon = if tag_icon.trim().is_empty() {
+            "🏷️"
+        } else {
+            tag_icon.trim()
+        };
+        let guard = self.lock();
+        let existing: i64 = guard.conn.query_row(
+            "SELECT COUNT(*) FROM CustomTags WHERE LOWER(TagName) = LOWER(?1)",
+            params![clean],
+            |r| r.get(0),
+        )?;
+        if existing > 0 {
+            return Ok(false);
+        }
+        guard.conn.execute(
+            "INSERT INTO CustomTags (TagName, TagIcon, SortOrder, CreatedAt) \
+             VALUES (?1, ?2, (SELECT COALESCE(MAX(SortOrder), 0) + 1 FROM CustomTags), ?3)",
+            params![clean, icon, now_iso_string()],
+        )?;
+        Ok(true)
+    }
+
+    pub fn delete_custom_tag(&self, tag_name: &str) -> CoreResult<()> {
+        let clean = tag_name.trim();
+        if clean.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self.lock();
+        let tx = guard.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM CustomTags WHERE LOWER(TagName) = LOWER(?1)",
+            params![clean],
+        )?;
+        tx.execute(
+            "UPDATE ClipboardItems SET CustomTag = '' WHERE LOWER(CustomTag) = LOWER(?1)",
+            params![clean],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn set_item_custom_tag(&self, item_id: i64, tag_name: &str) -> CoreResult<()> {
+        let guard = self.lock();
+        guard.conn.execute(
+            "UPDATE ClipboardItems SET CustomTag = ?1 WHERE Id = ?2",
+            params![tag_name.trim(), item_id],
+        )?;
+        Ok(())
+    }
+
+    /// Stores OCR output and records whether the image actually produced text,
+    /// so empty screenshots are not retried forever.
+    pub fn update_ocr_result(
+        &self,
+        item_id: i64,
+        ocr_text: &str,
+        status: OcrStatus,
+    ) -> CoreResult<()> {
+        let guard = self.lock();
+        guard.conn.execute(
+            "UPDATE ClipboardItems SET OcrText = ?1, OcrStatus = ?2 WHERE Id = ?3",
+            params![ocr_text, status.as_str(), item_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_item_ocr_text(&self, item_id: i64, ocr_text: &str) -> CoreResult<()> {
+        let status = if ocr_text.trim().is_empty() {
+            OcrStatus::Empty
+        } else {
+            OcrStatus::Done
+        };
+        self.update_ocr_result(item_id, ocr_text.trim(), status)
+    }
+
+    pub fn get_stats(&self) -> DbStats {
+        let guard = self.lock();
+        let db_size_bytes = fs::metadata(&guard.db_path).map(|m| m.len()).unwrap_or(0);
+        let (total_count, pinned_count) = guard
+            .conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN IsPinned = 1 THEN 1 ELSE 0 END), 0) FROM ClipboardItems",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .unwrap_or((0, 0));
+
+        let mut image_count = 0i64;
+        let mut images_size_bytes = 0u64;
+        if let Ok(entries) = fs::read_dir(guard.storage_dir.join("images")) {
+            for e in entries.flatten() {
+                if let Ok(md) = e.metadata() {
+                    if md.is_file() {
+                        image_count += 1;
+                        images_size_bytes += md.len();
+                    }
+                }
+            }
+        }
+
+        DbStats {
+            db_size_bytes,
+            total_count,
+            pinned_count,
+            image_count,
+            images_size_bytes,
+        }
+    }
+
+    /// Returns image files on disk that no item references. Intended to be
+    /// called from a debounced background GC task; this function never deletes.
+    /// Files newer than a short grace window are skipped so an in-flight write
+    /// is not collected before its row is committed.
+    pub fn collect_orphan_image_paths(&self) -> CoreResult<Vec<PathBuf>> {
+        let guard = self.lock();
+        let images_dir = guard.storage_dir.join("images");
+        if !images_dir.is_dir() {
+            return Ok(Vec::new());
+        }
+
+        let mut referenced: HashSet<String> = HashSet::new();
+        let mut stmt = guard
+            .conn
+            .prepare("SELECT Content FROM ClipboardItems WHERE ItemType = 'Image'")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for rel in rows {
+            let rel = rel?;
+            if let Some(path) = resolve_image_path(&guard.storage_dir, &rel) {
+                if let Some(name) = path.file_name() {
+                    referenced.insert(name.to_string_lossy().to_ascii_lowercase());
+                }
+            }
+        }
+
+        let cutoff = SystemTime::now()
+            .checked_sub(ORPHAN_FILE_MIN_AGE)
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+
+        let mut orphans = Vec::new();
+        if let Ok(entries) = fs::read_dir(&images_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let Some(name) = path.file_name() else {
+                    continue;
+                };
+                if referenced.contains(&name.to_string_lossy().to_ascii_lowercase()) {
+                    continue;
+                }
+                if let Ok(md) = entry.metadata() {
+                    if let Ok(modified) = md.modified() {
+                        if modified < cutoff {
+                            orphans.push(path);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(orphans)
+    }
+}
+
+fn resolve_db_path(storage_dir: &Path) -> PathBuf {
+    let default_db = storage_dir.join("clipboard.db");
+    let alias_db = storage_dir.join("clipvault.db");
+    if !default_db.exists() && alias_db.exists() {
+        alias_db
+    } else {
+        default_db
+    }
+}
+
+fn open_inner(storage_dir: &Path) -> CoreResult<DbInner> {
+    fs::create_dir_all(storage_dir)?;
+    fs::create_dir_all(storage_dir.join("images"))?;
+    let db_path = resolve_db_path(storage_dir);
+    let conn = Connection::open(&db_path)?;
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA busy_timeout = 3000;
+         PRAGMA cache_size = -2000;
+
+         CREATE TABLE IF NOT EXISTS ClipboardItems (
+             Id INTEGER PRIMARY KEY AUTOINCREMENT,
+             ItemType TEXT NOT NULL,
+             Content TEXT NOT NULL,
+             Summary TEXT NOT NULL,
+             SourceApp TEXT,
+             SourceProcess TEXT,
+             CreatedAt TEXT NOT NULL,
+             IsPinned INTEGER DEFAULT 0,
+             CharCount INTEGER DEFAULT 0,
+             Sha256 TEXT,
+             CustomTag TEXT DEFAULT '',
+             OcrText TEXT DEFAULT '',
+             OcrStatus TEXT DEFAULT 'Pending'
+         );
+
+         CREATE TABLE IF NOT EXISTS CustomTags (
+             Id INTEGER PRIMARY KEY AUTOINCREMENT,
+             TagName TEXT NOT NULL UNIQUE COLLATE NOCASE,
+             TagIcon TEXT DEFAULT '🏷️',
+             SortOrder INTEGER DEFAULT 0,
+             CreatedAt TEXT NOT NULL
+         );
+
+         CREATE TABLE IF NOT EXISTS AppMeta (
+             Key TEXT PRIMARY KEY,
+             Value TEXT NOT NULL
+         );
+
+         CREATE INDEX IF NOT EXISTS idx_items_created ON ClipboardItems(CreatedAt DESC);
+         CREATE INDEX IF NOT EXISTS idx_items_sha256 ON ClipboardItems(Sha256);
+         CREATE INDEX IF NOT EXISTS idx_items_pinned ON ClipboardItems(IsPinned);",
+    )?;
+
+    ensure_v3_columns(&conn)?;
+    seed_if_needed(&conn)?;
+
+    Ok(DbInner {
+        storage_dir: storage_dir.to_path_buf(),
+        db_path,
+        conn,
+    })
+}
+
+fn ensure_v3_columns(conn: &Connection) -> CoreResult<()> {
+    let mut has_tag = false;
+    let mut has_ocr = false;
+    let mut has_ocr_status = false;
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(ClipboardItems)")?;
+        let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        for col in cols {
+            let col = col?;
+            if col.eq_ignore_ascii_case("CustomTag") {
+                has_tag = true;
+            } else if col.eq_ignore_ascii_case("OcrText") {
+                has_ocr = true;
+            } else if col.eq_ignore_ascii_case("OcrStatus") {
+                has_ocr_status = true;
+            }
+        }
+    }
+    if !has_tag {
+        conn.execute(
+            "ALTER TABLE ClipboardItems ADD COLUMN CustomTag TEXT DEFAULT ''",
+            [],
+        )?;
+    }
+    if !has_ocr {
+        conn.execute(
+            "ALTER TABLE ClipboardItems ADD COLUMN OcrText TEXT DEFAULT ''",
+            [],
+        )?;
+    }
+    if !has_ocr_status {
+        conn.execute(
+            "ALTER TABLE ClipboardItems ADD COLUMN OcrStatus TEXT DEFAULT 'Pending'",
+            [],
+        )?;
+        // Backfill: rows that already carry OCR text should not be re-processed.
+        conn.execute(
+            "UPDATE ClipboardItems SET OcrStatus = CASE \
+                 WHEN OcrText IS NOT NULL AND OcrText != '' THEN 'Done' \
+                 ELSE 'Pending' END",
+            [],
+        )?;
+    }
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_items_custom_tag ON ClipboardItems(CustomTag)",
+        [],
+    )?;
+    Ok(())
+}
+
+fn meta_get(conn: &Connection, key: &str) -> CoreResult<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT Value FROM AppMeta WHERE Key = ?1",
+            params![key],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?)
+}
+
+fn meta_set(conn: &Connection, key: &str, value: &str) -> CoreResult<()> {
+    conn.execute(
+        "INSERT INTO AppMeta (Key, Value) VALUES (?1, ?2) \
+         ON CONFLICT(Key) DO UPDATE SET Value = excluded.Value",
+        params![key, value],
+    )?;
+    Ok(())
+}
+
+/// Seed demo cards only on the very first launch. Once `seeded = 1` is stored
+/// the flag persists even after the user clears history, so demos never return.
+fn seed_if_needed(conn: &Connection) -> CoreResult<()> {
+    let already_seeded = meta_get(conn, "seeded")?.as_deref() == Some("1");
+    if !already_seeded {
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM ClipboardItems", [], |r| r.get(0))?;
+        if count == 0 {
+            insert_seed_items(conn)?;
+        }
+        meta_set(conn, "seeded", "1")?;
+    }
+    Ok(())
+}
+
+fn insert_seed_items(conn: &Connection) -> CoreResult<()> {
+    let now = now_iso_string();
+    let seeds = [
+        (
+            ItemType::Code,
+            "{\n  \"app\": \"ClipVertex\",\n  \"version\": \"0.1.0\",\n  \"engine\": \"Rust + Direct2D\"\n}",
+            "[代码] JSON Config",
+            "VS Code",
+            "Code.exe",
+        ),
+        (
+            ItemType::Text,
+            "欢迎使用 ClipVertex v0.1 纯 Rust 原生版：极速启动、零运行时依赖、100% 本地离线。",
+            "欢迎使用 ClipVertex v0.1 纯 Rust 原生版",
+            "ClipVertex",
+            "ClipVertex.exe",
+        ),
+    ];
+    for (item_type, content, summary, app, proc_name) in seeds {
+        conn.execute(
+            "INSERT INTO ClipboardItems
+             (ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText, OcrStatus)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, '', '', 'Pending')",
+            params![
+                item_type.as_str(),
+                content,
+                summary,
+                app,
+                proc_name,
+                now,
+                content.chars().count() as i64,
+                Uuid::new_v4().simple().to_string(),
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn escape_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Restricts an image reference to exactly `images/<safe filename>`. Accepts
+/// both Windows and POSIX separators for backward compatibility but rejects
+/// absolute paths, `..`, drive prefixes and nested directories.
+pub fn resolve_image_path(storage_dir: &Path, content: &str) -> Option<PathBuf> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if Path::new(trimmed).is_absolute() {
+        return None;
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let mut parts = normalized.split('/').peekable();
+    if parts.next() != Some("images") {
+        return None;
+    }
+    let name = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if name.is_empty() || name == "." || name == ".." || name.contains(':') {
+        return None;
+    }
+    if name.contains('\\') || name.contains('/') {
+        return None;
+    }
+    Some(storage_dir.join("images").join(name))
+}
+
+fn parse_item_type(raw: &str) -> ItemType {
+    ItemType::from_str(raw).unwrap_or_default()
+}
+
+fn parse_ocr_status(raw: &str) -> OcrStatus {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "done" => OcrStatus::Done,
+        "empty" => OcrStatus::Empty,
+        "failed" => OcrStatus::Failed,
+        _ => OcrStatus::Pending,
+    }
+}
+
+fn read_item_row(r: &Row<'_>, storage_dir: &Path) -> rusqlite::Result<ClipboardItem> {
+    let item_type = parse_item_type(&r.get::<_, String>(1)?);
+    let content: String = r.get(2)?;
+    let full_image_path = if item_type.is_image() {
+        resolve_image_path(storage_dir, &content)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let created_at: String = r.get(6)?;
+    Ok(ClipboardItem {
+        id: r.get(0)?,
+        item_type,
+        content,
+        summary: r.get(3)?,
+        source_app: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+        source_process: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+        created_at,
+        is_pinned: r.get::<_, i64>(7)? == 1,
+        char_count: r.get(8)?,
+        sha256: r.get::<_, Option<String>>(9)?.unwrap_or_default(),
+        custom_tag: r.get::<_, Option<String>>(10)?.unwrap_or_default(),
+        ocr_text: r.get::<_, Option<String>>(11)?.unwrap_or_default(),
+        ocr_status: parse_ocr_status(&r.get::<_, Option<String>>(12)?.unwrap_or_default()),
+        full_image_path,
+        is_ocr_keyword_matched: false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "domain_db_{tag}_{}_{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn uses_wal_journal_mode() {
+        let dir = temp_dir("wal");
+        let db = DatabaseService::open(&dir).expect("open");
+        {
+            let guard = db.lock();
+            let mode: String = guard
+                .conn
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .expect("journal_mode");
+            assert_eq!(mode.to_ascii_lowercase(), "wal");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn poisoned_lock_is_recovered() {
+        let dir = temp_dir("poison");
+        let db = DatabaseService::open(&dir).expect("open");
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| db.__test_poison_lock()));
+        assert!(result.is_err(), "test hook should panic while holding lock");
+
+        let mut item = ClipboardItem {
+            item_type: ItemType::Text,
+            content: "after poison".to_string(),
+            summary: "after poison".to_string(),
+            ..Default::default()
+        };
+        db.insert_item(&mut item)
+            .expect("insert must work after lock poisoning");
+        assert!(item.id > 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opens_legacy_v39_database_without_new_columns() {
+        let dir = temp_dir("v39");
+        {
+            let conn = Connection::open(dir.join("clipboard.db")).expect("legacy db");
+            conn.execute_batch(
+                "CREATE TABLE ClipboardItems (
+                     Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     ItemType TEXT NOT NULL,
+                     Content TEXT NOT NULL,
+                     Summary TEXT NOT NULL,
+                     SourceApp TEXT,
+                     SourceProcess TEXT,
+                     CreatedAt TEXT NOT NULL,
+                     IsPinned INTEGER DEFAULT 0,
+                     CharCount INTEGER DEFAULT 0,
+                     Sha256 TEXT
+                 );",
+            )
+            .expect("legacy schema");
+            conn.execute(
+                "INSERT INTO ClipboardItems (ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256)
+                 VALUES ('Text', 'legacy row', 'legacy', 'Old', 'Old.exe', '2023-01-01T00:00:00+00:00', 0, 10, 'h')",
+                [],
+            )
+            .expect("legacy row");
+        }
+
+        let db = DatabaseService::open(&dir).expect("open legacy db");
+        let items = db.get_recent_items("", "all", 10).expect("query");
+        assert_eq!(items.len(), 1, "existing rows must not be re-seeded");
+        assert_eq!(items[0].item_type, ItemType::Text);
+        assert_eq!(items[0].ocr_status, OcrStatus::Pending);
+        assert_eq!(items[0].custom_tag, "");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,17 @@
+[package]
+name = "app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "ClipVertex"
+path = "src/main.rs"
+
+[dependencies]
+domain = { path = "../domain" }
+win = { path = "../win" }
+ui = { path = "../ui" }
+windows.workspace = true
+
+[build-dependencies]
+embed-resource = "3"
