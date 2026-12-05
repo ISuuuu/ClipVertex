@@ -1,0 +1,35 @@
+[
+  {
+    "ItemType": "Code",
+    "Content": "{\n  \"app\": \"CopyBox\",\n  \"version\": \"4.1.0\",\n  \"engine\": \"Rust + Direct2D\",\n  \"memory_mb\": 4.2\n}",
+    "SourceApp": "VS Code",
+    "IsPinned": true,
+    "CustomTag": "开发",
+    "Sha256": "code1"
+  },
+  {
+    "ItemType": "Text",
+    "Content": "#3B82F6",
+    "SourceApp": "Figma",
+    "Sha256": "color1"
+  },
+  {
+    "ItemType": "Text",
+    "Content": "OPENAI_API_KEY=sk-proj-1234567890abcdef1234567890abcdef",
+    "SourceApp": "WindowsTerminal",
+    "Sha256": "secret1"
+  },
+  {
+    "ItemType": "Text",
+    "Content": "https://github.com/1Than499/CopyBox",
+    "SourceApp": "Edge",
+    "Sha256": "url1"
+  },
+  {
+    "ItemType": "Text",
+    "Content": "CopyBox v4.1.0 原生 Rust + Direct2D 版，支持软件内外多选复制、侧边栏长度自定义、跟随鼠标左右双向唤出与悬停卡片完整预览。",
+    "SourceApp": "Notepad",
+    "CustomTag": "常用短语",
+    "Sha256": "text1"
+  }
+]

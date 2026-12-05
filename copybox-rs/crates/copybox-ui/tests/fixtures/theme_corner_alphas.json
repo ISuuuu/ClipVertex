@@ -1,0 +1,56 @@
+{
+  "Aurora": {
+    "center": 255,
+    "corners": [
+      0,
+      0,
+      0,
+      0
+    ]
+  },
+  "Custom": {
+    "center": 255,
+    "corners": [
+      0,
+      0,
+      0,
+      0
+    ]
+  },
+  "Dark": {
+    "center": 255,
+    "corners": [
+      0,
+      0,
+      0,
+      0
+    ]
+  },
+  "Light": {
+    "center": 255,
+    "corners": [
+      0,
+      0,
+      0,
+      0
+    ]
+  },
+  "Ocean": {
+    "center": 255,
+    "corners": [
+      0,
+      0,
+      0,
+      0
+    ]
+  },
+  "Sunset": {
+    "center": 255,
+    "corners": [
+      0,
+      0,
+      0,
+      0
+    ]
+  }
+}

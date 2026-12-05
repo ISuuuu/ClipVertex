@@ -1,0 +1,16 @@
+//! CopyBox core domain (greenfield rewrite).
+//!
+//! Wave 0 freezes `error`, `models`, `theme`, `i18n`, `card_meta` and `macros`.
+//! Wave 1-A adds the business modules (`database`, `settings`, `sensitive`,
+//! `lan_crypto`, `lan_sync`, `profile_backup`, `qrcode`).
+
+pub const APP_VERSION: &str = "4.1.0";
+
+pub mod card_meta;
+pub mod error;
+pub mod i18n;
+pub mod macros;
+pub mod models;
+pub mod theme;
+
+pub use error::{CoreError, CoreResult};
