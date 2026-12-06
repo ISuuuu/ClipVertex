@@ -130,8 +130,14 @@ impl LanFlow {
         } else {
             config.bind_ip.clone()
         };
+        let fallback_bind_ip = if bind_ip != "0.0.0.0" && bind_ip != "127.0.0.1" {
+            Some("0.0.0.0".to_string())
+        } else {
+            None
+        };
         let options = LanSyncOptions {
             bind_ip,
+            fallback_bind_ip,
             advertise_ip: config.advertise_ip.clone(),
             preferred_port: config.preferred_port,
             auto_mask: config.auto_mask,
@@ -230,6 +236,13 @@ impl LanFlow {
     pub fn set_status(&mut self, status: impl Into<String>) {
         self.status = status.into();
     }
+
+    #[allow(dead_code)] // wired post-merge in host/mod.rs
+    pub fn set_auto_mask(&self, enabled: bool) {
+        if let Some(server) = self.server.as_ref() {
+            server.set_auto_mask(enabled);
+        }
+    }
 }
 
 /// Maps a core [`LanEvent`] into the UI-bound [`LanInboundEvent`].
@@ -252,5 +265,44 @@ pub fn map_event(event: LanEvent) -> Option<LanInboundEvent> {
             running: true,
             message: status,
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_auto_mask_updates_running_server_and_is_safe_when_stopped() {
+        let mut flow = LanFlow::new();
+        flow.set_auto_mask(false);
+
+        let dir = std::env::temp_dir().join(format!(
+            "clipvertex_lan_flow_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = Arc::new(DatabaseService::open(&dir).expect("open db"));
+        let config = LanFlowConfig {
+            bind_ip: "127.0.0.1".to_string(),
+            advertise_ip: "127.0.0.1".to_string(),
+            preferred_port: 0,
+            auto_mask: true,
+            peer_pin: None,
+            request_timeout_ms: 1_000,
+        };
+        flow.start(db, HWND::default(), config)
+            .expect("start lan flow");
+        assert!(flow.server.as_ref().expect("server").auto_mask());
+        flow.set_auto_mask(false);
+        assert!(!flow.server.as_ref().expect("server").auto_mask());
+        flow.set_auto_mask(true);
+        assert!(flow.server.as_ref().expect("server").auto_mask());
+        flow.stop();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

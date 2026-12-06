@@ -1,14 +1,14 @@
 mod common;
 
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpStream, UdpSocket};
+use std::net::{IpAddr, Shutdown, TcpStream, UdpSocket};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::TempDir;
 use domain::database::DatabaseService;
 use domain::lan_crypto;
-use domain::lan_sync::{sniff_image, LanEvent, LanSyncOptions, LanSyncServer};
+use domain::lan_sync::{is_allowed_lan_peer, sniff_image, LanEvent, LanSyncOptions, LanSyncServer};
 use domain::models::{ClipboardItem, ItemType};
 use domain::APP_VERSION;
 
@@ -21,6 +21,7 @@ fn start_server(
 ) -> LanSyncServer {
     let options = LanSyncOptions {
         bind_ip: "127.0.0.1".to_string(),
+        fallback_bind_ip: None,
         advertise_ip: "127.0.0.1".to_string(),
         preferred_port: 0,
         auto_mask,
@@ -234,6 +235,10 @@ fn web_page_uses_text_content_only_and_modern_auth_headers() {
     assert!(!html.contains("/api/items?t="));
     assert!(!html.contains("/api/text?t="));
     assert!(!html.contains("/api/image?t="));
+    assert!(!html.contains("&t="));
+    assert!(!html.contains("window.open"));
+    assert!(html.contains("history.replaceState"));
+    assert!(html.contains("URL.revokeObjectURL"));
     assert!(html.contains("el.value;if(!val||!val.trim())return;"));
     assert!(html.contains("if(!r.ok)return;"));
     assert!(html.contains("execCommand('copy')"));
@@ -306,27 +311,30 @@ fn weak_or_missing_peer_pin_disables_udp() {
     let without_pin = start_server(db.clone(), true, None, 16, Duration::from_secs(2));
     assert!(!without_pin.udp_enabled());
 
-    let options = LanSyncOptions {
-        bind_ip: "127.0.0.1".to_string(),
-        preferred_port: 0,
-        lan_peer_pin: Some("abc".to_string()),
-        ..Default::default()
-    };
-    let callback: Arc<dyn Fn(LanEvent) + Send + Sync> = Arc::new(|_| {});
-    let result = LanSyncServer::start_with_options(options, db, callback);
-    assert!(result.is_err(), "weak PIN must refuse to start");
+    for weak in ["abc", "123456", "1234567890", "abcdefghij"] {
+        let options = LanSyncOptions {
+            bind_ip: "127.0.0.1".to_string(),
+            preferred_port: 0,
+            lan_peer_pin: Some(weak.to_string()),
+            ..Default::default()
+        };
+        let callback: Arc<dyn Fn(LanEvent) + Send + Sync> = Arc::new(|_| {});
+        let result = LanSyncServer::start_with_options(options, db.clone(), callback);
+        assert!(result.is_err(), "weak PIN `{weak}` must refuse to start");
+    }
 }
 
 #[test]
 fn udp_peer_packet_is_ingested() {
     let dir = TempDir::new("udp");
     let db = Arc::new(DatabaseService::open(&dir).expect("db"));
-    let mut server = start_server(db.clone(), true, Some("123456"), 16, Duration::from_secs(2));
+    let pin = "ClipVertex-Peer-99";
+    let mut server = start_server(db.clone(), true, Some(pin), 16, Duration::from_secs(2));
     assert!(server.udp_enabled());
     let addr = server.udp_local_addr().expect("udp addr");
 
-    let packet = lan_crypto::encrypt_peer_packet("udp peer payload", "123456", "other-peer")
-        .expect("encrypt");
+    let packet =
+        lan_crypto::encrypt_peer_packet("udp peer payload", pin, "other-peer").expect("encrypt");
     let sender = UdpSocket::bind("127.0.0.1:0").expect("bind udp sender");
     sender.send_to(&packet, addr).expect("send udp");
 
@@ -433,10 +441,11 @@ fn udp_bind_failure_emits_status_and_rate_limiter_blocks_flood() {
             statuses_clone.lock().expect("lock").push(msg);
         }
     });
+    let pin = "ClipVertex-Peer-99";
     let options = LanSyncOptions {
         bind_ip: "127.0.0.1".to_string(),
         preferred_port: 0,
-        lan_peer_pin: Some("123456".to_string()),
+        lan_peer_pin: Some(pin.to_string()),
         udp_bind_ip: "127.0.0.1".to_string(),
         udp_port: occupied_port,
         ..Default::default()
@@ -449,7 +458,7 @@ fn udp_bind_failure_emits_status_and_rate_limiter_blocks_flood() {
     drop(occupier);
 
     // Rate limiting: flooding bad packets from localhost drops later packets before PBKDF2.
-    let mut server = start_server(db.clone(), true, Some("123456"), 16, Duration::from_secs(2));
+    let mut server = start_server(db.clone(), true, Some(pin), 16, Duration::from_secs(2));
     let addr = server.udp_local_addr().expect("udp addr");
     let sender = UdpSocket::bind("127.0.0.1:0").expect("sender");
     for _ in 0..25 {
@@ -457,7 +466,7 @@ fn udp_bind_failure_emits_status_and_rate_limiter_blocks_flood() {
     }
     std::thread::sleep(Duration::from_millis(80));
     let valid_packet =
-        lan_crypto::encrypt_peer_packet("blocked after flood", "123456", "flooder").expect("enc");
+        lan_crypto::encrypt_peer_packet("blocked after flood", pin, "flooder").expect("enc");
     sender.send_to(&valid_packet, addr).expect("send valid");
     std::thread::sleep(Duration::from_millis(120));
     let items = db.get_recent_items("", "all", 50).expect("query");
@@ -481,4 +490,266 @@ fn stop_returns_promptly_even_with_open_idle_connection() {
         started.elapsed() < Duration::from_secs(2),
         "stop() must not hang waiting on idle client"
     );
+}
+
+#[test]
+fn serve_image_rejects_items_outside_recent_20_window() {
+    let dir = TempDir::new("img_window");
+    let db = Arc::new(DatabaseService::open(&dir).expect("db"));
+    let mut server = start_server(db.clone(), true, None, 16, Duration::from_secs(3));
+
+    let png: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+    let upload = http_request(
+        server.active_port,
+        "POST",
+        "/api/image",
+        Some(&server.session_token),
+        &[],
+        &png,
+    );
+    assert!(body_text(&upload).contains("200 OK"));
+
+    let image_id = db
+        .get_recent_items("", "all", 10)
+        .expect("query")
+        .into_iter()
+        .find(|it| it.item_type.is_image())
+        .expect("image item")
+        .id;
+
+    let ok_resp = http_request(
+        server.active_port,
+        "GET",
+        &format!("/api/img?id={image_id}"),
+        Some(&server.session_token),
+        &[],
+        &[],
+    );
+    assert!(body_text(&ok_resp).contains("200 OK"));
+
+    // Push 25 newer text items so the image drops out of the latest 20 window.
+    for i in 0..25 {
+        let mut item = ClipboardItem {
+            item_type: ItemType::Text,
+            content: format!("filler-item-{i}"),
+            summary: format!("filler-item-{i}"),
+            ..Default::default()
+        };
+        db.insert_item(&mut item).expect("insert filler");
+    }
+
+    let blocked = http_request(
+        server.active_port,
+        "GET",
+        &format!("/api/img?id={image_id}"),
+        Some(&server.session_token),
+        &[],
+        &[],
+    );
+    assert!(
+        body_text(&blocked).contains("404 Not Found"),
+        "image outside recent 20 window must return 404, got: {}",
+        body_text(&blocked)
+    );
+    server.stop();
+}
+
+#[test]
+fn is_allowed_lan_peer_accepts_private_and_rejects_public() {
+    for allowed in [
+        "127.0.0.1",
+        "10.0.0.2",
+        "172.16.0.1",
+        "192.168.1.5",
+        "169.254.1.2",
+        "::1",
+        "::ffff:192.168.1.5",
+        "fc00::1",
+        "fe80::1",
+    ] {
+        let ip: IpAddr = allowed.parse().expect("parse allowed ip");
+        assert!(is_allowed_lan_peer(ip), "{allowed} should be allowed");
+    }
+
+    for rejected in [
+        "8.8.8.8",
+        "1.1.1.1",
+        "::ffff:8.8.8.8",
+        "2001:4860:4860::8888",
+    ] {
+        let ip: IpAddr = rejected.parse().expect("parse rejected ip");
+        assert!(!is_allowed_lan_peer(ip), "{rejected} should be rejected");
+    }
+}
+
+#[test]
+fn http_responses_include_security_headers() {
+    let dir = TempDir::new("sec_headers");
+    let db = Arc::new(DatabaseService::open(&dir).expect("db"));
+    let mut server = start_server(db, true, None, 16, Duration::from_secs(3));
+
+    for (path, token) in [
+        ("/", Some(server.session_token.as_str())),
+        ("/api/items", Some(server.session_token.as_str())),
+        ("/api/items", None),
+    ] {
+        let raw = http_request(server.active_port, "GET", path, token, &[], &[]);
+        let text = body_text(&raw);
+        let head = text.split("\r\n\r\n").next().unwrap_or("");
+        assert!(
+            head.contains("X-Frame-Options: DENY"),
+            "missing X-Frame-Options on {path}: {head}"
+        );
+        assert!(
+            head.contains("Referrer-Policy: no-referrer"),
+            "missing Referrer-Policy on {path}: {head}"
+        );
+        assert!(
+            head.contains("X-Content-Type-Options: nosniff"),
+            "missing X-Content-Type-Options on {path}: {head}"
+        );
+        assert!(
+            head.contains("Content-Security-Policy:"),
+            "missing CSP on {path}: {head}"
+        );
+    }
+    server.stop();
+}
+
+#[test]
+fn auto_mask_toggles_dynamically_while_server_running() {
+    let dir = TempDir::new("dyn_mask");
+    let db = Arc::new(DatabaseService::open(&dir).expect("db"));
+
+    let mut text = ClipboardItem {
+        item_type: ItemType::Text,
+        content: "password=SuperSecret123".to_string(),
+        summary: "password=SuperSecret123".to_string(),
+        ocr_text: "联系电话 13812345678".to_string(),
+        ..Default::default()
+    };
+    db.insert_item(&mut text).expect("insert");
+
+    let mut server = start_server(db, true, None, 16, Duration::from_secs(3));
+    assert!(server.auto_mask());
+
+    let masked = body_text(&http_request(
+        server.active_port,
+        "GET",
+        "/api/items",
+        Some(&server.session_token),
+        &[],
+        &[],
+    ));
+    assert!(!masked.contains("SuperSecret123"));
+    assert!(!masked.contains("13812345678"));
+
+    server.set_auto_mask(false);
+    assert!(!server.auto_mask());
+    let unmasked = body_text(&http_request(
+        server.active_port,
+        "GET",
+        "/api/items",
+        Some(&server.session_token),
+        &[],
+        &[],
+    ));
+    assert!(unmasked.contains("SuperSecret123"));
+    assert!(unmasked.contains("13812345678"));
+
+    server.set_auto_mask(true);
+    let masked_again = body_text(&http_request(
+        server.active_port,
+        "GET",
+        "/api/items",
+        Some(&server.session_token),
+        &[],
+        &[],
+    ));
+    assert!(!masked_again.contains("SuperSecret123"));
+    assert!(!masked_again.contains("13812345678"));
+    server.stop();
+}
+
+#[test]
+fn fallback_bind_ip_recovers_when_primary_bind_ip_unavailable() {
+    let dir = TempDir::new("fallback_bind");
+    let db = Arc::new(DatabaseService::open(&dir).expect("db"));
+    let options = LanSyncOptions {
+        bind_ip: "203.0.113.1".to_string(),
+        fallback_bind_ip: Some("127.0.0.1".to_string()),
+        advertise_ip: "127.0.0.1".to_string(),
+        preferred_port: 0,
+        udp_port: 0,
+        ..Default::default()
+    };
+    let callback: Arc<dyn Fn(LanEvent) + Send + Sync> = Arc::new(|_| {});
+    let mut server =
+        LanSyncServer::start_with_options(options, db, callback).expect("fallback bind");
+    assert_ne!(server.active_port, 0);
+    server.stop();
+}
+
+#[test]
+fn udp_self_packets_are_skipped_and_global_rate_limit_blocks_multi_ip_flood() {
+    let dir = TempDir::new("udp_global");
+    let db = Arc::new(DatabaseService::open(&dir).expect("db"));
+    let pin = "ClipVertex-Peer-99";
+    let mut server = start_server(db.clone(), true, Some(pin), 16, Duration::from_secs(2));
+    let addr = server.udp_local_addr().expect("udp addr");
+    let sender = UdpSocket::bind("127.0.0.1:0").expect("sender");
+
+    // 50 packets tagged with the server's own node_id must be skipped without consuming
+    // the global or per-IP rate limiter, and without ingesting anything.
+    let self_pkt = lan_crypto::encrypt_peer_packet("self-loopback-ignore", pin, &server.node_id)
+        .expect("encrypt self");
+    for _ in 0..50 {
+        sender.send_to(&self_pkt, addr).expect("send self");
+    }
+    std::thread::sleep(Duration::from_millis(80));
+
+    let peer_pkt = lan_crypto::encrypt_peer_packet("accepted-after-self", pin, "remote-peer")
+        .expect("encrypt peer");
+    sender.send_to(&peer_pkt, addr).expect("send peer");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut peer_ok = false;
+    while Instant::now() < deadline {
+        let items = db.get_recent_items("", "all", 50).expect("query");
+        assert!(
+            !items.iter().any(|i| i.content == "self-loopback-ignore"),
+            "self packet must never be ingested"
+        );
+        if items.iter().any(|i| i.content == "accepted-after-self") {
+            peer_ok = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert!(peer_ok, "self packets must not exhaust rate limiters");
+
+    // Global rate limit (40 packets / 10s) must block a multi-IP flood even when each
+    // individual IP sends fewer than the per-IP limit (20).
+    for oct in [2u8, 3, 4] {
+        let ip_sender = UdpSocket::bind(format!("127.0.0.{oct}:0")).expect("bind loopback alias");
+        for _ in 0..15 {
+            let _ = ip_sender.send_to(b"CBV4_spoofed_garbage", addr);
+        }
+    }
+    std::thread::sleep(Duration::from_millis(100));
+
+    let fresh_ip_sender = UdpSocket::bind("127.0.0.5:0").expect("bind 127.0.0.5");
+    let blocked_pkt = lan_crypto::encrypt_peer_packet("blocked-by-global-limit", pin, "fresh-peer")
+        .expect("encrypt");
+    fresh_ip_sender
+        .send_to(&blocked_pkt, addr)
+        .expect("send fresh");
+    std::thread::sleep(Duration::from_millis(120));
+
+    let items = db.get_recent_items("", "all", 50).expect("query");
+    assert!(
+        !items.iter().any(|i| i.content == "blocked-by-global-limit"),
+        "global UDP rate limiter must drop packets from fresh IP once global quota is exhausted"
+    );
+    server.stop();
 }

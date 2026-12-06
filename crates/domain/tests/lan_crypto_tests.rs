@@ -2,10 +2,11 @@ use std::time::Duration;
 
 use domain::lan_crypto::{
     constant_time_eq, decrypt_peer_packet_at, encrypt_peer_packet, encrypt_peer_packet_at,
-    generate_session_token, unix_now_secs, validate_peer_pin, ReplayGuard, MAX_CLOCK_SKEW_SECS,
+    generate_peer_secret, generate_session_token, peek_packet_sender_id, unix_now_secs,
+    validate_peer_pin, ReplayGuard, MAX_CLOCK_SKEW_SECS,
 };
 
-const PIN: &str = "correct-horse";
+const PIN: &str = "correct-horse-99";
 
 #[test]
 fn cbv4_roundtrip() {
@@ -106,7 +107,49 @@ fn replay_guard_contains_evicts_expired_without_inserting() {
 
 #[test]
 fn unicode_pin_checks_character_count() {
-    // 5 chars ("密码123") = 9 UTF-8 bytes; must still be rejected (< 6 chars).
-    assert!(validate_peer_pin("密码123").is_err());
-    assert!(validate_peer_pin("密码1234").is_ok());
+    // 8 chars ("密码abc123") = 12 UTF-8 bytes; must still be rejected (< 10 chars).
+    assert!(validate_peer_pin("密码abc123").is_err());
+    assert!(validate_peer_pin("密码abcd1234").is_ok());
+}
+
+#[test]
+fn weak_digits_only_or_letters_only_pins_are_rejected_and_generated_secret_is_valid() {
+    assert!(validate_peer_pin("123456").is_err());
+    assert!(validate_peer_pin("1234567890").is_err());
+    assert!(validate_peer_pin("abcdefghij").is_err());
+    assert!(validate_peer_pin("short1234").is_err());
+    assert!(validate_peer_pin("ClipVertex-Peer-99").is_ok());
+
+    let s1 = generate_peer_secret();
+    let s2 = generate_peer_secret();
+    assert_ne!(s1, s2);
+    assert_eq!(s1.len(), 32);
+    assert!(validate_peer_pin(&s1).is_ok());
+    assert!(validate_peer_pin(&s2).is_ok());
+}
+
+#[test]
+fn peek_packet_sender_id_parses_valid_and_rejects_malformed() {
+    let packet = encrypt_peer_packet("hello", PIN, "node-alpha-42").expect("encrypt");
+    assert_eq!(peek_packet_sender_id(&packet), Some("node-alpha-42"));
+
+    // Too short / truncated header.
+    assert_eq!(peek_packet_sender_id(&[]), None);
+    assert_eq!(peek_packet_sender_id(&packet[..40]), None);
+    assert_eq!(peek_packet_sender_id(&packet[..56]), None);
+
+    // Bad magic.
+    let mut bad_magic = packet.clone();
+    bad_magic[0] = b'X';
+    assert_eq!(peek_packet_sender_id(&bad_magic), None);
+
+    // Zero sender length.
+    let mut zero_sender = packet.clone();
+    zero_sender[4 + 16 + 12 + 8] = 0;
+    assert_eq!(peek_packet_sender_id(&zero_sender), None);
+
+    // Non-UTF-8 sender id.
+    let mut bad_utf8 = packet;
+    bad_utf8[4 + 16 + 12 + 8 + 1] = 0xFF;
+    assert_eq!(peek_packet_sender_id(&bad_utf8), None);
 }

@@ -11,7 +11,8 @@
 //!   transfer is rejected with `501`; oversized bodies `413`.
 //! * Images are accepted only when their magic bytes match PNG/JPEG/WEBP/GIF/BMP
 //!   and are served with `X-Content-Type-Options: nosniff`.
-//! * `/api/img` looks items up by id (no "first N rows" scan).
+//! * `/api/img` only serves image items present in the latest 20 items.
+//! * Only private/loopback/link-local LAN peers are accepted on HTTP and UDP.
 //! * When `auto_mask` is on, both text and OCR output are masked before leaving
 //!   the process.
 //! * The mobile web page renders exclusively through `textContent`, so stored
@@ -49,6 +50,8 @@ const AUTH_FAIL_WINDOW: Duration = Duration::from_secs(60);
 const AUTH_FAIL_LIMIT: u32 = 20;
 const UDP_RATE_WINDOW: Duration = Duration::from_secs(10);
 const UDP_RATE_LIMIT: u32 = 20;
+const UDP_GLOBAL_RATE_LIMIT: u32 = 40;
+const RECENT_LAN_ITEMS_LIMIT: usize = 20;
 const LIMITER_MAX_ENTRIES: usize = 4096;
 const UDP_READ_TIMEOUT: Duration = Duration::from_millis(250);
 const DRAIN_BUDGET_WORKER: Duration = Duration::from_millis(50);
@@ -68,9 +71,25 @@ pub enum LanEvent {
     Status(String),
 }
 
+/// Returns `true` only for loopback, RFC1918/ULA private, or link-local LAN peers.
+pub fn is_allowed_lan_peer(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return mapped.is_loopback() || mapped.is_private() || mapped.is_link_local();
+            }
+            v6.is_loopback()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LanSyncOptions {
     pub bind_ip: String,
+    pub fallback_bind_ip: Option<String>,
     pub advertise_ip: String,
     pub preferred_port: u16,
     pub auto_mask: bool,
@@ -85,6 +104,7 @@ impl Default for LanSyncOptions {
     fn default() -> Self {
         Self {
             bind_ip: "0.0.0.0".to_string(),
+            fallback_bind_ip: None,
             advertise_ip: String::new(),
             preferred_port: DEFAULT_HTTP_PORT,
             auto_mask: true,
@@ -100,7 +120,7 @@ impl Default for LanSyncOptions {
 struct Shared {
     db: Arc<DatabaseService>,
     token: String,
-    auto_mask: bool,
+    auto_mask: Arc<AtomicBool>,
     request_timeout: Duration,
     running: Arc<AtomicBool>,
     limiter: AuthLimiter,
@@ -210,6 +230,7 @@ impl AuthLimiter {
 
 pub struct LanSyncServer {
     running: Arc<AtomicBool>,
+    auto_mask: Arc<AtomicBool>,
     active_connections: Arc<AtomicUsize>,
     pub active_port: u16,
     pub active_ip: String,
@@ -256,7 +277,21 @@ impl LanSyncServer {
             None => None,
         };
 
-        let listener = bind_listener(&options.bind_ip, options.preferred_port)?;
+        let listener = match bind_listener(&options.bind_ip, options.preferred_port) {
+            Ok(listener) => listener,
+            Err(primary_err) => {
+                if let Some(fallback) = options
+                    .fallback_bind_ip
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|ip| !ip.is_empty() && *ip != options.bind_ip)
+                {
+                    bind_listener(fallback, options.preferred_port).map_err(|_| primary_err)?
+                } else {
+                    return Err(primary_err);
+                }
+            }
+        };
         let _ = listener.set_nonblocking(true);
         let local_addr = listener.local_addr()?;
         let active_port = local_addr.port();
@@ -273,12 +308,13 @@ impl LanSyncServer {
         };
 
         let running = Arc::new(AtomicBool::new(true));
+        let auto_mask = Arc::new(AtomicBool::new(options.auto_mask));
         let active_connections = Arc::new(AtomicUsize::new(0));
 
         let shared = Arc::new(Shared {
             db: db.clone(),
             token: session_token.clone(),
-            auto_mask: options.auto_mask,
+            auto_mask: auto_mask.clone(),
             request_timeout: options.request_timeout,
             running: running.clone(),
             limiter: AuthLimiter::new(AUTH_FAIL_LIMIT, AUTH_FAIL_WINDOW),
@@ -303,6 +339,7 @@ impl LanSyncServer {
 
         Ok(Self {
             running,
+            auto_mask,
             active_connections,
             active_port,
             active_ip: if options.advertise_ip.is_empty() {
@@ -339,6 +376,14 @@ impl LanSyncServer {
 
     pub fn active_connection_count(&self) -> usize {
         self.active_connections.load(Ordering::Relaxed)
+    }
+
+    pub fn set_auto_mask(&self, enabled: bool) {
+        self.auto_mask.store(enabled, Ordering::SeqCst);
+    }
+
+    pub fn auto_mask(&self) -> bool {
+        self.auto_mask.load(Ordering::SeqCst)
     }
 
     /// Broadcasts encrypted text to the LAN UDP port (requires a peer PIN).
@@ -443,10 +488,20 @@ fn start_udp(
     let handle = thread::spawn(move || {
         let mut replay = ReplayGuard::default();
         let udp_limiter = AuthLimiter::new(UDP_RATE_LIMIT, UDP_RATE_WINDOW);
+        let global_limiter = AuthLimiter::new(UDP_GLOBAL_RATE_LIMIT, UDP_RATE_WINDOW);
         let mut buf = vec![0u8; 65536];
         while running.load(Ordering::Relaxed) {
             match socket.recv_from(&mut buf) {
                 Ok((n, peer)) => {
+                    if !is_allowed_lan_peer(peer.ip()) {
+                        continue;
+                    }
+                    if lan_crypto::peek_packet_sender_id(&buf[..n]) == Some(node_id.as_str()) {
+                        continue;
+                    }
+                    if !global_limiter.check_and_note("__global__") {
+                        continue;
+                    }
                     let peer_ip = peer.ip().to_string();
                     if !udp_limiter.check_and_note(&peer_ip) {
                         continue;
@@ -526,6 +581,16 @@ struct RequestHead {
 }
 
 fn handle_client(mut stream: TcpStream, peer: SocketAddr, shared: &Shared) {
+    if !is_allowed_lan_peer(peer.ip()) {
+        reject_connection(
+            stream,
+            "403 Forbidden",
+            b"403 Private LAN peers only",
+            DRAIN_BUDGET_WORKER,
+        );
+        return;
+    }
+
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_write_timeout(Some(shared.request_timeout));
     let deadline = Instant::now() + shared.request_timeout;
@@ -706,6 +771,18 @@ fn serve_image(head: &RequestHead, shared: &Shared) -> Response {
     let Ok(id) = id_str.parse::<i64>() else {
         return Response::text("404 Not Found", "Not Found");
     };
+    let allowed = shared
+        .db
+        .get_recent_items("", "all", RECENT_LAN_ITEMS_LIMIT)
+        .map(|items| {
+            items
+                .iter()
+                .any(|it| it.id == id && it.item_type.is_image())
+        })
+        .unwrap_or(false);
+    if !allowed {
+        return Response::text("404 Not Found", "Not Found");
+    }
     let item = match shared.db.get_item_by_id(id) {
         Ok(Some(item)) => item,
         Ok(None) => return Response::text("404 Not Found", "Not Found"),
@@ -739,10 +816,14 @@ fn serve_image(head: &RequestHead, shared: &Shared) -> Response {
 }
 
 fn items_json(shared: &Shared) -> Vec<u8> {
-    let items = match shared.db.get_recent_items("", "all", 20) {
+    let items = match shared
+        .db
+        .get_recent_items("", "all", RECENT_LAN_ITEMS_LIMIT)
+    {
         Ok(items) => items,
         Err(_) => return b"[]".to_vec(),
     };
+    let auto_mask = shared.auto_mask.load(Ordering::SeqCst);
     let dtos: Vec<MobileItemDto> = items
         .into_iter()
         .map(|item| {
@@ -751,7 +832,7 @@ fn items_json(shared: &Shared) -> Vec<u8> {
             let (text, summary, ocr) = if is_image {
                 let summary = item.summary.clone();
                 (summary.clone(), summary, item.ocr_text.clone())
-            } else if shared.auto_mask {
+            } else if auto_mask {
                 (
                     inspect_and_mask(&item.content).masked_text,
                     inspect_and_mask(&item.summary).masked_text,
@@ -764,7 +845,7 @@ fn items_json(shared: &Shared) -> Vec<u8> {
                     item.ocr_text.clone(),
                 )
             };
-            let ocr = if shared.auto_mask {
+            let ocr = if auto_mask {
                 inspect_and_mask(&ocr).masked_text
             } else {
                 ocr
@@ -957,6 +1038,9 @@ fn write_http(
          Content-Length: {}\r\n\
          Cache-Control: no-store, no-cache\r\n\
          X-Content-Type-Options: nosniff\r\n\
+         X-Frame-Options: DENY\r\n\
+         Referrer-Policy: no-referrer\r\n\
+         Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src blob: data:; connect-src 'self'\r\n\
          Connection: close\r\n\r\n",
         body.len()
     );
@@ -1172,6 +1256,10 @@ textarea:focus{{border-color:#3b82f6;}}
 <div id="toast"></div>
 <script>
 const TOKEN = "{token}";
+if(window.history&&window.history.replaceState){{try{{window.history.replaceState(null,'','/');}}catch(e){{}}}}
+let activeBlobUrls=[];
+let loadGen=0;
+function revokeBlobUrls(){{while(activeBlobUrls.length){{try{{URL.revokeObjectURL(activeBlobUrls.pop());}}catch(e){{}}}}}}
 function makeEl(tag, cls){{const el=document.createElement(tag);if(cls)el.className=cls;return el;}}
 function toast(msg){{const t=document.getElementById('toast');t.textContent=msg;t.style.display='block';setTimeout(function(){{t.style.display='none';}},2200);}}
 async function sendText(){{
@@ -1202,13 +1290,31 @@ function copyTxt(t){{
   if(navigator.clipboard&&navigator.clipboard.writeText){{navigator.clipboard.writeText(t).then(function(){{toast('已复制到手机剪贴板');}}).catch(function(){{fallbackCopy(t);}});}}
   else{{fallbackCopy(t);}}
 }}
+async function saveImage(id){{
+  try{{
+    const r=await fetch('/api/img?id='+encodeURIComponent(id),{{headers:{{'X-ClipVertex-Token':TOKEN}}}});
+    if(!r.ok){{toast('下载失败 ('+r.status+')');return;}}
+    const blob=await r.blob();
+    const u=URL.createObjectURL(blob);
+    const a=document.createElement('a');
+    a.href=u;
+    a.download='clipvertex-'+id;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(function(){{URL.revokeObjectURL(u);}},1000);
+  }}catch(e){{toast('下载失败');}}
+}}
 async function loadItems(){{
+  const gen=++loadGen;
   try{{
     const r=await fetch('/api/items',{{headers:{{'X-ClipVertex-Token':TOKEN}}}});
     if(!r.ok)return;
     const arr=await r.json();
+    if(gen!==loadGen)return;
     document.getElementById('cnt').textContent=arr.length+' 条';
     const box=document.getElementById('list');
+    revokeBlobUrls();
     while(box.firstChild){{box.removeChild(box.firstChild);}}
     arr.forEach(function(it){{
       const card=makeEl('div','item');
@@ -1216,9 +1322,21 @@ async function loadItems(){{
       const meta=makeEl('span');meta.textContent=it.type+' · '+it.time;
       const btn=makeEl('button','copy-btn');
       btn.textContent=it.isImage?'保存原图':'复制';
-      btn.onclick=function(){{if(it.isImage){{window.open('/api/img?id='+encodeURIComponent(it.id)+'&t='+encodeURIComponent(TOKEN),'_blank');}}else{{copyTxt(it.text);}}}};
+      btn.onclick=function(){{if(it.isImage){{saveImage(it.id);}}else{{copyTxt(it.text);}}}};
       top.appendChild(meta);top.appendChild(btn);card.appendChild(top);
-      if(it.isImage){{const img=makeEl('img','item-img');img.src='/api/img?id='+encodeURIComponent(it.id)+'&t='+encodeURIComponent(TOKEN);card.appendChild(img);}}
+      if(it.isImage){{
+        const img=makeEl('img','item-img');
+        card.appendChild(img);
+        fetch('/api/img?id='+encodeURIComponent(it.id),{{headers:{{'X-ClipVertex-Token':TOKEN}}}})
+          .then(function(resp){{return resp.ok?resp.blob():null;}})
+          .then(function(blob){{
+            if(!blob)return;
+            const u=URL.createObjectURL(blob);
+            if(gen!==loadGen){{URL.revokeObjectURL(u);return;}}
+            activeBlobUrls.push(u);
+            img.src=u;
+          }}).catch(function(){{}});
+      }}
       else{{const p=makeEl('div','item-txt');p.textContent=it.text;card.appendChild(p);}}
       box.appendChild(card);
     }});
