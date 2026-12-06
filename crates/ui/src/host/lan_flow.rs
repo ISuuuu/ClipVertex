@@ -237,7 +237,6 @@ impl LanFlow {
         self.status = status.into();
     }
 
-    #[allow(dead_code)] // wired post-merge in host/mod.rs
     pub fn set_auto_mask(&self, enabled: bool) {
         if let Some(server) = self.server.as_ref() {
             server.set_auto_mask(enabled);

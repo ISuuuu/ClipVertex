@@ -423,6 +423,23 @@ impl HostState {
     /// Builds the host state around an already-created window handle.
     pub fn try_new(config: HostRuntimeConfig, hwnd: HWND) -> Result<Self, String> {
         let mut settings_mgr = SettingsManager::load_with_root(config.settings_root.clone());
+        let mut settings_dirty_for_dpapi = false;
+        let raw_pin = settings_mgr.settings.lan_peer_pin.trim().to_string();
+        if !raw_pin.is_empty() {
+            let was_plaintext = !raw_pin.starts_with("dpapi:");
+            match win::dpapi::unprotect_secret(&raw_pin) {
+                Some(plain) => {
+                    settings_mgr.settings.lan_peer_pin = plain;
+                    if was_plaintext {
+                        settings_dirty_for_dpapi = true;
+                    }
+                }
+                None => {
+                    settings_mgr.settings.lan_peer_pin.clear();
+                    settings_dirty_for_dpapi = true;
+                }
+            }
+        }
         settings_mgr.ensure_storage_directory_ready();
         let db =
             Arc::new(DatabaseService::open(&config.database_root).map_err(|err| err.to_string())?);
@@ -544,6 +561,9 @@ impl HostState {
         state
             .pool
             .set_max_history_count(state.settings_mgr.settings.max_history_count);
+        if settings_dirty_for_dpapi {
+            let _ = state.save_settings_protected();
+        }
         state.reload_all();
         Ok(state)
     }
@@ -803,6 +823,12 @@ impl HostState {
         }
     }
 
+    /// Saves settings with DPAPI protection applied to `lan_peer_pin` (SEC-06).
+    pub fn save_settings_protected(&self) -> domain::error::CoreResult<()> {
+        self.settings_mgr
+            .save_with_secret_protector(|pin| win::dpapi::protect_secret(pin).unwrap_or_default())
+    }
+
     /// Writes the settings file when the debounce window has elapsed.
     pub fn flush_settings_if_due(&mut self) -> bool {
         let Some(dirty_at) = self.settings_dirty_at else {
@@ -812,7 +838,7 @@ impl HostState {
             return false;
         }
         self.settings_dirty_at = None;
-        let _ = self.settings_mgr.save();
+        let _ = self.save_settings_protected();
         if !self.hwnd.0.is_null() {
             unsafe {
                 let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
@@ -827,7 +853,7 @@ impl HostState {
     /// Forces a settings write (used on exit).
     pub fn flush_settings_now(&mut self) {
         if self.settings_dirty_at.take().is_some() {
-            let _ = self.settings_mgr.save();
+            let _ = self.save_settings_protected();
         }
         if !self.hwnd.0.is_null() {
             unsafe {
@@ -1243,4 +1269,68 @@ pub fn parse_pairing_url(url: &str) -> (u16, String) {
         token = query.to_string();
     }
     (port, token)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_state_dpapi_protects_and_unprotects_lan_peer_pin() {
+        let root = std::env::temp_dir().join(format!(
+            "clipvertex_state_dpapi_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&root);
+        let config = HostRuntimeConfig {
+            settings_root: root.clone(),
+            database_root: root.clone(),
+            image_root: root.join("images"),
+            self_test: true,
+            ..Default::default()
+        };
+
+        let mut state = HostState::try_new(config.clone(), HWND::default()).expect("try_new 1");
+        state.settings_mgr.settings.lan_peer_pin = "ClipVertex-Peer-99".to_string();
+        state.mark_settings_dirty();
+        state.flush_settings_now();
+        assert_eq!(
+            state.settings_mgr.settings.lan_peer_pin,
+            "ClipVertex-Peer-99"
+        );
+
+        let settings_path = state.settings_mgr.portable_config_path();
+        let disk_raw = std::fs::read_to_string(&settings_path).expect("read settings.json");
+        assert!(!disk_raw.contains("ClipVertex-Peer-99"));
+        assert!(disk_raw.contains("dpapi:"));
+
+        let reloaded = HostState::try_new(config.clone(), HWND::default()).expect("try_new 2");
+        assert_eq!(
+            reloaded.settings_mgr.settings.lan_peer_pin,
+            "ClipVertex-Peer-99"
+        );
+        drop(reloaded);
+        drop(state);
+
+        // Verify legacy plaintext PIN is transparently decrypted in memory and
+        // upgraded to DPAPI ciphertext on disk during HostState::try_new.
+        let mut legacy = SettingsManager::load_with_root_no_save(root.clone());
+        legacy.settings.lan_peer_pin = "LegacyPlain-Pin-2026".to_string();
+        legacy.save().expect("save legacy plaintext");
+        let upgraded = HostState::try_new(config, HWND::default()).expect("try_new legacy");
+        assert_eq!(
+            upgraded.settings_mgr.settings.lan_peer_pin,
+            "LegacyPlain-Pin-2026"
+        );
+        let upgraded_disk =
+            std::fs::read_to_string(&settings_path).expect("read upgraded settings.json");
+        assert!(!upgraded_disk.contains("LegacyPlain-Pin-2026"));
+        assert!(upgraded_disk.contains("dpapi:"));
+        drop(upgraded);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

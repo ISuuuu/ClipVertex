@@ -540,6 +540,7 @@ fn import_backup(host: &Rc<RefCell<HostState>>) {
         allow_actions,
     ) {
         Ok(counts) => {
+            let _ = state.save_settings_protected();
             state.apply_settings_change();
             state.reload_all();
             let message = tr_fmt2(
@@ -657,10 +658,12 @@ fn browse_storage_dir(host: &Rc<RefCell<HostState>>) {
             state.config.database_root = path.clone();
             state.config.image_root = path.join("images");
             state.thumbs.clear();
+            let _ = state.save_settings_protected();
             state.apply_settings_change();
             state.reload_all();
         }
         Ok(false) => {
+            let _ = state.save_settings_protected();
             state.apply_settings_change();
         }
         Err(err) => {
@@ -1065,14 +1068,24 @@ fn simple_dispatch(state: &mut HostState, command: UiCommand) {
         UiCommand::InstallUpdateAndRestart => state.install_downloaded_update(),
         UiCommand::OpenUpdateInBrowser => {
             let fallback = format!("https://github.com/{}/releases", win::updater::GITHUB_REPO);
-            let url = state
+            let candidate = state
                 .update
                 .release
                 .as_ref()
                 .map(|r| r.html_url.as_str())
                 .filter(|u| !u.trim().is_empty())
                 .unwrap_or(&fallback);
-            win::sys_ctrl::open_external_http_url(url);
+            let safe_url = if win::updater::validate_update_url(
+                candidate,
+                win::updater::UpdateUrlPolicy::StrictGitHub,
+            )
+            .is_ok()
+            {
+                candidate
+            } else {
+                &fallback
+            };
+            win::sys_ctrl::open_external_http_url(safe_url);
         }
         UiCommand::StartBackfillOcr => {
             if state.ocr_backfill_progress.is_some() {
@@ -1177,9 +1190,15 @@ fn toggle_lan(state: &mut HostState) {
                 Some(trimmed.to_string())
             }
         };
+        let advertise_ip = win::sys_ctrl::get_best_lan_ip();
+        let bind_ip = if !advertise_ip.trim().is_empty() && advertise_ip != "127.0.0.1" {
+            advertise_ip.clone()
+        } else {
+            "0.0.0.0".to_string()
+        };
         let config = LanFlowConfig {
-            bind_ip: "0.0.0.0".to_string(),
-            advertise_ip: win::sys_ctrl::get_best_lan_ip(),
+            bind_ip,
+            advertise_ip,
             preferred_port: domain::lan_sync::DEFAULT_HTTP_PORT,
             auto_mask: settings.auto_mask_sensitive_data,
             peer_pin,
@@ -1543,8 +1562,11 @@ fn apply_setting_patch(state: &mut HostState, patch: SettingPatch) {
                         state.thumbs.clear();
                         state.reload_all();
                     }
+                    let _ = state.save_settings_protected();
                 }
-                Ok(false) => {}
+                Ok(false) => {
+                    let _ = state.save_settings_protected();
+                }
                 Err(err) => state.set_toast(err.to_string()),
             }
         }
