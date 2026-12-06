@@ -30,6 +30,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::database::DatabaseService;
@@ -53,6 +54,9 @@ const UDP_RATE_LIMIT: u32 = 20;
 const UDP_GLOBAL_RATE_LIMIT: u32 = 40;
 const RECENT_LAN_ITEMS_LIMIT: usize = 20;
 const LIMITER_MAX_ENTRIES: usize = 4096;
+const SESSION_COOKIE_NAME: &str = "cv_sid";
+const CLEAR_SESSION_COOKIE: &str = "cv_sid=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict";
+const MOBILE_WEB_TEMPLATE: &str = include_str!("lan_sync_web.html");
 const UDP_READ_TIMEOUT: Duration = Duration::from_millis(250);
 const DRAIN_BUDGET_WORKER: Duration = Duration::from_millis(50);
 const DRAIN_BUDGET_ACCEPT_503: Duration = Duration::from_millis(15);
@@ -630,26 +634,59 @@ fn handle_client(mut stream: TcpStream, peer: SocketAddr, shared: &Shared) {
                 "400 Bad Request",
                 "text/plain; charset=utf-8",
                 b"400 Bad Request",
+                &[],
             );
             return;
         }
         Err(_) => return,
     };
 
+    if head.method == "GET"
+        && head.path == "/favicon.ico"
+        && head
+            .headers
+            .get("content-length")
+            .is_none_or(|raw| raw.trim() == "0")
+    {
+        send_response_and_drain(
+            &mut stream,
+            "204 No Content",
+            "text/plain; charset=utf-8",
+            b"",
+            &[],
+        );
+        return;
+    }
+
     // Authentication is strictly first: no body allocation before this check.
+    // Cookie auth is restricted to HTML entry points so `/api/*` endpoints remain
+    // immune to CSRF.
+    let is_html_entry = head.method == "GET" && (head.path == "/" || head.path == "/index.html");
+    let cookie_token = extract_cookie(
+        head.headers.get("cookie").map(String::as_str),
+        SESSION_COOKIE_NAME,
+    );
     let provided = head
         .headers
         .get("x-clipvertex-token")
         .map(String::as_str)
         .or_else(|| head.query.get("t").map(String::as_str))
+        .or(if is_html_entry { cookie_token } else { None })
         .unwrap_or("");
     if !lan_crypto::constant_time_eq(provided.as_bytes(), shared.token.as_bytes()) {
         shared.limiter.record_failure(&peer_key);
+        let clear_headers = [("Set-Cookie", CLEAR_SESSION_COOKIE)];
+        let extra = if cookie_token.is_some() {
+            &clear_headers[..]
+        } else {
+            &[]
+        };
         send_response_and_drain(
             &mut stream,
             "403 Forbidden",
             "text/plain; charset=utf-8",
             b"403 Unauthorized Session Token. Please re-scan the QR code on ClipVertex.",
+            extra,
         );
         return;
     }
@@ -662,6 +699,7 @@ fn handle_client(mut stream: TcpStream, peer: SocketAddr, shared: &Shared) {
                 "501 Not Implemented",
                 "text/plain; charset=utf-8",
                 b"501 Transfer-Encoding: chunked is not supported",
+                &[],
             );
             return;
         }
@@ -676,6 +714,7 @@ fn handle_client(mut stream: TcpStream, peer: SocketAddr, shared: &Shared) {
                     "400 Bad Request",
                     "text/plain; charset=utf-8",
                     b"400 Invalid Content-Length",
+                    &[],
                 );
                 return;
             }
@@ -688,6 +727,7 @@ fn handle_client(mut stream: TcpStream, peer: SocketAddr, shared: &Shared) {
             "413 Payload Too Large",
             "text/plain; charset=utf-8",
             b"413 Payload Too Large",
+            &[],
         );
         return;
     }
@@ -707,6 +747,7 @@ fn handle_client(mut stream: TcpStream, peer: SocketAddr, shared: &Shared) {
                 "400 Bad Request",
                 "text/plain; charset=utf-8",
                 b"400 Truncated Body",
+                &[],
             );
             return;
         }
@@ -714,11 +755,17 @@ fn handle_client(mut stream: TcpStream, peer: SocketAddr, shared: &Shared) {
     };
 
     let response = route(&head, &body, shared);
+    let extra_refs: Vec<(&str, &str)> = response
+        .extra_headers
+        .iter()
+        .map(|(k, v)| (*k, v.as_str()))
+        .collect();
     send_response_and_drain(
         &mut stream,
         response.status,
         response.content_type,
         &response.body,
+        &extra_refs,
     );
 }
 
@@ -726,6 +773,7 @@ struct Response {
     status: &'static str,
     content_type: &'static str,
     body: Vec<u8>,
+    extra_headers: Vec<(&'static str, String)>,
 }
 
 impl Response {
@@ -734,6 +782,7 @@ impl Response {
             status,
             content_type: "text/plain; charset=utf-8",
             body: body.as_bytes().to_vec(),
+            extra_headers: Vec::new(),
         }
     }
 
@@ -742,6 +791,16 @@ impl Response {
             status,
             content_type: "application/json; charset=utf-8",
             body,
+            extra_headers: Vec::new(),
+        }
+    }
+
+    fn not_modified(etag: String) -> Self {
+        Self {
+            status: "304 Not Modified",
+            content_type: "",
+            body: Vec::new(),
+            extra_headers: vec![("ETag", etag)],
         }
     }
 }
@@ -752,8 +811,15 @@ fn route(head: &RequestHead, body: &[u8], shared: &Shared) -> Response {
             status: "200 OK",
             content_type: "text/html; charset=utf-8",
             body: build_mobile_web_app_html(&shared.token, &shared.lang).into_bytes(),
+            extra_headers: vec![(
+                "Set-Cookie",
+                format!(
+                    "{SESSION_COOKIE_NAME}={}; Path=/; HttpOnly; SameSite=Strict",
+                    shared.token
+                ),
+            )],
         },
-        ("GET", "/api/items") => Response::json("200 OK", items_json(shared)),
+        ("GET", "/api/items") => serve_items(head, shared),
         ("GET", "/api/img") => serve_image(head, shared),
         ("POST", "/api/text") => {
             let Ok(text) = String::from_utf8(body.to_vec()) else {
@@ -812,6 +878,10 @@ fn serve_image(head: &RequestHead, shared: &Shared) -> Response {
     if !path.starts_with(&images_dir) {
         return Response::text("404 Not Found", "Not Found");
     }
+    let if_none_match = head.headers.get("if-none-match").map(String::as_str);
+    if !item.sha256.is_empty() && etag_matches(if_none_match, &item.sha256) && path.is_file() {
+        return Response::not_modified(format!("\"{}\"", item.sha256));
+    }
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == ErrorKind::NotFound => {
@@ -824,22 +894,35 @@ fn serve_image(head: &RequestHead, shared: &Shared) -> Response {
     let Some((_ext, mime)) = sniff_image(&bytes) else {
         return Response::text("415 Unsupported Media Type", "Unsupported Media Type");
     };
+    let etag = if item.sha256.is_empty() {
+        short_sha256_hex(&bytes)
+    } else {
+        item.sha256
+    };
+    if etag_matches(if_none_match, &etag) {
+        return Response::not_modified(format!("\"{etag}\""));
+    }
     Response {
         status: "200 OK",
         content_type: mime,
         body: bytes,
+        extra_headers: vec![("ETag", format!("\"{etag}\""))],
     }
 }
 
-fn items_json(shared: &Shared) -> Vec<u8> {
+fn serve_items(head: &RequestHead, shared: &Shared) -> Response {
     let items = match shared
         .db
         .get_recent_items("", "all", RECENT_LAN_ITEMS_LIMIT)
     {
         Ok(items) => items,
-        Err(_) => return b"[]".to_vec(),
+        Err(_) => return Response::json("200 OK", b"[]".to_vec()),
     };
     let auto_mask = shared.auto_mask.load(Ordering::SeqCst);
+    let etag = compute_items_etag(&items, auto_mask);
+    if etag_matches(head.headers.get("if-none-match").map(String::as_str), &etag) {
+        return Response::not_modified(format!("\"{etag}\""));
+    }
     let dtos: Vec<MobileItemDto> = items
         .into_iter()
         .map(|item| {
@@ -878,7 +961,75 @@ fn items_json(shared: &Shared) -> Vec<u8> {
             }
         })
         .collect();
-    serde_json::to_vec(&dtos).unwrap_or_else(|_| b"[]".to_vec())
+    let body = serde_json::to_vec(&dtos).unwrap_or_else(|_| b"[]".to_vec());
+    Response {
+        status: "200 OK",
+        content_type: "application/json; charset=utf-8",
+        body,
+        extra_headers: vec![("ETag", format!("\"{etag}\""))],
+    }
+}
+
+fn short_sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    hex::encode(&digest[..16])
+}
+
+fn compute_items_etag(items: &[ClipboardItem], auto_mask: bool) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update([u8::from(auto_mask)]);
+    hasher.update((items.len() as u64).to_le_bytes());
+    for item in items {
+        hasher.update(item.id.to_le_bytes());
+        hasher.update([u8::from(item.is_pinned)]);
+        for field in [
+            item.item_type.as_str(),
+            item.created_at.as_str(),
+            item.summary.as_str(),
+            item.content.as_str(),
+            item.ocr_text.as_str(),
+        ] {
+            hasher.update((field.len() as u64).to_le_bytes());
+            hasher.update(field.as_bytes());
+        }
+    }
+    let digest = hasher.finalize();
+    hex::encode(&digest[..16])
+}
+
+fn etag_matches(if_none_match: Option<&str>, etag: &str) -> bool {
+    let Some(raw) = if_none_match else {
+        return false;
+    };
+    for candidate in raw.split(',') {
+        let trimmed = candidate.trim();
+        if trimmed == "*" {
+            return true;
+        }
+        let unweakened = trimmed.strip_prefix("W/").unwrap_or(trimmed).trim();
+        let unquoted = unweakened
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(unweakened);
+        if unquoted == etag {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_cookie<'a>(cookie_header: Option<&'a str>, name: &str) -> Option<&'a str> {
+    let header = cookie_header?;
+    for part in header.split(';') {
+        if let Some((k, v)) = part.trim().split_once('=') {
+            if k.trim() == name {
+                return Some(v.trim());
+            }
+        }
+    }
+    None
 }
 
 #[derive(Serialize)]
@@ -949,6 +1100,16 @@ fn parse_head(raw: Vec<u8>, header_end: usize) -> Option<RequestHead> {
             let val = value.trim().to_string();
             if key == "content-length" && headers.contains_key("content-length") {
                 return None;
+            }
+            if key == "cookie" {
+                headers
+                    .entry(key)
+                    .and_modify(|existing: &mut String| {
+                        existing.push_str("; ");
+                        existing.push_str(&val);
+                    })
+                    .or_insert(val);
+                continue;
             }
             headers.entry(key).or_insert(val);
         }
@@ -1047,21 +1208,32 @@ fn write_http(
     status: &str,
     content_type: &str,
     body: &[u8],
+    extra_headers: &[(&str, &str)],
 ) -> std::io::Result<()> {
-    let head = format!(
-        "HTTP/1.1 {status}\r\n\
-         Content-Type: {content_type}\r\n\
-         Content-Length: {}\r\n\
-         Cache-Control: no-store, no-cache\r\n\
+    let bodyless = status.starts_with("204") || status.starts_with("304");
+    let mut head = format!("HTTP/1.1 {status}\r\n");
+    if !bodyless {
+        head.push_str(&format!(
+            "Content-Type: {content_type}\r\nContent-Length: {}\r\n",
+            body.len()
+        ));
+    }
+    head.push_str(
+        "Cache-Control: no-store, no-cache\r\n\
          X-Content-Type-Options: nosniff\r\n\
          X-Frame-Options: DENY\r\n\
          Referrer-Policy: no-referrer\r\n\
-         Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src blob: data:; connect-src 'self'\r\n\
-         Connection: close\r\n\r\n",
-        body.len()
+         Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src blob: data:; connect-src 'self'\r\n",
     );
+    for (name, value) in extra_headers {
+        head.push_str(name);
+        head.push_str(": ");
+        head.push_str(value);
+        head.push_str("\r\n");
+    }
+    head.push_str("Connection: close\r\n\r\n");
     stream.write_all(head.as_bytes())?;
-    if !body.is_empty() {
+    if !bodyless && !body.is_empty() {
         stream.write_all(body)?;
     }
     stream.flush()
@@ -1070,8 +1242,14 @@ fn write_http(
 /// Writes a response and briefly drains unread request bytes before closing.
 /// Closing a socket that still has unread data makes Windows send an RST,
 /// which can discard the HTTP status before the peer reads it.
-fn send_response_and_drain(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) {
-    let _ = write_http(stream, status, content_type, body);
+fn send_response_and_drain(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+    extra_headers: &[(&str, &str)],
+) {
+    let _ = write_http(stream, status, content_type, body, extra_headers);
     drain_and_shutdown(stream, DRAIN_BUDGET_WORKER);
 }
 
@@ -1094,7 +1272,7 @@ fn drain_and_shutdown(stream: &mut TcpStream, budget: Duration) {
 fn reject_connection(mut stream: TcpStream, status: &str, body: &[u8], drain_budget: Duration) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_write_timeout(Some(Duration::from_millis(20)));
-    let _ = write_http(&mut stream, status, "text/plain; charset=utf-8", body);
+    let _ = write_http(&mut stream, status, "text/plain; charset=utf-8", body, &[]);
     drain_and_shutdown(&mut stream, drain_budget);
 }
 
@@ -1221,153 +1399,175 @@ fn ingest_image(
     true
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WebI18n<'a> {
+    expired_notice: &'a str,
+    retry_notice: &'a str,
+    count_fmt: &'a str,
+    copy: &'a str,
+    copied: &'a str,
+    copied_to_phone: &'a str,
+    copy_fail: &'a str,
+    save_img: &'a str,
+    sent_text: &'a str,
+    send_fail: &'a str,
+    sending_img: &'a str,
+    sent_img: &'a str,
+    img_send_fail: &'a str,
+    img_too_large: &'a str,
+    download_fail: &'a str,
+    expired_short: &'a str,
+    img_pending: &'a str,
+    img_loading: &'a str,
+    img_failed: &'a str,
+}
+
+fn escape_html(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn safe_script_json<T: Serialize>(value: &T) -> String {
+    serde_json::to_string(value)
+        .unwrap_or_else(|_| "{}".to_string())
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026")
+}
+
 fn build_mobile_web_app_html(token: &str, lang: &str) -> String {
-    let version = APP_VERSION;
-    let html_lang = if lang == "en-US" { "en" } else { "zh-CN" };
-    let risk_notice = crate::i18n::tr(lang, "LanSyncHttpRiskNotice");
-    format!(
-        r#"<!DOCTYPE html>
-<html lang="{html_lang}">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
-<title>ClipVertex v{version} 局域网双向快传</title>
-<style>
-*{{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent;}}
-body{{background:#111114;color:#f4f4f5;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;padding:16px;max-width:560px;margin:0 auto;}}
-.hdr{{display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;padding-bottom:10px;border-bottom:1px solid #27272e;}}
-.brand{{display:flex;align-items:center;gap:8px;font-weight:700;font-size:16px;}}
-.badge{{background:rgba(59,130,246,.16);color:#60a5fa;font-size:11px;padding:2px 8px;border-radius:6px;}}
-.card{{background:#18181c;border:1px solid #27272e;border-radius:12px;padding:14px;margin-bottom:14px;}}
-.title{{font-size:13px;font-weight:600;color:#8e8e96;margin-bottom:10px;display:flex;justify-content:space-between;align-items:center;}}
-textarea{{width:100%;height:96px;background:#111114;color:#f4f4f5;border:1px solid #27272e;border-radius:8px;padding:10px;font-size:14px;resize:none;outline:none;}}
-textarea:focus{{border-color:#3b82f6;}}
-.btn-row{{display:flex;gap:8px;margin-top:10px;}}
-.btn{{flex:1;padding:10px 12px;border-radius:8px;border:none;font-weight:600;font-size:13.5px;cursor:pointer;text-align:center;}}
-.btn-pri{{background:#3b82f6;color:#fff;}}
-.btn-sec{{background:#232329;color:#e4e4e7;border:1px solid #2e2e36;}}
-.item{{background:#111114;border:1px solid #27272e;border-radius:9px;padding:10px 12px;margin-bottom:8px;}}
-.item-top{{display:flex;justify-content:space-between;align-items:center;font-size:11px;color:#8e8e96;margin-bottom:6px;}}
-.item-txt{{font-size:13px;color:#e4e4e7;word-break:break-all;white-space:pre-wrap;max-height:110px;overflow:hidden;}}
-.item-img{{max-width:100%;max-height:180px;border-radius:6px;display:block;margin:4px 0;}}
-.copy-btn{{background:rgba(59,130,246,.16);color:#93c5fd;border:none;padding:4px 10px;border-radius:5px;font-size:11.5px;font-weight:600;cursor:pointer;}}
-.risk-note{{font-size:11.5px;color:#fbbf24;background:rgba(245,158,11,.10);border:1px solid rgba(245,158,11,.24);border-radius:8px;padding:8px 10px;margin-top:4px;text-align:center;line-height:1.45;}}
-#toast{{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#10b981;color:#fff;padding:8px 18px;border-radius:20px;font-size:13px;font-weight:600;display:none;}}
-</style>
-</head>
-<body>
-<div class="hdr">
-  <div class="brand">ClipVertex 局域网快传 <span class="badge">v{version} 离线直连</span></div>
-  <button class="copy-btn" id="refreshBtn">刷新</button>
-</div>
-<div class="card">
-  <div class="title"><span>发送到电脑剪贴板</span></div>
-  <textarea id="txtInput" placeholder="在此输入或粘贴文字，点击下方按钮秒传至电脑剪贴板..."></textarea>
-  <div class="btn-row">
-    <button class="btn btn-pri" id="sendTextBtn">发送文字</button>
-    <label class="btn btn-sec">发送图片<input type="file" accept="image/*" id="imgInput" style="display:none"></label>
-  </div>
-</div>
-<div class="card">
-  <div class="title"><span>电脑最近剪贴板</span><span id="cnt" style="font-size:11px">加载中...</span></div>
-  <div id="list"></div>
-</div>
-<div class="risk-note">{risk_notice}</div>
-<div id="toast"></div>
-<script>
-const TOKEN = "{token}";
-if(window.history&&window.history.replaceState){{try{{window.history.replaceState(null,'','/');}}catch(e){{}}}}
-let activeBlobUrls=[];
-let loadGen=0;
-function revokeBlobUrls(){{while(activeBlobUrls.length){{try{{URL.revokeObjectURL(activeBlobUrls.pop());}}catch(e){{}}}}}}
-function makeEl(tag, cls){{const el=document.createElement(tag);if(cls)el.className=cls;return el;}}
-function toast(msg){{const t=document.getElementById('toast');t.textContent=msg;t.style.display='block';setTimeout(function(){{t.style.display='none';}},2200);}}
-async function sendText(){{
-  const el=document.getElementById('txtInput');const val=el.value;if(!val||!val.trim())return;
-  try{{
-    const r=await fetch('/api/text',{{method:'POST',headers:{{'X-ClipVertex-Token':TOKEN}},body:val}});
-    if(r.ok){{el.value='';toast('已秒传至电脑剪贴板');loadItems();}}
-    else{{toast('发送失败 ('+r.status+')');}}
-  }}catch(e){{toast('发送失败');}}
-}}
-async function sendImage(input){{
-  const file=input.files[0];if(!file)return;
-  toast('正在直传图片...');
-  try{{
-    const buf=await file.arrayBuffer();
-    const r=await fetch('/api/image',{{method:'POST',headers:{{'X-ClipVertex-Token':TOKEN}},body:buf}});
-    if(r.ok){{input.value='';toast('图片已直传至电脑');loadItems();}}
-    else{{input.value='';toast('图片发送失败 ('+r.status+')');}}
-  }}catch(e){{input.value='';toast('图片发送失败');}}
-}}
-function fallbackCopy(t){{
-  const ta=document.createElement('textarea');ta.value=t;ta.style.position='fixed';ta.style.opacity='0';
-  document.body.appendChild(ta);ta.focus();ta.select();
-  const ok=document.execCommand('copy');document.body.removeChild(ta);
-  toast(ok?'已复制':'复制失败');
-}}
-function copyTxt(t){{
-  if(navigator.clipboard&&navigator.clipboard.writeText){{navigator.clipboard.writeText(t).then(function(){{toast('已复制到手机剪贴板');}}).catch(function(){{fallbackCopy(t);}});}}
-  else{{fallbackCopy(t);}}
-}}
-async function saveImage(id){{
-  try{{
-    const r=await fetch('/api/img?id='+encodeURIComponent(id),{{headers:{{'X-ClipVertex-Token':TOKEN}}}});
-    if(!r.ok){{toast('下载失败 ('+r.status+')');return;}}
-    const blob=await r.blob();
-    const u=URL.createObjectURL(blob);
-    const a=document.createElement('a');
-    a.href=u;
-    a.download='clipvertex-'+id;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    setTimeout(function(){{URL.revokeObjectURL(u);}},1000);
-  }}catch(e){{toast('下载失败');}}
-}}
-async function loadItems(){{
-  const gen=++loadGen;
-  try{{
-    const r=await fetch('/api/items',{{headers:{{'X-ClipVertex-Token':TOKEN}}}});
-    if(!r.ok)return;
-    const arr=await r.json();
-    if(gen!==loadGen)return;
-    document.getElementById('cnt').textContent=arr.length+' 条';
-    const box=document.getElementById('list');
-    revokeBlobUrls();
-    while(box.firstChild){{box.removeChild(box.firstChild);}}
-    arr.forEach(function(it){{
-      const card=makeEl('div','item');
-      const top=makeEl('div','item-top');
-      const meta=makeEl('span');meta.textContent=it.type+' · '+it.time;
-      const btn=makeEl('button','copy-btn');
-      btn.textContent=it.isImage?'保存原图':'复制';
-      btn.onclick=function(){{if(it.isImage){{saveImage(it.id);}}else{{copyTxt(it.text);}}}};
-      top.appendChild(meta);top.appendChild(btn);card.appendChild(top);
-      if(it.isImage){{
-        const img=makeEl('img','item-img');
-        card.appendChild(img);
-        fetch('/api/img?id='+encodeURIComponent(it.id),{{headers:{{'X-ClipVertex-Token':TOKEN}}}})
-          .then(function(resp){{return resp.ok?resp.blob():null;}})
-          .then(function(blob){{
-            if(!blob)return;
-            const u=URL.createObjectURL(blob);
-            if(gen!==loadGen){{URL.revokeObjectURL(u);return;}}
-            activeBlobUrls.push(u);
-            img.src=u;
-          }}).catch(function(){{}});
-      }}
-      else{{const p=makeEl('div','item-txt');p.textContent=it.text;card.appendChild(p);}}
-      box.appendChild(card);
-    }});
-  }}catch(e){{}}
-}}
-document.getElementById('refreshBtn').addEventListener('click',loadItems);
-document.getElementById('sendTextBtn').addEventListener('click',sendText);
-document.getElementById('imgInput').addEventListener('change',function(){{sendImage(this);}});
-loadItems();setInterval(loadItems,4000);
-</script>
-</body>
-</html>"#
-    )
+    let is_en = lang == "en-US";
+    let html_lang = if is_en { "en" } else { "zh-CN" };
+    let risk_notice = escape_html(crate::i18n::tr(lang, "LanSyncHttpRiskNotice"));
+    let i18n = if is_en {
+        WebI18n {
+            expired_notice: "Session expired. Please re-scan the QR code on ClipVertex.",
+            retry_notice: "Connection lost, retrying...",
+            count_fmt: "{n} items",
+            copy: "Copy",
+            copied: "Copied",
+            copied_to_phone: "Copied to clipboard",
+            copy_fail: "Copy failed",
+            save_img: "Save Image",
+            sent_text: "Sent to PC clipboard",
+            send_fail: "Send failed",
+            sending_img: "Uploading image...",
+            sent_img: "Image sent to PC",
+            img_send_fail: "Image upload failed",
+            img_too_large: "Image exceeds 16 MB limit",
+            download_fail: "Download failed",
+            expired_short: "Session expired, please re-scan",
+            img_pending: "Scroll to load image",
+            img_loading: "Loading image...",
+            img_failed: "Failed to load (tap to retry)",
+        }
+    } else {
+        WebI18n {
+            expired_notice: "当前会话已失效，请在 ClipVertex 局域网快传界面重新扫码连接。",
+            retry_notice: "连接已断开，正在重连...",
+            count_fmt: "{n} 条",
+            copy: "复制",
+            copied: "已复制",
+            copied_to_phone: "已复制到手机剪贴板",
+            copy_fail: "复制失败",
+            save_img: "保存原图",
+            sent_text: "已秒传至电脑剪贴板",
+            send_fail: "发送失败",
+            sending_img: "正在直传图片...",
+            sent_img: "图片已直传至电脑",
+            img_send_fail: "图片发送失败",
+            img_too_large: "图片超过 16 MB 限制",
+            download_fail: "下载失败",
+            expired_short: "会话已过期，请重新扫码",
+            img_pending: "滚动到此处加载图片",
+            img_loading: "正在加载图片...",
+            img_failed: "加载失败（点击重试）",
+        }
+    };
+
+    let replacements: &[(&str, &str)] = &[
+        ("__HTML_LANG__", html_lang),
+        (
+            "__PAGE_TITLE__",
+            if is_en {
+                "ClipVertex v__APP_VERSION__ LAN Drop"
+            } else {
+                "ClipVertex v__APP_VERSION__ 局域网双向快传"
+            },
+        ),
+        (
+            "__BRAND_TITLE__",
+            if is_en {
+                "ClipVertex LAN Drop"
+            } else {
+                "ClipVertex 局域网快传"
+            },
+        ),
+        (
+            "__SEND_TITLE__",
+            if is_en {
+                "Send to PC Clipboard"
+            } else {
+                "发送到电脑剪贴板"
+            },
+        ),
+        (
+            "__TEXT_PLACEHOLDER__",
+            if is_en {
+                "Type or paste text here to send instantly to your PC..."
+            } else {
+                "在此输入或粘贴文字，点击下方按钮秒传至电脑剪贴板..."
+            },
+        ),
+        (
+            "__SEND_TEXT_BTN__",
+            if is_en { "Send Text" } else { "发送文字" },
+        ),
+        (
+            "__SEND_IMAGE_BTN__",
+            if is_en { "Send Image" } else { "发送图片" },
+        ),
+        (
+            "__LIST_TITLE__",
+            if is_en {
+                "Recent PC Clipboard"
+            } else {
+                "电脑最近剪贴板"
+            },
+        ),
+        (
+            "__COUNT_INIT__",
+            if is_en { "Loading..." } else { "加载中..." },
+        ),
+        (
+            "__EMPTY_TEXT__",
+            if is_en {
+                "No clipboard items yet."
+            } else {
+                "暂无剪贴板记录"
+            },
+        ),
+        ("__RISK_NOTICE__", &risk_notice),
+    ];
+
+    let mut html = MOBILE_WEB_TEMPLATE.to_string();
+    for (key, value) in replacements {
+        html = html.replace(key, value);
+    }
+    html = html.replace("__APP_VERSION__", APP_VERSION);
+    let token_json = safe_script_json(&token);
+    let i18n_json = safe_script_json(&i18n);
+    html = html.replace("__TOKEN_JSON__", &token_json);
+    html.replace("__I18N_JSON__", &i18n_json)
 }

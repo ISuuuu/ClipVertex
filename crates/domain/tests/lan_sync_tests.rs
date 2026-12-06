@@ -822,3 +822,315 @@ fn mobile_html_contains_http_risk_notice_and_legacy_cbv4_emits_single_status_war
     drop(recorded);
     server.stop();
 }
+
+fn split_head_and_body(response: &[u8]) -> (&str, &[u8]) {
+    if let Some(pos) = response.windows(4).position(|w| w == b"\r\n\r\n") {
+        let head = std::str::from_utf8(&response[..pos]).unwrap_or("");
+        (head, &response[pos + 4..])
+    } else {
+        (std::str::from_utf8(response).unwrap_or(""), &[])
+    }
+}
+
+fn extract_header_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    for line in head.split("\r\n").skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case(name) {
+                return Some(v.trim());
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn manual_refresh_uses_httponly_cookie_and_cookie_cannot_access_api() {
+    let dir = TempDir::new("cookie_auth");
+    let db = Arc::new(DatabaseService::open(&dir).expect("db"));
+    let mut server = start_server(db, true, None, 16, Duration::from_secs(3));
+
+    let entry = http_request(
+        server.active_port,
+        "GET",
+        &format!("/?t={}", server.session_token),
+        None,
+        &[],
+        &[],
+    );
+    let (entry_head, _) = split_head_and_body(&entry);
+    assert!(entry_head.contains("200 OK"), "got: {entry_head}");
+    let set_cookie = extract_header_value(entry_head, "Set-Cookie").expect("Set-Cookie header");
+    let expected_cookie_pair = format!("cv_sid={}", server.session_token);
+    assert!(set_cookie.contains(&expected_cookie_pair));
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("SameSite=Strict"));
+    assert!(set_cookie.contains("Path=/"));
+
+    // Manual refresh (no ?t= and no X-ClipVertex-Token header) succeeds via Cookie on HTML entry points.
+    for path in ["/", "/index.html"] {
+        let refresh = http_request(
+            server.active_port,
+            "GET",
+            path,
+            None,
+            &[("Cookie", expected_cookie_pair.clone())],
+            &[],
+        );
+        let (head, body) = split_head_and_body(&refresh);
+        assert!(head.contains("200 OK"), "refresh {path} failed: {head}");
+        assert!(String::from_utf8_lossy(body).contains(&server.session_token));
+    }
+
+    // Cookie alone must NEVER authorize `/api/*` endpoints (CSRF protection).
+    for (method, path, body) in [
+        ("GET", "/api/items", &[][..]),
+        ("GET", "/api/img?id=1", &[][..]),
+        ("POST", "/api/text", b"csrf-text"),
+        (
+            "POST",
+            "/api/image",
+            &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A][..],
+        ),
+    ] {
+        let resp = http_request(
+            server.active_port,
+            method,
+            path,
+            None,
+            &[("Cookie", expected_cookie_pair.clone())],
+            body,
+        );
+        let (head, _) = split_head_and_body(&resp);
+        assert!(
+            head.contains("403 Forbidden"),
+            "cookie must not authorize {method} {path}, got: {head}"
+        );
+    }
+
+    // Stale/wrong cookie on `/` returns 403 and instructs browser to clear it.
+    let stale = http_request(
+        server.active_port,
+        "GET",
+        "/",
+        None,
+        &[("Cookie", "cv_sid=stale-token".to_string())],
+        &[],
+    );
+    let (stale_head, _) = split_head_and_body(&stale);
+    assert!(stale_head.contains("403 Forbidden"));
+    let cleared = extract_header_value(stale_head, "Set-Cookie").expect("clear Set-Cookie");
+    assert!(cleared.contains("Max-Age=0"));
+    server.stop();
+}
+
+#[test]
+fn favicon_returns_204_without_triggering_rate_limit() {
+    let dir = TempDir::new("favicon_204");
+    let db = Arc::new(DatabaseService::open(&dir).expect("db"));
+    let mut server = start_server(db, true, None, 16, Duration::from_secs(3));
+
+    for _ in 0..25 {
+        let resp = http_request(server.active_port, "GET", "/favicon.ico", None, &[], &[]);
+        let (head, body) = split_head_and_body(&resp);
+        assert!(head.contains("204 No Content"), "got: {head}");
+        assert!(body.is_empty(), "204 must have empty body");
+    }
+
+    // Subsequent authenticated request must not be 429 rate limited.
+    let ok = http_request(
+        server.active_port,
+        "GET",
+        "/api/items",
+        Some(&server.session_token),
+        &[],
+        &[],
+    );
+    assert!(body_text(&ok).contains("200 OK"));
+    server.stop();
+}
+
+#[test]
+fn items_and_image_endpoints_support_etag_and_304() {
+    let dir = TempDir::new("etag_304");
+    let db = Arc::new(DatabaseService::open(&dir).expect("db"));
+
+    let mut text = ClipboardItem {
+        item_type: ItemType::Text,
+        content: "password=SuperSecret123".to_string(),
+        summary: "password=SuperSecret123".to_string(),
+        ..Default::default()
+    };
+    db.insert_item(&mut text).expect("insert text");
+
+    let mut server = start_server(db.clone(), true, None, 16, Duration::from_secs(3));
+
+    let first = http_request(
+        server.active_port,
+        "GET",
+        "/api/items",
+        Some(&server.session_token),
+        &[],
+        &[],
+    );
+    let (first_head, first_body) = split_head_and_body(&first);
+    assert!(first_head.contains("200 OK"));
+    assert!(!first_body.is_empty());
+    let etag1 = extract_header_value(first_head, "ETag")
+        .expect("items ETag")
+        .to_string();
+
+    // Matching If-None-Match returns 304 with empty body.
+    let not_mod = http_request(
+        server.active_port,
+        "GET",
+        "/api/items",
+        Some(&server.session_token),
+        &[("If-None-Match", etag1.clone())],
+        &[],
+    );
+    let (nm_head, nm_body) = split_head_and_body(&not_mod);
+    assert!(nm_head.contains("304 Not Modified"), "got: {nm_head}");
+    assert!(nm_body.is_empty());
+
+    // Toggling auto_mask invalidates ETag.
+    server.set_auto_mask(false);
+    let after_mask_toggle = http_request(
+        server.active_port,
+        "GET",
+        "/api/items",
+        Some(&server.session_token),
+        &[("If-None-Match", etag1.clone())],
+        &[],
+    );
+    let (toggle_head, _) = split_head_and_body(&after_mask_toggle);
+    assert!(toggle_head.contains("200 OK"), "got: {toggle_head}");
+    let etag2 = extract_header_value(toggle_head, "ETag")
+        .expect("new items ETag")
+        .to_string();
+    assert_ne!(etag1, etag2);
+
+    // Inserting a new item also invalidates ETag.
+    let mut second = ClipboardItem {
+        item_type: ItemType::Text,
+        content: "another item".to_string(),
+        summary: "another item".to_string(),
+        ..Default::default()
+    };
+    db.insert_item(&mut second).expect("insert second");
+    let after_insert = http_request(
+        server.active_port,
+        "GET",
+        "/api/items",
+        Some(&server.session_token),
+        &[("If-None-Match", etag2.clone())],
+        &[],
+    );
+    let (ins_head, _) = split_head_and_body(&after_insert);
+    assert!(ins_head.contains("200 OK"));
+    let etag3 = extract_header_value(ins_head, "ETag")
+        .expect("third ETag")
+        .to_string();
+    assert_ne!(etag2, etag3);
+
+    // Image endpoint ETag & 304.
+    let png: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 9, 8, 7, 6];
+    let upload = http_request(
+        server.active_port,
+        "POST",
+        "/api/image",
+        Some(&server.session_token),
+        &[],
+        &png,
+    );
+    assert!(body_text(&upload).contains("200 OK"));
+    let img_id = db
+        .get_recent_items("", "all", 10)
+        .expect("query")
+        .into_iter()
+        .find(|it| it.item_type.is_image())
+        .expect("image item")
+        .id;
+
+    let img_resp = http_request(
+        server.active_port,
+        "GET",
+        &format!("/api/img?id={img_id}"),
+        Some(&server.session_token),
+        &[],
+        &[],
+    );
+    let (img_head, img_body) = split_head_and_body(&img_resp);
+    assert!(img_head.contains("200 OK"));
+    assert_eq!(img_body, png.as_slice());
+    let img_etag = extract_header_value(img_head, "ETag")
+        .expect("image ETag")
+        .to_string();
+
+    let img_304 = http_request(
+        server.active_port,
+        "GET",
+        &format!("/api/img?id={img_id}"),
+        Some(&server.session_token),
+        &[("If-None-Match", img_etag)],
+        &[],
+    );
+    let (img_304_head, img_304_body) = split_head_and_body(&img_304);
+    assert!(
+        img_304_head.contains("304 Not Modified"),
+        "got: {img_304_head}"
+    );
+    assert!(img_304_body.is_empty());
+
+    server.stop();
+}
+
+#[test]
+fn refactored_web_page_supports_incremental_sync_lazy_images_and_bilingual_ui() {
+    for (lang, expected_title, expected_btn) in [
+        ("zh-CN", "局域网快传", "发送文字"),
+        ("en-US", "LAN Drop", "Send Text"),
+    ] {
+        let dir = TempDir::new(&format!("web_ui_{lang}"));
+        let db = Arc::new(DatabaseService::open(&dir).expect("db"));
+        let options = LanSyncOptions {
+            bind_ip: "127.0.0.1".to_string(),
+            advertise_ip: "127.0.0.1".to_string(),
+            preferred_port: 0,
+            udp_port: 0,
+            lang: lang.to_string(),
+            ..Default::default()
+        };
+        let callback: Arc<dyn Fn(LanEvent) + Send + Sync> = Arc::new(|_| {});
+        let mut server =
+            LanSyncServer::start_with_options(options, db, callback).expect("start server");
+
+        let resp = http_request(
+            server.active_port,
+            "GET",
+            &format!("/?t={}", server.session_token),
+            None,
+            &[],
+            &[],
+        );
+        let (_, body_bytes) = split_head_and_body(&resp);
+        let html = String::from_utf8_lossy(body_bytes);
+
+        assert!(
+            html.contains(expected_title),
+            "missing {expected_title} in {lang}"
+        );
+        assert!(
+            html.contains(expected_btn),
+            "missing {expected_btn} in {lang}"
+        );
+        assert!(html.contains("If-None-Match"));
+        assert!(html.contains("IntersectionObserver"));
+        assert!(html.contains("visibilitychange"));
+        assert!(!html.contains("setInterval("));
+        assert!(!html.contains("innerHTML"));
+        assert!(!html.contains("window.open"));
+        assert!(!html.contains("__"));
+
+        server.stop();
+    }
+}
