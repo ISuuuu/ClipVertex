@@ -16,7 +16,7 @@
 
 use std::ffi::c_void;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
@@ -27,8 +27,10 @@ use domain::models::{now_iso_string, ClipboardItem, ItemType, OcrStatus};
 use win::clipboard::{decode_image_file_bgra, DibImage};
 use win::com::ComGuard;
 use win::media::query_current_media;
-use win::ocr::recognize_image_file;
-use win::sys_ctrl::{get_master_volume, get_screen_brightness};
+use win::ocr::try_recognize_image_file;
+use win::sys_ctrl::{
+    get_master_volume, get_screen_brightness, set_master_volume, set_screen_brightness,
+};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
@@ -43,8 +45,8 @@ pub const CLIPBOARD_QUEUE_CAPACITY: usize = 16;
 pub const OCR_QUEUE_CAPACITY: usize = 8;
 /// Thumbnail queue depth.
 pub const THUMBNAIL_QUEUE_CAPACITY: usize = 8;
-/// Hardware poll queue depth: one pending poll is enough, newer polls coalesce.
-pub const HARDWARE_QUEUE_CAPACITY: usize = 1;
+/// Hardware queue depth: bounded so rapid slider drags coalesce instead of blocking.
+pub const HARDWARE_QUEUE_CAPACITY: usize = 16;
 /// Orphan GC queue depth: a debounced GC only needs one pending request.
 pub const GC_QUEUE_CAPACITY: usize = 1;
 /// Default debounce window before an orphan sweep actually touches the disk.
@@ -70,6 +72,7 @@ struct Shared {
     latest_hardware: Mutex<Option<(i32, i32, bool, MediaSnapshot)>>,
     latest_ocr: Mutex<Option<(i64, OcrStatus, String)>>,
     deduplicate: AtomicBool,
+    max_history_count: AtomicI32,
     backfill_active: AtomicBool,
     backfill_cancel: AtomicBool,
     gc_debounce_ms: AtomicU64,
@@ -84,6 +87,7 @@ impl Shared {
             latest_hardware: Mutex::new(None),
             latest_ocr: Mutex::new(None),
             deduplicate: AtomicBool::new(true),
+            max_history_count: AtomicI32::new(1000),
             backfill_active: AtomicBool::new(false),
             backfill_cancel: AtomicBool::new(false),
             gc_debounce_ms: AtomicU64::new(DEFAULT_GC_DEBOUNCE.as_millis() as u64),
@@ -96,6 +100,10 @@ impl Shared {
 
     fn deduplicate(&self) -> bool {
         self.deduplicate.load(Ordering::SeqCst)
+    }
+
+    fn max_history_count(&self) -> i32 {
+        self.max_history_count.load(Ordering::SeqCst)
     }
 
     fn gc_debounce(&self) -> Duration {
@@ -219,11 +227,17 @@ impl WorkerPool {
         });
         let ocr_sender = ocr.cloned_sender();
 
+        let gc_shared = shared.clone();
+        let gc = Worker::spawn("clipvertex-image-gc", GC_QUEUE_CAPACITY, move |receiver| {
+            gc_loop(receiver, gc_shared);
+        });
+        let gc_sender = gc.cloned_sender();
+
         let clipboard_shared = shared.clone();
         let clipboard = Worker::spawn(
             "clipvertex-clipboard-persist",
             CLIPBOARD_QUEUE_CAPACITY,
-            move |receiver| clipboard_loop(receiver, clipboard_shared, ocr_sender),
+            move |receiver| clipboard_loop(receiver, clipboard_shared, ocr_sender, gc_sender),
         );
 
         let thumb_shared = shared.clone();
@@ -232,11 +246,6 @@ impl WorkerPool {
             THUMBNAIL_QUEUE_CAPACITY,
             move |receiver| thumbnail_loop(receiver, thumb_shared),
         );
-
-        let gc_shared = shared.clone();
-        let gc = Worker::spawn("clipvertex-image-gc", GC_QUEUE_CAPACITY, move |receiver| {
-            gc_loop(receiver, gc_shared);
-        });
 
         let hw_shared = shared.clone();
         let hardware = Worker::spawn(
@@ -269,6 +278,11 @@ impl WorkerPool {
     /// Mirrors `AppSettings::deduplicate_on_copy` (default on).
     pub fn set_deduplicate_on_copy(&mut self, enabled: bool) {
         self.shared.deduplicate.store(enabled, Ordering::SeqCst);
+    }
+
+    /// Mirrors `AppSettings::max_history_count` (default 1000).
+    pub fn set_max_history_count(&mut self, max: i32) {
+        self.shared.max_history_count.store(max, Ordering::SeqCst);
     }
 
     /// Debounce window applied before an orphan sweep (default 800 ms).
@@ -396,11 +410,12 @@ fn clipboard_loop(
     receiver: Receiver<WorkerRequest>,
     shared: Arc<Shared>,
     ocr_sender: Option<SyncSender<WorkerRequest>>,
+    gc_sender: Option<SyncSender<WorkerRequest>>,
 ) {
     while let Ok(request) = receiver.recv() {
         match request {
             WorkerRequest::PersistClipboard { payload } => {
-                persist_clipboard(&shared, ocr_sender.as_ref(), payload);
+                persist_clipboard(&shared, ocr_sender.as_ref(), gc_sender.as_ref(), payload);
             }
             WorkerRequest::Shutdown => break,
             _ => {}
@@ -411,8 +426,15 @@ fn clipboard_loop(
 fn persist_clipboard(
     shared: &Shared,
     ocr_sender: Option<&SyncSender<WorkerRequest>>,
+    gc_sender: Option<&SyncSender<WorkerRequest>>,
     payload: ClipboardCapturePayload,
 ) {
+    // S-05: never persist payloads captured from an unknown/elevated or
+    // privacy-masked source into the plaintext database.
+    if payload.from_private_source {
+        return;
+    }
+
     let Some(database) = shared.database() else {
         shared.publish(WorkerResponse::Failed {
             request_id: Some(payload.request_id),
@@ -497,6 +519,16 @@ fn persist_clipboard(
 
     match database.insert_item(&mut item) {
         Ok(item_id) => {
+            let max = shared.max_history_count();
+            if max > 0 {
+                if let Ok(pruned) = database.prune_old_items(max) {
+                    if pruned > 0 {
+                        if let Some(sender) = gc_sender {
+                            let _ = sender.try_send(WorkerRequest::GcOrphans);
+                        }
+                    }
+                }
+            }
             shared.publish(WorkerResponse::ClipboardStored {
                 request_id: payload.request_id,
                 item_id,
@@ -522,13 +554,13 @@ fn persist_clipboard(
 /// Builds the card summary shown in the list. Mirrors the legacy wording so the
 /// frozen view layer keeps rendering identical text.
 pub fn summarize_payload(payload: &ClipboardCapturePayload) -> String {
-    summarize_item(payload.item_type, &payload.content)
+    summarize_item(payload.item_type, &payload.content, payload.char_count)
 }
 
-fn summarize_item(item_type: ItemType, content: &str) -> String {
+fn summarize_item(item_type: ItemType, content: &str, char_count: i64) -> String {
     match item_type {
         ItemType::Image => {
-            let kb = content.len() as f64 / 1024.0;
+            let kb = char_count.max(0) as f64 / 1024.0;
             format!("[截图/图片] {kb:.1} KB")
         }
         ItemType::File => {
@@ -594,11 +626,10 @@ fn ocr_loop(receiver: Receiver<WorkerRequest>, shared: Arc<Shared>) {
 /// `get_images_missing_ocr` can never return the same row twice (audit R-09).
 fn run_single_ocr(shared: &Shared, item_id: i64, image_path: &Path, manual: bool) {
     let (mut status, mut text) = if image_path.is_file() {
-        let recognized = recognize_image_file(image_path);
-        if recognized.trim().is_empty() {
-            (OcrStatus::Empty, String::new())
-        } else {
-            (OcrStatus::Done, recognized)
+        match try_recognize_image_file(image_path) {
+            Ok(recognized) if recognized.trim().is_empty() => (OcrStatus::Empty, String::new()),
+            Ok(recognized) => (OcrStatus::Done, recognized),
+            Err(_) => (OcrStatus::Failed, String::new()),
         }
     } else {
         (OcrStatus::Failed, String::new())
@@ -814,33 +845,89 @@ fn box_end(index: u32, dst: u32, src: u32) -> usize {
 // Hardware poll worker (volume / brightness / media)
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CoalescedHardware {
+    poll: bool,
+    brightness: Option<i32>,
+    volume: Option<i32>,
+    shutdown: bool,
+}
+
+fn collect_hardware_batch(
+    first: WorkerRequest,
+    receiver: &Receiver<WorkerRequest>,
+) -> CoalescedHardware {
+    let mut batch = CoalescedHardware::default();
+    let mut apply = |request: WorkerRequest| match request {
+        WorkerRequest::Shutdown => {
+            batch.shutdown = true;
+            false
+        }
+        WorkerRequest::HardwarePoll => {
+            batch.poll = true;
+            true
+        }
+        WorkerRequest::SetHardware { brightness, volume } => {
+            batch.poll = true;
+            if let Some(value) = brightness {
+                batch.brightness = Some(value);
+            }
+            if let Some(value) = volume {
+                batch.volume = Some(value);
+            }
+            true
+        }
+        _ => true,
+    };
+
+    if !apply(first) {
+        return batch;
+    }
+    while let Ok(queued) = receiver.try_recv() {
+        if !apply(queued) {
+            break;
+        }
+    }
+    batch
+}
+
+fn publish_hardware_snapshot(shared: &Shared) {
+    let brightness = get_screen_brightness().unwrap_or(-1);
+    let (volume, muted) = get_master_volume().unwrap_or((-1, false));
+    let media = query_current_media();
+    let media = MediaSnapshot {
+        has_media: media.has_media,
+        is_playing: media.is_playing,
+        title: media.title,
+        artist: media.artist,
+        source_app_id: media.source_app_id,
+    };
+    *lock(&shared.latest_hardware) = Some((brightness, volume, muted, media.clone()));
+    shared.publish(WorkerResponse::HardwareSynced {
+        brightness,
+        volume,
+        muted,
+        media,
+    });
+}
+
 fn hardware_loop(receiver: Receiver<WorkerRequest>, shared: Arc<Shared>) {
     // R-02: without an owned apartment every WASAPI query fails and the old
     // code silently reported a fake 50% volume.
     let _com = ComGuard::mta();
     while let Ok(request) = receiver.recv() {
-        match request {
-            WorkerRequest::HardwarePoll => {
-                let brightness = get_screen_brightness().unwrap_or(-1);
-                let (volume, muted) = get_master_volume().unwrap_or((-1, false));
-                let media = query_current_media();
-                let media = MediaSnapshot {
-                    has_media: media.has_media,
-                    is_playing: media.is_playing,
-                    title: media.title,
-                    artist: media.artist,
-                    source_app_id: media.source_app_id,
-                };
-                *lock(&shared.latest_hardware) = Some((brightness, volume, muted, media.clone()));
-                shared.publish(WorkerResponse::HardwareSynced {
-                    brightness,
-                    volume,
-                    muted,
-                    media,
-                });
-            }
-            WorkerRequest::Shutdown => break,
-            _ => {}
+        let batch = collect_hardware_batch(request, &receiver);
+        if batch.shutdown {
+            break;
+        }
+        if let Some(value) = batch.brightness {
+            let _ = set_screen_brightness(value);
+        }
+        if let Some(value) = batch.volume {
+            let _ = set_master_volume(value);
+        }
+        if batch.poll {
+            publish_hardware_snapshot(&shared);
         }
     }
 }
@@ -945,24 +1032,82 @@ mod tests {
     #[test]
     fn summaries_match_the_legacy_wording() {
         assert_eq!(
-            summarize_item(ItemType::Text, "hello   world"),
+            summarize_item(ItemType::Text, "hello   world", 13),
             "hello world"
         );
         assert_eq!(
-            summarize_item(ItemType::Code, "let a = 1;"),
+            summarize_item(ItemType::Code, "let a = 1;", 10),
             "[代码] let a = 1;"
         );
         assert_eq!(
-            summarize_item(ItemType::File, "C:\\a\\one.txt"),
+            summarize_item(ItemType::File, "C:\\a\\one.txt", 12),
             "[文件] one.txt"
         );
         assert_eq!(
-            summarize_item(ItemType::File, "C:\\a\\one.txt\r\nC:\\a\\two.txt"),
+            summarize_item(ItemType::File, "C:\\a\\one.txt\r\nC:\\a\\two.txt", 26),
             "[文件列表] one.txt 等 2 个文件"
         );
+        assert_eq!(
+            summarize_item(
+                ItemType::Image,
+                "images/0123456789abcdef0123456789abcdef.png",
+                4096
+            ),
+            "[截图/图片] 4.0 KB"
+        );
         let long = "x".repeat(120);
-        let summary = summarize_item(ItemType::Text, &long);
+        let summary = summarize_item(ItemType::Text, &long, 120);
         assert!(summary.ends_with("..."));
         assert_eq!(summary.chars().count(), 83);
+    }
+
+    #[test]
+    fn hardware_batch_coalesces_to_latest_and_respects_shutdown() {
+        let (tx, rx) = sync_channel(8);
+        tx.send(WorkerRequest::SetHardware {
+            brightness: Some(25),
+            volume: None,
+        })
+        .unwrap();
+        tx.send(WorkerRequest::SetHardware {
+            brightness: Some(80),
+            volume: Some(35),
+        })
+        .unwrap();
+        tx.send(WorkerRequest::SetHardware {
+            brightness: None,
+            volume: Some(60),
+        })
+        .unwrap();
+        tx.send(WorkerRequest::HardwarePoll).unwrap();
+
+        let first = rx.recv().unwrap();
+        let batch = collect_hardware_batch(first, &rx);
+        assert_eq!(
+            batch,
+            CoalescedHardware {
+                poll: true,
+                brightness: Some(80),
+                volume: Some(60),
+                shutdown: false,
+            }
+        );
+
+        let (tx, rx) = sync_channel(8);
+        tx.send(WorkerRequest::SetHardware {
+            brightness: Some(15),
+            volume: None,
+        })
+        .unwrap();
+        tx.send(WorkerRequest::Shutdown).unwrap();
+        tx.send(WorkerRequest::SetHardware {
+            brightness: Some(95),
+            volume: None,
+        })
+        .unwrap();
+
+        let first = rx.recv().unwrap();
+        let batch = collect_hardware_batch(first, &rx);
+        assert!(batch.shutdown);
     }
 }

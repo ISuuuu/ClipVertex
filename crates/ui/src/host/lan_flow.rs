@@ -33,6 +33,36 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     }
 }
 
+fn enqueue_event(
+    inbox: &Mutex<VecDeque<LanInboundEvent>>,
+    paused: &AtomicBool,
+    event: LanInboundEvent,
+) -> bool {
+    if paused.load(Ordering::SeqCst) {
+        return false;
+    }
+    let mut queue = lock(inbox);
+    while queue.len() >= LAN_EVENT_QUEUE_CAPACITY {
+        queue.pop_front();
+    }
+    queue.push_back(event);
+    true
+}
+
+fn wake_lan_hwnd(notify_raw: isize) {
+    if notify_raw == 0 {
+        return;
+    }
+    unsafe {
+        let _ = PostMessageW(
+            HWND(notify_raw as *mut c_void),
+            WM_APP_LAN_EVENT,
+            WPARAM(0),
+            LPARAM(0),
+        );
+    }
+}
+
 /// Owns the LAN server and the event bridge.
 pub struct LanFlow {
     server: Option<LanSyncServer>,
@@ -84,38 +114,25 @@ impl LanFlow {
         let inbox = self.inbox.clone();
         let paused = self.paused.clone();
         let on_event: Arc<dyn Fn(LanEvent) + Send + Sync> = Arc::new(move |event| {
-            // A paused monitor must not consume *anything*: no queue entry, no
-            // wake-up, therefore no clipboard write on the UI thread.
-            if paused.load(Ordering::SeqCst) {
-                return;
-            }
             let Some(mapped) = map_event(event) else {
                 return;
             };
-            {
-                let mut queue = lock(&inbox);
-                while queue.len() >= LAN_EVENT_QUEUE_CAPACITY {
-                    queue.pop_front();
-                }
-                queue.push_back(mapped);
-            }
-            if notify_raw == 0 {
-                return;
-            }
-            unsafe {
-                let _ = PostMessageW(
-                    HWND(notify_raw as *mut c_void),
-                    WM_APP_LAN_EVENT,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
+            // A paused monitor must not consume *anything*: no queue entry, no
+            // wake-up, therefore no clipboard write on the UI thread.
+            if enqueue_event(&inbox, &paused, mapped) {
+                wake_lan_hwnd(notify_raw);
             }
         });
 
         let peer_pin = config.peer_pin.clone();
+        let bind_ip = if config.bind_ip.trim().is_empty() {
+            "0.0.0.0".to_string()
+        } else {
+            config.bind_ip.clone()
+        };
         let options = LanSyncOptions {
-            bind_ip: config.bind_ip.clone(),
-            advertise_ip: String::new(),
+            bind_ip,
+            advertise_ip: config.advertise_ip.clone(),
             preferred_port: config.preferred_port,
             auto_mask: config.auto_mask,
             // UDP peer sync stays disabled when no PIN is configured; the port
@@ -138,6 +155,9 @@ impl LanFlow {
         self.qr = encode_to_matrix(&url).ok();
         self.status = format!("✓ 局域网同步已启动：{url}");
         self.server = Some(server);
+        if notify_raw != 0 && self.push_inbound_event(LanInboundEvent::PairingReady { url }) {
+            wake_lan_hwnd(notify_raw);
+        }
         Ok(())
     }
 
@@ -196,17 +216,7 @@ impl LanFlow {
     /// Pushes one event through the same bounded path the server callback uses.
     /// Returns `false` while paused (the event is discarded).
     pub fn push_inbound_event(&self, event: LanInboundEvent) -> bool {
-        if self.paused.load(Ordering::SeqCst) {
-            return false;
-        }
-        {
-            let mut queue = lock(&self.inbox);
-            while queue.len() >= LAN_EVENT_QUEUE_CAPACITY {
-                queue.pop_front();
-            }
-            queue.push_back(event);
-        }
-        true
+        enqueue_event(&self.inbox, &self.paused, event)
     }
 
     /// Sends local text to LAN peers when the server and a peer PIN exist.
@@ -222,7 +232,8 @@ impl LanFlow {
     }
 }
 
-fn map_event(event: LanEvent) -> Option<LanInboundEvent> {
+/// Maps a core [`LanEvent`] into the UI-bound [`LanInboundEvent`].
+pub fn map_event(event: LanEvent) -> Option<LanInboundEvent> {
     match event {
         LanEvent::TextReceived { item, text } => {
             if text.trim().is_empty() {

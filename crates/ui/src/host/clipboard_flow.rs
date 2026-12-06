@@ -18,8 +18,9 @@ use win::clipboard::{
     ClipboardCapture, ClipboardGuard, ClipboardPayload, ClipboardPrivacyFlags,
 };
 use win::paste::{record_foreground_window, simulate_ctrl_v};
+use win::window_fx::bring_window_to_front;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::{IsWindow, SetForegroundWindow};
+use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 
 use crate::host::types::{ClipboardCapturePayload, WorkerRequest};
 use crate::host::workers::WorkerPool;
@@ -103,6 +104,11 @@ impl ClipboardFlow {
         self.guard.is_paused()
     }
 
+    /// Snapshots the current clipboard sequence number to suppress duplicate capture.
+    pub fn sync_clipboard_sequence(&mut self) {
+        self.last_sequence = clipboard_sequence_number();
+    }
+
     /// Called from `WM_CLIPBOARDUPDATE`; must filter privacy formats and
     /// suppress self-write loops before queueing a persistence job.
     pub fn on_clipboard_update(&mut self, pool: &WorkerPool) {
@@ -129,7 +135,7 @@ impl ClipboardFlow {
             return None;
         }
         let capture = capture_clipboard(&self.settings, &self.guard)?;
-        self.last_sequence = clipboard_sequence_number();
+        self.sync_clipboard_sequence();
         self.build_payload(capture)
     }
 
@@ -214,7 +220,7 @@ impl ClipboardFlow {
         }
         let hash = sha256_hex(text.as_bytes());
         self.guard.expect_self_write(&hash);
-        self.last_sequence = clipboard_sequence_number();
+        self.sync_clipboard_sequence();
         true
     }
 
@@ -227,9 +233,7 @@ impl ClipboardFlow {
         if !self.copy_text(text) {
             return false;
         }
-        unsafe {
-            let _ = SetForegroundWindow(target);
-        }
+        let _ = bring_window_to_front(target);
         std::thread::spawn(move || {
             std::thread::sleep(PASTE_DELAY);
             simulate_ctrl_v();

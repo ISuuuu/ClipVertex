@@ -13,13 +13,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use domain::database::DatabaseService;
+use domain::lan_sync::LanEvent;
 use domain::models::{ClipboardItem, ItemType, OcrStatus};
 use ui::host::clipboard_flow::ClipboardFlow;
-use ui::host::lan_flow::{LanFlow, LAN_EVENT_QUEUE_CAPACITY};
+use ui::host::lan_flow::{map_event, LanFlow, LAN_EVENT_QUEUE_CAPACITY};
 use ui::host::types::{
     ClipboardCapturePayload, LanFlowConfig, LanInboundEvent, WorkerRequest, WorkerResponse,
 };
-use ui::host::workers::WorkerPool;
+use ui::host::workers::{summarize_payload, WorkerPool};
 use win::clipboard::{encode_bgra_to_png, set_clipboard_text};
 use windows::Win32::Foundation::HWND;
 
@@ -162,6 +163,13 @@ fn stored(responses: &[WorkerResponse]) -> Vec<(u64, i64, bool)> {
 }
 
 fn ocr_finished(responses: &[WorkerResponse]) -> Vec<(i64, OcrStatus, String)> {
+    ocr_finished_with_manual(responses)
+        .into_iter()
+        .map(|(item_id, status, text, _)| (item_id, status, text))
+        .collect()
+}
+
+fn ocr_finished_with_manual(responses: &[WorkerResponse]) -> Vec<(i64, OcrStatus, String, bool)> {
     responses
         .iter()
         .filter_map(|response| match response {
@@ -169,8 +177,8 @@ fn ocr_finished(responses: &[WorkerResponse]) -> Vec<(i64, OcrStatus, String)> {
                 item_id,
                 status,
                 text,
-                manual: _,
-            } => Some((*item_id, *status, text.clone())),
+                manual,
+            } => Some((*item_id, *status, text.clone(), *manual)),
             _ => None,
         })
         .collect()
@@ -313,10 +321,11 @@ fn ocr_reaches_a_terminal_status_and_never_retries() {
     let responses = harness.drain_until(Duration::from_secs(30), |collected| {
         !ocr_finished(collected).is_empty()
     });
-    let finished = ocr_finished(&responses);
+    let finished = ocr_finished_with_manual(&responses);
     assert_eq!(finished.len(), 1, "exactly one OCR result for one request");
-    let (reported_id, status, _) = finished[0];
+    let (reported_id, status, _, manual) = finished[0];
     assert_eq!(reported_id, item_id);
+    assert!(manual, "manual OCR flag must be preserved");
     assert_ne!(status, OcrStatus::Pending);
     assert!(
         matches!(status, OcrStatus::Empty | OcrStatus::Done),
@@ -348,9 +357,49 @@ fn ocr_marks_a_missing_file_failed() {
     let responses = harness.drain_until(Duration::from_secs(30), |collected| {
         !ocr_finished(collected).is_empty()
     });
-    let finished = ocr_finished(&responses);
+    let finished = ocr_finished_with_manual(&responses);
     assert_eq!(finished.len(), 1);
     assert_eq!(finished[0].1, OcrStatus::Failed);
+    assert!(!finished[0].3, "non-manual flag must be preserved");
+    assert_eq!(harness.db().count_images_missing_ocr(), 0);
+}
+
+#[test]
+fn ocr_marks_corrupt_image_file_failed_and_preserves_manual_flag() {
+    let harness = Harness::new("ocr_corrupt");
+    let manual_path = harness.images_dir().join("corrupt_manual.png");
+    let auto_path = harness.images_dir().join("corrupt_auto.png");
+    fs::write(&manual_path, b"not a valid png").expect("write corrupt manual image");
+    fs::write(&auto_path, b"still not a valid png").expect("write corrupt auto image");
+
+    let manual_id = harness.insert_image("corrupt_manual.png");
+    let auto_id = harness.insert_image("corrupt_auto.png");
+
+    assert!(harness.pool().request_ocr(manual_id, &manual_path, true));
+    assert!(harness.pool().request_ocr(auto_id, &auto_path, false));
+
+    let responses = harness.drain_until(Duration::from_secs(30), |collected| {
+        ocr_finished(collected).len() >= 2
+    });
+    let finished = ocr_finished_with_manual(&responses);
+    assert_eq!(finished.len(), 2);
+
+    let manual_res = finished
+        .iter()
+        .find(|(id, _, _, _)| *id == manual_id)
+        .expect("manual ocr response");
+    assert_eq!(manual_res.1, OcrStatus::Failed);
+    assert!(manual_res.2.is_empty());
+    assert!(manual_res.3, "manual flag true must be preserved");
+
+    let auto_res = finished
+        .iter()
+        .find(|(id, _, _, _)| *id == auto_id)
+        .expect("auto ocr response");
+    assert_eq!(auto_res.1, OcrStatus::Failed);
+    assert!(auto_res.2.is_empty());
+    assert!(!auto_res.3, "manual flag false must be preserved");
+
     assert_eq!(harness.db().count_images_missing_ocr(), 0);
 }
 
@@ -588,4 +637,287 @@ fn lan_bridge_stop_is_safe_when_never_started() {
     assert!(flow.pairing_url().is_none());
     assert!(flow.qr_matrix().is_none());
     assert!(!flow.view_state().running);
+}
+
+#[test]
+fn summarize_payload_reports_image_byte_size_from_char_count() {
+    let image_payload = ClipboardCapturePayload {
+        request_id: 1,
+        item_type: ItemType::Image,
+        content: "images/0123456789abcdef0123456789abcdef.png".to_string(),
+        image_path: None,
+        source_app: "Snip".to_string(),
+        source_process: "snip.exe".to_string(),
+        sha256: "sha-img-size".to_string(),
+        char_count: 15_360,
+        captured_at: domain::models::now_iso_string(),
+        from_private_source: false,
+    };
+    assert_eq!(summarize_payload(&image_payload), "[截图/图片] 15.0 KB");
+
+    let fractional = ClipboardCapturePayload {
+        char_count: 1_536,
+        ..image_payload
+    };
+    assert_eq!(summarize_payload(&fractional), "[截图/图片] 1.5 KB");
+}
+
+#[test]
+fn persist_clipboard_skips_private_source_without_storing_or_failing() {
+    let harness = Harness::new("private_source");
+
+    let mut private_payload = text_payload(101, "elevated secret token", "sha-private-001");
+    private_payload.from_private_source = true;
+
+    let sentinel = text_payload(102, "normal public entry", "sha-public-002");
+
+    assert!(harness.pool().submit(WorkerRequest::PersistClipboard {
+        payload: private_payload,
+    }));
+    assert!(harness
+        .pool()
+        .submit(WorkerRequest::PersistClipboard { payload: sentinel }));
+
+    let responses = harness.drain_until(Duration::from_secs(15), |collected| {
+        stored(collected).iter().any(|(id, _, _)| *id == 102)
+    });
+    assert_eq!(count_rows_with_sha(harness.db(), "sha-private-001"), 0);
+    assert_eq!(count_rows_with_sha(harness.db(), "sha-public-002"), 1);
+    assert!(
+        stored(&responses).iter().all(|(id, _, _)| *id != 101),
+        "private payload must not emit ClipboardStored"
+    );
+    assert!(
+        !responses
+            .iter()
+            .any(|response| matches!(response, WorkerResponse::Failed { .. })),
+        "private payload skip must not emit an error response"
+    );
+
+    // Even if an identical SHA-256 exists from a non-private source, a private
+    // capture must not promote or mutate it.
+    let mut private_dup = text_payload(103, "normal public entry", "sha-public-002");
+    private_dup.source_app = "ElevatedApp".to_string();
+    private_dup.from_private_source = true;
+    let sentinel2 = text_payload(104, "second public entry", "sha-public-003");
+
+    assert!(harness.pool().submit(WorkerRequest::PersistClipboard {
+        payload: private_dup,
+    }));
+    assert!(harness
+        .pool()
+        .submit(WorkerRequest::PersistClipboard { payload: sentinel2 }));
+
+    let responses2 = harness.drain_until(Duration::from_secs(15), |collected| {
+        stored(collected).iter().any(|(id, _, _)| *id == 104)
+    });
+    assert!(stored(&responses2).iter().all(|(id, _, _)| *id != 103));
+    let rows = harness
+        .db()
+        .get_recent_items("", "all", 50)
+        .expect("query rows");
+    let existing = rows
+        .iter()
+        .find(|item| item.sha256 == "sha-public-002")
+        .expect("existing public row");
+    assert_eq!(existing.source_app, "Wave2BTest");
+}
+
+#[test]
+fn persist_clipboard_prunes_old_unprotected_items_and_triggers_gc() {
+    let mut harness = Harness::new("prune_and_gc");
+    harness.db().clear_all().expect("clear seed rows");
+    harness
+        .pool_mut()
+        .set_gc_debounce(Duration::from_millis(20));
+    harness.pool_mut().set_max_history_count(2);
+
+    let stale_path = harness.write_png("stale.png", 4, 4);
+    let old = SystemTime::now() - Duration::from_secs(3_600);
+    let file = fs::File::options()
+        .write(true)
+        .open(&stale_path)
+        .expect("open stale image");
+    file.set_times(fs::FileTimes::new().set_modified(old))
+        .expect("age stale image");
+    drop(file);
+
+    let mut stale_item = ClipboardItem {
+        item_type: ItemType::Image,
+        content: "images/stale.png".to_string(),
+        summary: "[截图/图片] 0.1 KB".to_string(),
+        created_at: "2020-01-01T00:00:00Z".to_string(),
+        sha256: "sha-stale-img".to_string(),
+        ..Default::default()
+    };
+    harness
+        .db()
+        .insert_item(&mut stale_item)
+        .expect("insert stale image");
+
+    let mut pinned_item = ClipboardItem {
+        item_type: ItemType::Text,
+        content: "pinned keep".to_string(),
+        summary: "pinned keep".to_string(),
+        created_at: "2020-01-01T00:00:01Z".to_string(),
+        is_pinned: true,
+        sha256: "sha-pinned-keep".to_string(),
+        ..Default::default()
+    };
+    harness
+        .db()
+        .insert_item(&mut pinned_item)
+        .expect("insert pinned item");
+
+    let mut tagged_item = ClipboardItem {
+        item_type: ItemType::Text,
+        content: "tagged keep".to_string(),
+        summary: "tagged keep".to_string(),
+        created_at: "2020-01-01T00:00:02Z".to_string(),
+        custom_tag: "work".to_string(),
+        sha256: "sha-tagged-keep".to_string(),
+        ..Default::default()
+    };
+    harness
+        .db()
+        .insert_item(&mut tagged_item)
+        .expect("insert tagged item");
+
+    let mut first_new = text_payload(201, "newer one", "sha-new-1");
+    first_new.captured_at = "2026-01-01T00:00:01Z".to_string();
+    assert!(harness
+        .pool()
+        .submit(WorkerRequest::PersistClipboard { payload: first_new }));
+    let _ = harness.drain_until(Duration::from_secs(15), |collected| {
+        stored(collected).iter().any(|(id, _, _)| *id == 201)
+    });
+
+    let mut second_new = text_payload(202, "newer two", "sha-new-2");
+    second_new.captured_at = "2026-01-01T00:00:02Z".to_string();
+    assert!(harness.pool().submit(WorkerRequest::PersistClipboard {
+        payload: second_new,
+    }));
+    let responses = harness.drain_until(Duration::from_secs(15), |collected| {
+        let has_stored = stored(collected).iter().any(|(id, _, _)| *id == 202);
+        let has_gc = collected
+            .iter()
+            .any(|response| matches!(response, WorkerResponse::GcFinished { .. }));
+        has_stored && has_gc
+    });
+
+    assert!(
+        responses.iter().any(
+            |response| matches!(response, WorkerResponse::GcFinished { removed } if *removed >= 1)
+        ),
+        "pruning an image row must trigger orphan image GC"
+    );
+    assert!(!stale_path.exists(), "pruned stale image must be collected");
+    assert_eq!(count_rows_with_sha(harness.db(), "sha-stale-img"), 0);
+    assert_eq!(count_rows_with_sha(harness.db(), "sha-new-1"), 1);
+    assert_eq!(count_rows_with_sha(harness.db(), "sha-new-2"), 1);
+    assert_eq!(count_rows_with_sha(harness.db(), "sha-pinned-keep"), 1);
+    assert_eq!(count_rows_with_sha(harness.db(), "sha-tagged-keep"), 1);
+}
+
+#[test]
+fn set_hardware_coalesces_and_handles_requests_without_blocking() {
+    let mut pool = WorkerPool::new(HWND::default());
+    let started = Instant::now();
+    for index in 0..64 {
+        let _ = pool.submit(WorkerRequest::SetHardware {
+            brightness: None,
+            volume: None,
+        });
+        if index % 4 == 0 {
+            let _ = pool.request_hardware_poll();
+        }
+    }
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "rapid SetHardware submissions must never block the caller"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut synced_count = 0usize;
+    while Instant::now() < deadline {
+        for response in pool.drain_responses() {
+            if let WorkerResponse::HardwareSynced { media, .. } = response {
+                let _ = (
+                    media.has_media,
+                    media.is_playing,
+                    &media.title,
+                    &media.artist,
+                    &media.source_app_id,
+                );
+                synced_count += 1;
+            }
+        }
+        if synced_count > 0 && pool.hardware_placeholder().is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(synced_count > 0, "expected at least one HardwareSynced");
+    assert!(pool.hardware_placeholder().is_some());
+    pool.shutdown();
+}
+
+#[test]
+fn clipboard_flow_sync_sequence_and_null_paste_target() {
+    let mut flow = ClipboardFlow::new();
+    flow.sync_clipboard_sequence();
+    assert!(!flow.paste_plain("no valid target window"));
+}
+
+#[test]
+fn lan_status_event_maps_to_status_text_and_preserves_pairing_url() {
+    let mapped =
+        map_event(LanEvent::Status("peer connected".to_string())).expect("status event must map");
+    match mapped {
+        LanInboundEvent::StatusText { running, message } => {
+            assert!(running);
+            assert_eq!(message, "peer connected");
+        }
+        other => panic!("unexpected mapped event: {other:?}"),
+    }
+
+    assert!(map_event(LanEvent::TextReceived {
+        item: ClipboardItem::default(),
+        text: "   ".to_string(),
+    })
+    .is_none());
+
+    let harness = Harness::new("lan_status");
+    let mut flow = LanFlow::new();
+    let config = LanFlowConfig {
+        bind_ip: "   ".to_string(),
+        advertise_ip: "127.0.0.1".to_string(),
+        preferred_port: 0,
+        auto_mask: true,
+        peer_pin: None,
+        request_timeout_ms: 1_000,
+    };
+
+    flow.start(harness.db().clone(), HWND::default(), config)
+        .expect("blank bind_ip must fall back to 0.0.0.0 and use advertise_ip");
+    let url = flow.pairing_url().expect("pairing url");
+    assert!(
+        url.starts_with("http://127.0.0.1:"),
+        "expected advertise_ip in pairing url, got {url}"
+    );
+
+    let status_event = map_event(LanEvent::Status("sync status notice".to_string())).unwrap();
+    assert!(flow.push_inbound_event(status_event));
+    let drained = flow.drain_events();
+    assert_eq!(drained.len(), 1);
+    assert!(matches!(
+        &drained[0],
+        LanInboundEvent::StatusText { running: true, message } if message == "sync status notice"
+    ));
+
+    flow.set_status("sync status notice");
+    assert_eq!(flow.pairing_url().as_deref(), Some(url.as_str()));
+    assert_eq!(flow.view_state().url, url);
+    assert_eq!(flow.view_state().status, "sync status notice");
+    flow.stop();
 }
