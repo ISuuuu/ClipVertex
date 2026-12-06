@@ -80,6 +80,10 @@ pub(crate) fn paint(state: &mut HostState) {
     let caret = layout.caret_anchor_dip;
 
     if !is_sidebar {
+        if rt.is_some() {
+            rt = None;
+            thumbs.clear();
+        }
         if layered.is_none() {
             layered = crate::gfx::LayeredSurface::new(&gfx, px_w, px_h).ok();
         }
@@ -97,6 +101,10 @@ pub(crate) fn paint(state: &mut HostState) {
             }
         }
     } else {
+        if layered.is_some() {
+            layered = None;
+            thumbs.clear();
+        }
         if rt.is_none() {
             rt = gfx
                 .create_hwnd_target(state.hwnd, px_w, px_h, 96.0 * dpi)
@@ -389,10 +397,16 @@ fn on_mouse_wheel(state: &mut HostState, wparam: WPARAM) {
         state.actions_scroll_y,
         state.pills_scroll_x,
     );
-    if state.sidebar_view == crate::contracts::SidebarView::Settings {
+    let in_settings = (state.is_sidebar()
+        && state.sidebar_view == crate::contracts::SidebarView::Settings)
+        || (!state.is_sidebar()
+            && state.overlay == crate::contracts::ActiveOverlay::CenteredSettings);
+    let in_actions =
+        state.is_sidebar() && state.sidebar_view == crate::contracts::SidebarView::Actions;
+    if in_settings {
         state.settings_scroll_y =
             clamp_scroll(state.settings_scroll_y - step, state.settings_max_scroll);
-    } else if state.sidebar_view == crate::contracts::SidebarView::Actions {
+    } else if in_actions {
         state.actions_scroll_y =
             clamp_scroll(state.actions_scroll_y - step, state.actions_max_scroll);
     } else {
@@ -787,6 +801,7 @@ fn on_dpi_changed(host: &Rc<RefCell<HostState>>, wparam: WPARAM, lparam: LPARAM)
     let state = &mut *guard;
     state.dpi_scale = new_dpi as f32 / 96.0;
     state.rt = None;
+    state.thumbs.clear();
     let width = suggested.right - suggested.left;
     let height = suggested.bottom - suggested.top;
     unsafe {
@@ -813,6 +828,7 @@ fn on_size(host: &Rc<RefCell<HostState>>) {
         return;
     };
     guard.rt = None;
+    guard.thumbs.clear();
     guard.invalidate();
 }
 

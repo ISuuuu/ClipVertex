@@ -10,8 +10,8 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use domain::models::{now_iso_string, ClipboardItem, ItemType, ThemeKind};
-use ui::contracts::{FocusedField, SettingPatch, SidebarView, UiCommand};
+use domain::models::{now_iso_string, ClipboardItem, ItemType, ThemeKind, WindowMode};
+use ui::contracts::{ActiveOverlay, FocusedField, SettingPatch, SidebarView, UiCommand};
 use ui::host::commands;
 use ui::host::state::{HostState, SETTINGS_SAVE_DEBOUNCE};
 use ui::host::types::{ClipboardCapturePayload, WorkerRequest, WorkerResponse};
@@ -283,5 +283,77 @@ fn manual_dnd_pauses_clipboard_and_lan_together() {
         let state = host.borrow();
         assert!(!state.clip_flow.is_paused());
         assert!(!state.lan_flow.is_paused());
+    }
+}
+
+#[test]
+fn window_mode_switch_syncs_settings_view_and_clears_transient_state() {
+    let mut state = build_state("window_mode_sync");
+    state.hover_pt = Some((20.0, 30.0));
+    state.focused = FocusedField::Blacklist;
+    state.outside_armed = true;
+
+    let host = Rc::new(RefCell::new(state));
+    commands::dispatch(&host, UiCommand::OpenSettings);
+    {
+        let state = host.borrow();
+        assert!(state.is_sidebar());
+        assert_eq!(state.sidebar_view, SidebarView::Settings);
+        assert_eq!(state.overlay, ActiveOverlay::None);
+    }
+
+    // Switching Sidebar(Settings) -> Centered must leave SidebarView on
+    // Clipboard, carry settings into CenteredSettings, and clear transient UI state.
+    commands::dispatch(
+        &host,
+        UiCommand::UpdateSetting(SettingPatch::WindowMode(WindowMode::Centered)),
+    );
+    {
+        let state = host.borrow();
+        assert!(!state.is_sidebar());
+        assert_eq!(state.presented_window_mode, WindowMode::Centered);
+        assert_eq!(state.sidebar_view, SidebarView::Clipboard);
+        assert_eq!(state.overlay, ActiveOverlay::CenteredSettings);
+        assert!(state.hover_pt.is_none());
+        assert_eq!(state.focused, FocusedField::None);
+        assert!(!state.outside_armed);
+    }
+
+    // Re-applying the same mode must be idempotent and keep CenteredSettings open.
+    commands::dispatch(
+        &host,
+        UiCommand::UpdateSetting(SettingPatch::WindowMode(WindowMode::Centered)),
+    );
+    {
+        let state = host.borrow();
+        assert_eq!(state.sidebar_view, SidebarView::Clipboard);
+        assert_eq!(state.overlay, ActiveOverlay::CenteredSettings);
+    }
+
+    // Switching Centered(CenteredSettings) -> Sidebar must move settings back
+    // into SidebarView::Settings and clear the centered overlay.
+    commands::dispatch(
+        &host,
+        UiCommand::UpdateSetting(SettingPatch::WindowMode(WindowMode::Sidebar)),
+    );
+    {
+        let state = host.borrow();
+        assert!(state.is_sidebar());
+        assert_eq!(state.presented_window_mode, WindowMode::Sidebar);
+        assert_eq!(state.sidebar_view, SidebarView::Settings);
+        assert_eq!(state.overlay, ActiveOverlay::None);
+    }
+
+    // Switching from a non-settings sidebar tab (Actions) -> Centered must
+    // reset sidebar_view to Clipboard without opening CenteredSettings.
+    commands::dispatch(&host, UiCommand::SwitchTab(SidebarView::Actions));
+    commands::dispatch(
+        &host,
+        UiCommand::UpdateSetting(SettingPatch::WindowMode(WindowMode::Centered)),
+    );
+    {
+        let state = host.borrow();
+        assert_eq!(state.sidebar_view, SidebarView::Clipboard);
+        assert_eq!(state.overlay, ActiveOverlay::None);
     }
 }

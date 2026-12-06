@@ -26,6 +26,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use domain::i18n::tr;
+use domain::models::WindowMode;
 use domain::theme::compute_alphas;
 use win::clipboard::attach_clipboard_listener;
 use win::hotkey::{
@@ -46,9 +47,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, GetWindowLongPtrW,
     GetWindowRect, KillTimer, LoadCursorW, RegisterClassW, SetForegroundWindow,
     SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON, HWND_NOTOPMOST,
-    HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MSG, SWP_NOACTIVATE, SW_HIDE, SW_SHOW, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, GWL_EXSTYLE, HICON,
+    HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MSG, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::contracts::{ActiveOverlay, SidebarView};
@@ -163,6 +165,7 @@ impl HostState {
     }
 
     pub(crate) fn apply_target_geometry(&mut self) {
+        self.outside_armed = false;
         let geometry = self.compute_target_geometry();
         let z_order = if self.is_sidebar() {
             HWND_TOPMOST
@@ -211,14 +214,77 @@ impl HostState {
         }
     }
 
+    /// Synchronizes view/overlay state with `settings.window_mode` and resets
+    /// Win32 `WS_EX_LAYERED` + D2D surfaces whenever the presentation mode
+    /// flips between `Sidebar` (`SetLayeredWindowAttributes`) and `Centered`
+    /// (`UpdateLayeredWindow`).
+    pub(crate) fn sync_window_mode_transition(&mut self) -> bool {
+        let target_mode = self.settings_mgr.settings.window_mode;
+        let mode_changed = self.presented_window_mode != target_mode;
+        let in_settings = self.sidebar_view == SidebarView::Settings
+            || self.overlay == ActiveOverlay::CenteredSettings;
+
+        if target_mode == WindowMode::Centered {
+            self.sidebar_view = SidebarView::Clipboard;
+            if in_settings {
+                self.overlay = ActiveOverlay::CenteredSettings;
+            }
+        } else if self.overlay == ActiveOverlay::CenteredSettings {
+            self.sidebar_view = SidebarView::Settings;
+            self.overlay = ActiveOverlay::None;
+        }
+
+        if mode_changed {
+            self.cancel_hover_preview();
+            self.focused = crate::contracts::FocusedField::None;
+            self.dragging_slider = None;
+            self.hover_pt = None;
+            self.hover_command = None;
+            self.hovered_card_idx = None;
+            self.hovered_card_rect = None;
+            self.outside_armed = false;
+
+            // Release existing D2D targets and cached bitmaps before resetting
+            // WS_EX_LAYERED so no DXGI/D2D resource stays bound to the old mode.
+            self.rt = None;
+            self.layered = None;
+            self.thumbs.clear();
+
+            if !self.hwnd.0.is_null() {
+                unsafe {
+                    let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+                    let cleared = ex & !(WS_EX_LAYERED.0 as isize);
+                    SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, cleared);
+                    SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, cleared | (WS_EX_LAYERED.0 as isize));
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        HWND::default(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    );
+                }
+            }
+            self.presented_window_mode = target_mode;
+        }
+
+        mode_changed
+    }
+
     /// Re-applies window styles/geometry after a mode or theme change.
     pub(crate) fn restyle_window_styles(&mut self) {
+        let mode_changed = self.sync_window_mode_transition();
         if self.hwnd.0.is_null() {
             return;
         }
         self.apply_visual_chrome();
         if self.visible {
             self.apply_target_geometry();
+            if mode_changed {
+                wnd_proc::paint(self);
+            }
         }
     }
 
@@ -818,4 +884,184 @@ pub fn run_app(config: HostRuntimeConfig, app_icon: Option<HICON>) -> Result<(),
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contracts::{SettingPatch, UiCommand};
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, PM_REMOVE, WM_QUIT};
+
+    struct LiveWindowGuard {
+        hwnd: HWND,
+        root: std::path::PathBuf,
+    }
+
+    impl Drop for LiveWindowGuard {
+        fn drop(&mut self) {
+            if !self.hwnd.0.is_null() {
+                if let Some(host) = host_from(self.hwnd) {
+                    if let Ok(mut guard) = host.try_borrow_mut() {
+                        guard.shutdown();
+                    }
+                }
+                unsafe {
+                    let _ = DestroyWindow(self.hwnd);
+                    take_host_slot(self.hwnd);
+                    let mut msg = MSG::default();
+                    while PeekMessageW(&mut msg, HWND::default(), WM_QUIT, WM_QUIT, PM_REMOVE)
+                        .as_bool()
+                    {}
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn live_window_mode_switch_roundtrip_presents_both_layered_modes() {
+        let _com = win::com::ComGuard::sta();
+        let root = std::env::temp_dir().join(format!(
+            "clipvertex_live_mode_switch_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create temp root");
+
+        let hwnd = unsafe {
+            let instance =
+                windows::Win32::System::LibraryLoader::GetModuleHandleW(None).expect("module");
+            let class_str = format!("ClipVertexTestHost_{}", std::process::id());
+            let class_name = to_wide(&class_str);
+            let class = WNDCLASSW {
+                style: CS_DBLCLKS,
+                lpfnWndProc: Some(wnd_proc::main_wnd_proc),
+                hInstance: instance.into(),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                lpszClassName: PCWSTR(class_name.as_ptr()),
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&class);
+
+            CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+                PCWSTR(class_name.as_ptr()),
+                w!("ClipVertexTest"),
+                WS_POPUP,
+                -32000,
+                0,
+                360,
+                720,
+                HWND::default(),
+                windows::Win32::UI::WindowsAndMessaging::HMENU::default(),
+                instance,
+                None,
+            )
+            .expect("CreateWindowExW")
+        };
+
+        let _guard = LiveWindowGuard {
+            hwnd,
+            root: root.clone(),
+        };
+
+        let config = HostRuntimeConfig::new(root.clone(), root);
+        let state = HostState::try_new(config, hwnd).expect("HostState::try_new");
+        let host = install_host(hwnd, state);
+
+        // Initial visible Sidebar(Settings) frame rendered with ID2D1HwndRenderTarget.
+        {
+            let mut state = host.borrow_mut();
+            state.sidebar_view = SidebarView::Settings;
+            state.apply_visual_chrome();
+            state.apply_target_geometry();
+            state.visible = true;
+            wnd_proc::paint(&mut state);
+            assert!(state.is_sidebar());
+            assert!(
+                state.rt.is_some(),
+                "sidebar mode must create an HWND render target"
+            );
+            assert!(
+                state.layered.is_none(),
+                "sidebar mode must not create a ULW surface"
+            );
+        }
+
+        // Hot-switch Sidebar(Settings) -> Centered on the exact same HWND.
+        crate::host::commands::dispatch(
+            &host,
+            UiCommand::UpdateSetting(SettingPatch::WindowMode(WindowMode::Centered)),
+        );
+        {
+            let state = host.borrow();
+            assert!(!state.is_sidebar());
+            assert_eq!(state.presented_window_mode, WindowMode::Centered);
+            assert_eq!(state.sidebar_view, SidebarView::Clipboard);
+            assert_eq!(state.overlay, ActiveOverlay::CenteredSettings);
+            assert!(
+                state.rt.is_none(),
+                "old HWND render target must be released when switching to centered"
+            );
+            assert!(
+                state.layered.is_some(),
+                "UpdateLayeredWindow must succeed after WS_EX_LAYERED reset"
+            );
+            assert!(
+                state
+                    .layout
+                    .hit_zones
+                    .iter()
+                    .any(|zone| zone.command == UiCommand::CloseSettings),
+                "centered settings drawer hit zone must be present"
+            );
+            let mut rect = RECT::default();
+            unsafe {
+                GetWindowRect(hwnd, &mut rect).expect("GetWindowRect");
+            }
+            let expected_w = (CENTERED_DIP_W * state.dpi_scale).round() as i32;
+            assert!(
+                ((rect.right - rect.left) - expected_w).abs() <= 1,
+                "window width {} must match centered width {expected_w}",
+                rect.right - rect.left
+            );
+        }
+
+        // Switch back Centered -> Sidebar on the same HWND.
+        crate::host::commands::dispatch(
+            &host,
+            UiCommand::UpdateSetting(SettingPatch::WindowMode(WindowMode::Sidebar)),
+        );
+        {
+            let state = host.borrow();
+            assert!(state.is_sidebar());
+            assert_eq!(state.presented_window_mode, WindowMode::Sidebar);
+            assert_eq!(state.sidebar_view, SidebarView::Settings);
+            assert_eq!(state.overlay, ActiveOverlay::None);
+            assert!(
+                state.layered.is_none(),
+                "ULW surface must be released when switching back to sidebar"
+            );
+            assert!(
+                state.rt.is_some(),
+                "sidebar HWND render target must be recreated cleanly"
+            );
+        }
+
+        // Switch Sidebar -> Centered a second time to verify repeated toggles stay clean.
+        crate::host::commands::dispatch(
+            &host,
+            UiCommand::UpdateSetting(SettingPatch::WindowMode(WindowMode::Centered)),
+        );
+        {
+            let state = host.borrow();
+            assert!(state.rt.is_none());
+            assert!(state.layered.is_some());
+            assert_eq!(state.sidebar_view, SidebarView::Clipboard);
+            assert_eq!(state.overlay, ActiveOverlay::CenteredSettings);
+        }
+
+        drop(host);
+    }
 }

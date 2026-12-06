@@ -255,6 +255,9 @@ pub struct HostState {
     pub thumbs: ThumbCache,
 
     // Window / input transient state.
+    /// Window mode whose Win32 layered presentation (`SLWA` vs `ULW`) is
+    /// currently committed on `hwnd`.
+    pub presented_window_mode: WindowMode,
     pub lang: String,
     pub visible: bool,
     pub dpi_scale: f32,
@@ -295,6 +298,7 @@ impl HostState {
         }
 
         let lang = settings_mgr.settings.language.clone();
+        let initial_window_mode = settings_mgr.settings.window_mode;
         let scratchpad = settings_mgr.settings.scratchpad_content.clone();
         let blacklist = settings_mgr.settings.custom_privacy_blacklist.clone();
         let paused_at_start = settings_mgr.settings.is_manual_dnd_mode;
@@ -366,6 +370,7 @@ impl HostState {
             rt: None,
             layered: None,
             thumbs: ThumbCache::new(),
+            presented_window_mode: initial_window_mode,
             lang,
             visible: false,
             dpi_scale: 1.0,
