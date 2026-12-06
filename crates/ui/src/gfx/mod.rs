@@ -3,8 +3,8 @@
 //! The frozen view API is kept byte-for-byte compatible. Implementation
 //! details are strictly non-visual:
 //!
-//! * process-wide D2D / DWrite / WIC factories (created once, cloned per use),
-//! * a per-canvas solid-colour brush pool keyed by RGBA,
+//! * process-wide D2D / DWrite / WIC factories (lazily initialized with retry on failure),
+//! * a single reusable mutable primary brush (`SetColor`) plus a per-canvas syntax-effect brush pool,
 //! * a reusable `ID2D1Layer` pool for rounded geometric clips,
 //! * a byte/entry-bounded LRU thumbnail cache with deterministic synchronous
 //!   loading (required by the offscreen golden gate).
@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 use std::path::Path;
 use std::ptr;
-use std::sync::OnceLock;
+use std::sync::Mutex;
 
 use domain::theme::Rgba;
 use windows::core::{w, Interface, PCWSTR};
@@ -117,12 +117,33 @@ struct SharedFactories {
 unsafe impl Send for SharedFactories {}
 unsafe impl Sync for SharedFactories {}
 
-static SHARED: OnceLock<Option<SharedFactories>> = OnceLock::new();
+static SHARED: Mutex<Option<SharedFactories>> = Mutex::new(None);
 
-fn shared_factories() -> Option<&'static SharedFactories> {
-    SHARED
-        .get_or_init(|| unsafe { create_shared_factories().ok() })
-        .as_ref()
+fn get_or_init_slot<T, R, E>(
+    slot: &Mutex<Option<T>>,
+    create: impl FnOnce() -> Result<T, E>,
+    project: impl FnOnce(&T) -> R,
+) -> Result<R, E> {
+    let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.is_none() {
+        let created = create()?;
+        *guard = Some(created);
+    }
+    Ok(project(guard.as_ref().expect("slot initialized")))
+}
+
+fn shared_factories() -> windows::core::Result<(ID2D1Factory, IDWriteFactory, IWICImagingFactory)> {
+    get_or_init_slot(
+        &SHARED,
+        || unsafe { create_shared_factories() },
+        |shared| {
+            (
+                shared.d2d.clone(),
+                shared.dwrite.clone(),
+                clone_shared_wic(shared.wic_raw),
+            )
+        },
+    )
 }
 
 unsafe fn create_shared_factories() -> windows::core::Result<SharedFactories> {
@@ -164,15 +185,7 @@ pub struct GfxContext {
 
 impl GfxContext {
     pub fn new() -> windows::core::Result<Self> {
-        let shared = shared_factories().ok_or_else(|| {
-            windows::core::Error::new(
-                windows::Win32::Foundation::E_FAIL,
-                "failed to initialize shared graphics factories",
-            )
-        })?;
-        let d2d = shared.d2d.clone();
-        let dwrite = shared.dwrite.clone();
-        let wic = clone_shared_wic(shared.wic_raw);
+        let (d2d, dwrite, wic) = shared_factories()?;
 
         unsafe {
             let mk = |family: PCWSTR,
@@ -556,7 +569,8 @@ pub struct Canvas<'a> {
     pub gfx: &'a GfxContext,
     pub rt: &'a ID2D1RenderTarget,
     pub thumbs: &'a mut ThumbCache,
-    brushes: RefCell<HashMap<u32, ID2D1SolidColorBrush>>,
+    primary_brush: RefCell<Option<ID2D1SolidColorBrush>>,
+    effect_brushes: RefCell<HashMap<u32, ID2D1SolidColorBrush>>,
     layer_pool: RefCell<Vec<ID2D1Layer>>,
     layer_stack: RefCell<Vec<ID2D1Layer>>,
 }
@@ -567,15 +581,36 @@ impl<'a> Canvas<'a> {
             gfx,
             rt,
             thumbs,
-            brushes: RefCell::new(HashMap::new()),
+            primary_brush: RefCell::new(None),
+            effect_brushes: RefCell::new(HashMap::new()),
             layer_pool: RefCell::new(Vec::new()),
             layer_stack: RefCell::new(Vec::new()),
         }
     }
 
-    fn brush(&self, color: Rgba) -> Option<ID2D1SolidColorBrush> {
+    /// Reuses a single mutable brush updated via `SetColor` so normal draw
+    /// primitives do not allocate a fresh COM brush per color.
+    fn with_primary_brush(&self, color: Rgba, draw: impl FnOnce(&ID2D1SolidColorBrush)) {
+        let d2d_col = d2d_color(color);
+        let mut slot = self.primary_brush.borrow_mut();
+        let brush = if let Some(brush) = slot.as_ref() {
+            unsafe {
+                brush.SetColor(&d2d_col);
+            }
+            brush
+        } else {
+            let Ok(created) = (unsafe { self.rt.CreateSolidColorBrush(&d2d_col, None) }) else {
+                return;
+            };
+            slot.insert(created)
+        };
+        draw(brush);
+    }
+
+    /// Distinct brushes per syntax color are required for `IDWriteTextLayout::SetDrawingEffect`.
+    fn effect_brush(&self, color: Rgba) -> Option<ID2D1SolidColorBrush> {
         let key = u32::from_le_bytes([color.r, color.g, color.b, color.a]);
-        if let Some(b) = self.brushes.borrow().get(&key) {
+        if let Some(b) = self.effect_brushes.borrow().get(&key) {
             return Some(b.clone());
         }
         let b = unsafe {
@@ -583,7 +618,7 @@ impl<'a> Canvas<'a> {
                 .CreateSolidColorBrush(&d2d_color(color), None)
                 .ok()?
         };
-        self.brushes.borrow_mut().insert(key, b.clone());
+        self.effect_brushes.borrow_mut().insert(key, b.clone());
         Some(b)
     }
 
@@ -667,77 +702,65 @@ impl<'a> Canvas<'a> {
     }
 
     pub fn fill_rect(&self, rect: RectF, color: Rgba) {
-        if let Some(b) = self.brush(color) {
-            unsafe {
-                self.rt.FillRectangle(&rect.to_d2d(), &b);
-            }
-        }
+        self.with_primary_brush(color, |b| unsafe {
+            self.rt.FillRectangle(&rect.to_d2d(), b);
+        });
     }
 
     pub fn fill_rounded(&self, rect: RectF, radius: f32, color: Rgba) {
-        if let Some(b) = self.brush(color) {
-            let rr = D2D1_ROUNDED_RECT {
-                rect: rect.to_d2d(),
-                radiusX: radius,
-                radiusY: radius,
-            };
-            unsafe {
-                self.rt.FillRoundedRectangle(&rr, &b);
-            }
-        }
+        let rr = D2D1_ROUNDED_RECT {
+            rect: rect.to_d2d(),
+            radiusX: radius,
+            radiusY: radius,
+        };
+        self.with_primary_brush(color, |b| unsafe {
+            self.rt.FillRoundedRectangle(&rr, b);
+        });
     }
 
     pub fn stroke_rounded(&self, rect: RectF, radius: f32, width: f32, color: Rgba) {
-        if let Some(b) = self.brush(color) {
-            let rr = D2D1_ROUNDED_RECT {
-                rect: rect.to_d2d(),
-                radiusX: radius,
-                radiusY: radius,
-            };
-            unsafe {
-                self.rt.DrawRoundedRectangle(&rr, &b, width, None);
-            }
-        }
+        let rr = D2D1_ROUNDED_RECT {
+            rect: rect.to_d2d(),
+            radiusX: radius,
+            radiusY: radius,
+        };
+        self.with_primary_brush(color, |b| unsafe {
+            self.rt.DrawRoundedRectangle(&rr, b, width, None);
+        });
     }
 
     pub fn fill_circle(&self, cx: f32, cy: f32, r: f32, color: Rgba) {
-        if let Some(b) = self.brush(color) {
-            let el = D2D1_ELLIPSE {
-                point: D2D_POINT_2F { x: cx, y: cy },
-                radiusX: r,
-                radiusY: r,
-            };
-            unsafe {
-                self.rt.FillEllipse(&el, &b);
-            }
-        }
+        let el = D2D1_ELLIPSE {
+            point: D2D_POINT_2F { x: cx, y: cy },
+            radiusX: r,
+            radiusY: r,
+        };
+        self.with_primary_brush(color, |b| unsafe {
+            self.rt.FillEllipse(&el, b);
+        });
     }
 
     pub fn stroke_circle(&self, cx: f32, cy: f32, r: f32, stroke: f32, color: Rgba) {
-        if let Some(b) = self.brush(color) {
-            let el = D2D1_ELLIPSE {
-                point: D2D_POINT_2F { x: cx, y: cy },
-                radiusX: r,
-                radiusY: r,
-            };
-            unsafe {
-                self.rt.DrawEllipse(&el, &b, stroke, None);
-            }
-        }
+        let el = D2D1_ELLIPSE {
+            point: D2D_POINT_2F { x: cx, y: cy },
+            radiusX: r,
+            radiusY: r,
+        };
+        self.with_primary_brush(color, |b| unsafe {
+            self.rt.DrawEllipse(&el, b, stroke, None);
+        });
     }
 
     pub fn draw_line(&self, x1: f32, y1: f32, x2: f32, y2: f32, stroke: f32, color: Rgba) {
-        if let Some(b) = self.brush(color) {
-            unsafe {
-                self.rt.DrawLine(
-                    D2D_POINT_2F { x: x1, y: y1 },
-                    D2D_POINT_2F { x: x2, y: y2 },
-                    &b,
-                    stroke,
-                    None,
-                );
-            }
-        }
+        self.with_primary_brush(color, |b| unsafe {
+            self.rt.DrawLine(
+                D2D_POINT_2F { x: x1, y: y1 },
+                D2D_POINT_2F { x: x2, y: y2 },
+                b,
+                stroke,
+                None,
+            );
+        });
     }
 
     pub fn draw_text(
@@ -752,10 +775,9 @@ impl<'a> Canvas<'a> {
         if text.is_empty() || rect.w <= 1.0 || rect.h <= 1.0 {
             return;
         }
-        let Some(b) = self.brush(color) else { return };
         let fmt = self.gfx.format(role);
-        unsafe {
-            let wide: Vec<u16> = text.encode_utf16().collect();
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        self.with_primary_brush(color, |b| unsafe {
             if let Ok(layout) = self.gfx.dwrite.CreateTextLayout(&wide, fmt, rect.w, rect.h) {
                 let ta = match align {
                     TextAlign::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -774,7 +796,7 @@ impl<'a> Canvas<'a> {
                         y: rect.y,
                     },
                     &layout,
-                    &b,
+                    b,
                     D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 );
             } else {
@@ -782,12 +804,12 @@ impl<'a> Canvas<'a> {
                     &wide,
                     fmt,
                     &rect.to_d2d(),
-                    &b,
+                    b,
                     D2D1_DRAW_TEXT_OPTIONS_CLIP,
                     DWRITE_MEASURING_MODE_NATURAL,
                 );
             }
-        }
+        });
     }
 
     pub fn draw_colored_runs(&self, runs: &[(&str, Rgba)], rect: RectF, role: FontRole) {
@@ -820,20 +842,18 @@ impl<'a> Canvas<'a> {
             let _ = layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
 
             // Reuse pooled brushes; distinct brushes per unique syntax colour.
-            let mut color_brushes: Vec<ID2D1SolidColorBrush> = Vec::new();
             for &(start, len, col) in &ranges {
-                let Some(brush) = self.brush(col) else {
+                let Some(brush) = self.effect_brush(col) else {
                     continue;
                 };
-                color_brushes.push(brush);
                 let tr = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_RANGE {
                     startPosition: start,
                     length: len,
                 };
-                let _ = layout.SetDrawingEffect(&color_brushes[color_brushes.len() - 1], tr);
+                let _ = layout.SetDrawingEffect(&brush, tr);
             }
 
-            if let Some(default_b) = self.brush(ranges[0].2) {
+            if let Some(default_b) = self.effect_brush(ranges[0].2) {
                 self.rt.DrawTextLayout(
                     D2D_POINT_2F {
                         x: rect.x,
@@ -901,5 +921,49 @@ impl<'a> Canvas<'a> {
             );
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_slot_retries_after_initial_error_then_reuses_success() {
+        let slot: Mutex<Option<usize>> = Mutex::new(None);
+        let mut calls = 0usize;
+
+        let first = get_or_init_slot(
+            &slot,
+            || {
+                calls += 1;
+                Err::<usize, &'static str>("com not initialized")
+            },
+            |v| *v,
+        );
+        assert_eq!(first, Err("com not initialized"));
+        assert_eq!(calls, 1);
+
+        let second = get_or_init_slot(
+            &slot,
+            || {
+                calls += 1;
+                Ok::<usize, &'static str>(42)
+            },
+            |v| *v,
+        );
+        assert_eq!(second, Ok(42));
+        assert_eq!(calls, 2);
+
+        let third = get_or_init_slot(
+            &slot,
+            || {
+                calls += 1;
+                Ok::<usize, &'static str>(99)
+            },
+            |v| *v,
+        );
+        assert_eq!(third, Ok(42));
+        assert_eq!(calls, 2);
     }
 }

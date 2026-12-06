@@ -64,6 +64,10 @@ impl<'a, 'b> ViewCtx<'a, 'b> {
         self.out.hit_clip_stack.clear();
         self.hovered_card_idx = None;
         self.hovered_card_rect = None;
+        self.pills_max_scroll_x = 0.0;
+        self.out.hovered_card_id = None;
+        self.out.hovered_card_rect = None;
+        self.out.pills_max_scroll_x = 0.0;
     }
 
     pub fn finish(&mut self) {
@@ -73,9 +77,9 @@ impl<'a, 'b> ViewCtx<'a, 'b> {
         self.out.pills_max_scroll_x = self.pills_max_scroll_x;
         self.out.hovered_card_rect = self.hovered_card_rect;
         self.out.caret_anchor_dip = self.caret_anchor_dip;
-        if let Some(idx) = self.hovered_card_idx {
-            self.out.hovered_card_id = self.model.cards.get(idx).map(|c| c.id);
-        }
+        self.out.hovered_card_id = self
+            .hovered_card_idx
+            .and_then(|idx| self.model.cards.get(idx).map(|c| c.id));
     }
 
     pub fn push_hit(&mut self, rect: RectF, command: UiCommand, hand_cursor: bool) {
@@ -132,5 +136,116 @@ impl<'a, 'b> Deref for ViewCtx<'a, 'b> {
 
     fn deref(&self) -> &Self::Target {
         self.model
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use domain::models::{AppSettings, DbStats};
+
+    use super::*;
+    use crate::contracts::{
+        ActiveOverlay, CardViewItem, FocusedField, MediaView, SidebarView, TextBufferView,
+    };
+
+    fn test_card(id: i64) -> CardViewItem {
+        CardViewItem {
+            id,
+            item_type: domain::models::ItemType::Text,
+            content: "hello".into(),
+            summary: "hello".into(),
+            source_app: "App".into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            is_pinned: false,
+            char_count: 5,
+            custom_tag: String::new(),
+            ocr_text: String::new(),
+            full_image_path: String::new(),
+            is_ocr_keyword_matched: false,
+            sensitive: None,
+        }
+    }
+
+    fn test_model<'a>(
+        settings: &'a AppSettings,
+        stats: &'a DbStats,
+        cards: &'a [CardViewItem],
+    ) -> UiRenderModel<'a> {
+        UiRenderModel {
+            settings,
+            lang: "zh-CN",
+            cards,
+            custom_tags: &[],
+            stats,
+            paste_queue: &[],
+            external_batch_items: &[],
+            revealed_masks: &[],
+            active_category: "all",
+            selected_index: 0,
+            hovered_card_idx: None,
+            hovered_card_rect: None,
+            multi_select_mode: false,
+            selected_card_ids: &[],
+            external_batch_active: false,
+            sidebar_view: SidebarView::Clipboard,
+            overlay: ActiveOverlay::None,
+            focused: FocusedField::None,
+            is_pinned: false,
+            search_input: TextBufferView::default(),
+            scratchpad_input: TextBufferView::default(),
+            scratchpad_expanded: false,
+            blacklist_input: TextBufferView::default(),
+            add_tag_name: TextBufferView::default(),
+            add_tag_icon: TextBufferView::default(),
+            add_tag_template: TextBufferView::default(),
+            add_action_name: TextBufferView::default(),
+            add_action_cmd: TextBufferView::default(),
+            add_action_hotkey: TextBufferView::default(),
+            add_action_activate: false,
+            list_scroll_y: 0.0,
+            list_max_scroll: 0.0,
+            settings_scroll_y: 0.0,
+            settings_max_scroll: 0.0,
+            actions_scroll_y: 0.0,
+            actions_max_scroll: 0.0,
+            pills_scroll_x: 0.0,
+            pills_max_scroll_x: 48.0,
+            dragging_slider: None,
+            slider_track_rect: RectF::default(),
+            brightness: 50,
+            volume: 50,
+            vol_muted: false,
+            media: MediaView::default(),
+            memory_text: "",
+            toast: None,
+            lan: None,
+            ocr_backfill_progress: None,
+            caret_anchor_dip: (0.0, 0.0),
+        }
+    }
+
+    #[test]
+    fn begin_frame_and_finish_clear_stale_hover_and_pills_scroll() {
+        let settings = AppSettings::default();
+        let stats = DbStats::default();
+        let cards = [test_card(99)];
+        let model = test_model(&settings, &stats, &cards);
+        let mut out = FrameLayoutOutput {
+            hovered_card_id: Some(99),
+            hovered_card_rect: Some(RectF::new(10.0, 20.0, 300.0, 80.0)),
+            pills_max_scroll_x: 48.0,
+            ..Default::default()
+        };
+
+        let mut ctx = ViewCtx::new(&model, &mut out);
+        ctx.begin_frame();
+        assert_eq!(ctx.out.hovered_card_id, None);
+        assert_eq!(ctx.out.hovered_card_rect, None);
+        assert_eq!(ctx.out.pills_max_scroll_x, 0.0);
+
+        ctx.finish();
+        assert_eq!(out.hovered_card_id, None);
+        assert_eq!(out.hovered_card_rect, None);
+        assert_eq!(out.pills_max_scroll_x, 0.0);
     }
 }
