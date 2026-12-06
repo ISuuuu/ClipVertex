@@ -1,4 +1,4 @@
-//! Card, tag and tray context menus plus the shell dialogs (Wave 2-C).
+//! Card and tag context menus plus the shell dialogs (Wave 2-C).
 //!
 //! Audit items addressed here:
 //!
@@ -31,7 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::contracts::CardViewItem;
-use crate::host::types::{CardMenuChoice, TrayMenuChoice};
+use crate::host::types::CardMenuChoice;
 
 pub type MenuOutcome = Option<CardMenuChoice>;
 
@@ -48,12 +48,6 @@ const CMD_CLEAR_TAG: u32 = 1010;
 const CMD_NEW_TAG: u32 = 1011;
 const CMD_DELETE: u32 = 1012;
 const CMD_TAG_BASE: u32 = 2000;
-
-const CMD_TRAY_SHOW: u32 = 3001;
-const CMD_TRAY_SETTINGS: u32 = 3002;
-const CMD_TRAY_PAUSE: u32 = 3003;
-const CMD_TRAY_LAN_URL: u32 = 3004;
-const CMD_TRAY_EXIT: u32 = 3005;
 
 const DELETE_TAG_CMD: u32 = 4001;
 
@@ -79,6 +73,43 @@ fn track_at_cursor(menu: &OwnedMenu, hwnd: HWND) -> u32 {
         let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
     }
     command.0 as u32
+}
+
+/// Populates tag assignment, clear-tag and create-new items into `menu`.
+fn populate_tag_menu(menu: &OwnedMenu, lang: &str, card: &CardViewItem, tags: &[CustomTagItem]) {
+    for (index, tag) in tags.iter().enumerate() {
+        let mark = if card.custom_tag == tag.tag_name {
+            "✓ "
+        } else {
+            ""
+        };
+        let label = format!("{mark}{}", tag.tag_name);
+        menu.append_item(CMD_TAG_BASE + index as u32, &label, None);
+    }
+    if card.has_custom_tag() {
+        if !tags.is_empty() {
+            menu.append_separator();
+        }
+        let remove = tr_fmt1(lang, "TagRemoveItem", &card.custom_tag);
+        menu.append_item(CMD_CLEAR_TAG, &remove, None);
+    }
+    if !tags.is_empty() || card.has_custom_tag() {
+        menu.append_separator();
+    }
+    menu.append_item(CMD_NEW_TAG, tr(lang, "TagCreateNewMenu"), None);
+}
+
+fn decode_tag_command(command: u32, tags: &[CustomTagItem]) -> Option<CardMenuChoice> {
+    match command {
+        CMD_CLEAR_TAG => Some(CardMenuChoice::ClearTag),
+        CMD_NEW_TAG => Some(CardMenuChoice::CreateNewTag),
+        n if n >= CMD_TAG_BASE => {
+            let index = (n - CMD_TAG_BASE) as usize;
+            tags.get(index)
+                .map(|tag| CardMenuChoice::AssignTag(tag.tag_name.clone()))
+        }
+        _ => None,
+    }
 }
 
 /// Shows the main card context menu. `None` means the user dismissed it.
@@ -135,22 +166,7 @@ pub fn show_card_context_menu(
     menu.append_item(CMD_TOGGLE_PIN, tr(lang, pin_key), Some(card.is_pinned));
 
     if let Some(submenu) = OwnedMenu::new() {
-        for (index, tag) in tags.iter().enumerate() {
-            let mark = if card.custom_tag == tag.tag_name {
-                "✓ "
-            } else {
-                ""
-            };
-            let label = format!("{mark}{}", tag.tag_name);
-            submenu.append_item(CMD_TAG_BASE + index as u32, &label, None);
-        }
-        if card.has_custom_tag() {
-            submenu.append_separator();
-            let remove = tr_fmt1(lang, "TagRemoveItem", &card.custom_tag);
-            submenu.append_item(CMD_CLEAR_TAG, &remove, None);
-        }
-        submenu.append_separator();
-        submenu.append_item(CMD_NEW_TAG, tr(lang, "TagCreateNewMenu"), None);
+        populate_tag_menu(&submenu, lang, card, tags);
         menu.append_submenu(submenu, tr(lang, "TagAssignBtnTip"));
     }
 
@@ -168,16 +184,22 @@ pub fn show_card_context_menu(
         CMD_TOGGLE_MASK => Some(CardMenuChoice::ToggleMask),
         CMD_TOGGLE_QUEUE => Some(CardMenuChoice::ToggleQueue),
         CMD_TOGGLE_PIN => Some(CardMenuChoice::TogglePin),
-        CMD_CLEAR_TAG => Some(CardMenuChoice::ClearTag),
-        CMD_NEW_TAG => Some(CardMenuChoice::CreateNewTag),
         CMD_DELETE => Some(CardMenuChoice::Delete),
-        command if command >= CMD_TAG_BASE => {
-            let index = (command - CMD_TAG_BASE) as usize;
-            tags.get(index)
-                .map(|tag| CardMenuChoice::AssignTag(tag.tag_name.clone()))
-        }
-        _ => None,
+        other => decode_tag_command(other, tags),
     }
+}
+
+/// Shows the standalone "assign tag" menu for a card (with current checkmark,
+/// clear-tag action when assigned, and create-new-tag entry even if `tags` is empty).
+pub fn show_tag_assign_menu_for_card(
+    hwnd: HWND,
+    lang: &str,
+    card: &CardViewItem,
+    tags: &[CustomTagItem],
+) -> Option<CardMenuChoice> {
+    let menu = OwnedMenu::new()?;
+    populate_tag_menu(&menu, lang, card, tags);
+    decode_tag_command(track_at_cursor(&menu, hwnd), tags)
 }
 
 /// Shows the standalone "assign tag" menu and returns the chosen tag name.
@@ -208,28 +230,6 @@ pub fn show_tag_delete_menu(hwnd: HWND, lang: &str, tag_name: &str) -> bool {
     let label = tr_fmt1(lang, "TagDeleteMenu", tag_name);
     menu.append_item(DELETE_TAG_CMD, &label, None);
     track_at_cursor(&menu, hwnd) == DELETE_TAG_CMD
-}
-
-/// Shows the tray context menu.
-pub fn show_tray_menu(hwnd: HWND, lang: &str, is_paused: bool) -> Option<TrayMenuChoice> {
-    let menu = OwnedMenu::new()?;
-    menu.append_item(CMD_TRAY_SHOW, tr(lang, "TrayShow"), None);
-    menu.append_item(CMD_TRAY_SETTINGS, tr(lang, "TraySettings"), None);
-    menu.append_separator();
-    let pause_key = if is_paused { "TrayResume" } else { "TrayPause" };
-    menu.append_item(CMD_TRAY_PAUSE, tr(lang, pause_key), Some(is_paused));
-    menu.append_item(CMD_TRAY_LAN_URL, tr(lang, "LanSyncCopyUrl"), None);
-    menu.append_separator();
-    menu.append_item(CMD_TRAY_EXIT, tr(lang, "TrayExit"), None);
-
-    match track_at_cursor(&menu, hwnd) {
-        CMD_TRAY_SHOW => Some(TrayMenuChoice::ShowMain),
-        CMD_TRAY_SETTINGS => Some(TrayMenuChoice::OpenSettings),
-        CMD_TRAY_PAUSE => Some(TrayMenuChoice::TogglePause),
-        CMD_TRAY_LAN_URL => Some(TrayMenuChoice::CopyLanUrl),
-        CMD_TRAY_EXIT => Some(TrayMenuChoice::Exit),
-        _ => None,
-    }
 }
 
 /// Yes/No confirmation dialog; `false` on cancel or failure.
@@ -282,4 +282,120 @@ pub fn pick_save_file(
         Some(default_name)
     };
     shell_pick_save(hwnd, &options, default_file_name, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use domain::models::{ItemType, OcrStatus};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetMenuItemCount, GetMenuItemID, GetMenuStringW, MF_BYPOSITION,
+    };
+
+    use super::*;
+
+    fn test_card(custom_tag: &str) -> CardViewItem {
+        CardViewItem {
+            id: 1,
+            item_type: ItemType::Text,
+            content: "hello".to_string(),
+            summary: "hello".to_string(),
+            source_app: String::new(),
+            created_at: String::new(),
+            is_pinned: false,
+            char_count: 5,
+            custom_tag: custom_tag.to_string(),
+            ocr_text: String::new(),
+            full_image_path: String::new(),
+            is_ocr_keyword_matched: false,
+            sensitive: None,
+            sha256: String::new(),
+            ocr_status: OcrStatus::Pending,
+        }
+    }
+
+    fn test_tag(name: &str) -> CustomTagItem {
+        CustomTagItem {
+            tag_name: name.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn menu_label(menu: &OwnedMenu, pos: u32) -> String {
+        let mut buf = [0u16; 128];
+        let len = unsafe { GetMenuStringW(menu.as_raw(), pos, Some(&mut buf), MF_BYPOSITION) };
+        String::from_utf16_lossy(&buf[..len.max(0) as usize])
+    }
+
+    #[test]
+    fn decode_tag_command_maps_all_tag_variants() {
+        let tags = vec![test_tag("Work"), test_tag("Personal")];
+        assert_eq!(decode_tag_command(0, &tags), None);
+        assert_eq!(decode_tag_command(CMD_COPY, &tags), None);
+        assert_eq!(
+            decode_tag_command(CMD_CLEAR_TAG, &tags),
+            Some(CardMenuChoice::ClearTag)
+        );
+        assert_eq!(
+            decode_tag_command(CMD_NEW_TAG, &tags),
+            Some(CardMenuChoice::CreateNewTag)
+        );
+        assert_eq!(
+            decode_tag_command(CMD_TAG_BASE, &tags),
+            Some(CardMenuChoice::AssignTag("Work".to_string()))
+        );
+        assert_eq!(
+            decode_tag_command(CMD_TAG_BASE + 1, &tags),
+            Some(CardMenuChoice::AssignTag("Personal".to_string()))
+        );
+        assert_eq!(decode_tag_command(CMD_TAG_BASE + 2, &tags), None);
+    }
+
+    #[test]
+    fn populate_tag_menu_handles_empty_and_marked_tags() {
+        let empty_menu = OwnedMenu::new().expect("popup menu");
+        populate_tag_menu(&empty_menu, "en-US", &test_card(""), &[]);
+        assert_eq!(unsafe { GetMenuItemCount(empty_menu.as_raw()) }, 1);
+        assert_eq!(
+            unsafe { GetMenuItemID(empty_menu.as_raw(), 0) },
+            CMD_NEW_TAG
+        );
+        assert_eq!(menu_label(&empty_menu, 0), tr("en-US", "TagCreateNewMenu"));
+
+        let orphan_menu = OwnedMenu::new().expect("popup menu");
+        populate_tag_menu(&orphan_menu, "en-US", &test_card("Orphan"), &[]);
+        assert_eq!(unsafe { GetMenuItemCount(orphan_menu.as_raw()) }, 3);
+        assert_eq!(
+            unsafe { GetMenuItemID(orphan_menu.as_raw(), 0) },
+            CMD_CLEAR_TAG
+        );
+        assert_eq!(
+            menu_label(&orphan_menu, 0),
+            tr_fmt1("en-US", "TagRemoveItem", "Orphan")
+        );
+        assert_eq!(
+            unsafe { GetMenuItemID(orphan_menu.as_raw(), 2) },
+            CMD_NEW_TAG
+        );
+
+        let full_menu = OwnedMenu::new().expect("popup menu");
+        let tags = vec![test_tag("Work"), test_tag("Misc")];
+        populate_tag_menu(&full_menu, "zh-CN", &test_card("Work"), &tags);
+        // [✓ Work, Misc, ---, Remove Work, ---, New group]
+        assert_eq!(unsafe { GetMenuItemCount(full_menu.as_raw()) }, 6);
+        assert_eq!(
+            unsafe { GetMenuItemID(full_menu.as_raw(), 0) },
+            CMD_TAG_BASE
+        );
+        assert_eq!(menu_label(&full_menu, 0), "✓ Work");
+        assert_eq!(
+            unsafe { GetMenuItemID(full_menu.as_raw(), 1) },
+            CMD_TAG_BASE + 1
+        );
+        assert_eq!(menu_label(&full_menu, 1), "Misc");
+        assert_eq!(
+            unsafe { GetMenuItemID(full_menu.as_raw(), 3) },
+            CMD_CLEAR_TAG
+        );
+        assert_eq!(unsafe { GetMenuItemID(full_menu.as_raw(), 5) }, CMD_NEW_TAG);
+    }
 }

@@ -24,6 +24,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 fn append_crash_log(path: &std::path::Path, entry: &str) {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let _ = std::fs::create_dir_all(parent);
+    }
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
@@ -83,7 +86,7 @@ fn load_app_icon() -> Option<HICON> {
     }
 }
 
-fn main() {
+fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let self_test = args.iter().any(|arg| arg == "--self-test");
     let start_silent = args.iter().any(|arg| arg == "--silent");
@@ -113,20 +116,21 @@ fn main() {
             Some(guard) => Some(guard),
             None => {
                 broadcast_activate_existing();
-                return;
+                return std::process::ExitCode::SUCCESS;
             }
         }
     };
 
     let settings_root = app_root.clone();
-    let storage_dir = SettingsManager::load_with_root(settings_root.clone()).storage_dir();
+    let initial_mgr = SettingsManager::load_with_root_no_save(settings_root.clone());
+    let storage_dir = initial_mgr.storage_dir();
     if let Err(err) = std::fs::create_dir_all(&storage_dir) {
         report_startup_error(
             &crash_log,
             &format!("Cannot create storage directory: {err}"),
-            self_test,
+            self_test || start_silent,
         );
-        return;
+        return std::process::ExitCode::FAILURE;
     }
 
     let config = HostRuntimeConfig {
@@ -136,10 +140,42 @@ fn main() {
         log_path: crash_log.clone(),
         database_root: storage_dir,
         settings_root,
-        ..Default::default()
+        recovered_from_corrupt: initial_mgr.report.recovered_from_corrupt,
+        corrupt_backup: initial_mgr.report.corrupt_backup.clone(),
     };
 
     if let Err(err) = run_app(config, load_app_icon()) {
-        report_startup_error(&crash_log, &err, self_test);
+        report_startup_error(&crash_log, &err, self_test || start_silent);
+        return std::process::ExitCode::FAILURE;
+    }
+
+    std::process::ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::append_crash_log;
+
+    #[test]
+    fn append_crash_log_creates_missing_parent_and_appends() {
+        let unique = format!(
+            "clipvertex_crash_log_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let root = std::env::temp_dir().join(unique);
+        let log_path = root.join("nested").join("crash.log");
+
+        append_crash_log(&log_path, "first error");
+        append_crash_log(&log_path, "second error");
+
+        let content = std::fs::read_to_string(&log_path).expect("crash.log created");
+        assert!(content.contains("first error"));
+        assert!(content.contains("second error"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

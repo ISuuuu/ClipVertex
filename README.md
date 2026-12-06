@@ -1,16 +1,16 @@
 <div align="center">
 
-# ClipVertex 📦 v0.1
+# ClipVertex 📦 v0.1.0
 
 **纯 Rust 原生实现的 Windows 10 / 11 极简贴边效率抽屉 & 100% 本地离线隐私剪贴板管理器。**  
 *基于 Win32 / Direct2D 1.1 / DirectWrite 的原生实现，零 WebView2、零 .NET、零重型 UI 框架。*
 
 [![Rust](https://img.shields.io/badge/Rust-Native%20Win32%20%2F%20Direct2D-DEA584?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D4?logo=windows&logoColor=white)](https://microsoft.com/windows)
-[![Version](https://img.shields.io/badge/Version-0.1-success)](Cargo.toml)
+[![Version](https://img.shields.io/badge/Version-0.1.0-success)](Cargo.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Offline First](https://img.shields.io/badge/Privacy-100%25%20Offline-success.svg)](#)
-[![Status](https://img.shields.io/badge/Status-v0.1-orange)](File/copybox_audit_and_fix_plan.md)
+[![Status](https://img.shields.io/badge/Status-v0.1.0-orange)](File/copybox_audit_and_fix_plan.md)
 
 [ **📌 项目状态** ](#-项目状态) | [ **🎯 项目定位** ](#-项目定位) | [ **🏗️ 架构** ](#-架构) | [ **✨ 功能** ](#-功能) | [ **🛠️ 技术栈** ](#-技术栈) | [ **🚀 编译** ](#-编译) | [ **📅 路线图** ](#-路线图) | [ **🇺🇸 English** ](#-english)
 
@@ -59,7 +59,7 @@ ClipVertex 从零构建，遵循三条核心原则：
 
 ## ✨ 功能
 
-ClipVertex v0.1 已实现的能力包括：
+ClipVertex v0.1.0 已实现的能力包括：
 
 ### 🗂️ 剪贴板中心
 - 文本 / 富文本 / 截图 / 文件列表秒级入库，`Sha256` 去重与历史保留上限；
@@ -104,7 +104,7 @@ ClipVertex v0.1 已实现的能力包括：
 确保已安装 [Rust 工具链](https://rustup.rs/)（支持 `x86_64-pc-windows-gnu` 或 `x86_64-pc-windows-msvc`）：
 
 ```bash
-cd E:/gitfun/copyhelper
+cd E:/gitfun/ClipVertex
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
@@ -167,7 +167,7 @@ ClipVertex is a clean, from-scratch Windows clipboard manager built in pure Rust
 **Build from source**:
 
 ```bash
-cd E:/gitfun/copyhelper
+cd E:/gitfun/ClipVertex
 cargo test --workspace
 cargo build -p app --release
 ```
