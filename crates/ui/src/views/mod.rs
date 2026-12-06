@@ -68,6 +68,7 @@ impl<'a, 'b> ViewCtx<'a, 'b> {
         self.out.hovered_card_id = None;
         self.out.hovered_card_rect = None;
         self.out.pills_max_scroll_x = 0.0;
+        self.out.pills_bar_rect = RectF::default();
     }
 
     pub fn finish(&mut self) {
@@ -163,6 +164,8 @@ mod tests {
             full_image_path: String::new(),
             is_ocr_keyword_matched: false,
             sensitive: None,
+            sha256: String::new(),
+            ocr_status: domain::models::OcrStatus::Pending,
         }
     }
 

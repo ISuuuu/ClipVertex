@@ -136,6 +136,7 @@ fn main() {
         log_path: crash_log.clone(),
         database_root: storage_dir,
         settings_root,
+        ..Default::default()
     };
 
     if let Err(err) = run_app(config, load_app_icon()) {

@@ -339,6 +339,8 @@ fn fixture_cards() -> Vec<CardViewItem> {
             full_image_path: String::new(),
             is_ocr_keyword_matched: false,
             sensitive: None,
+            sha256: String::new(),
+            ocr_status: domain::models::OcrStatus::Pending,
         });
     };
 
@@ -365,6 +367,8 @@ fn fixture_cards() -> Vec<CardViewItem> {
         full_image_path: String::new(),
         is_ocr_keyword_matched: false,
         sensitive: None,
+        sha256: String::new(),
+        ocr_status: domain::models::OcrStatus::Pending,
     });
     // Card 7: second VS Code code card (only its header/first line is visible).
     cards.push(CardViewItem {
@@ -381,6 +385,8 @@ fn fixture_cards() -> Vec<CardViewItem> {
         full_image_path: String::new(),
         is_ocr_keyword_matched: false,
         sensitive: None,
+        sha256: String::new(),
+        ocr_status: domain::models::OcrStatus::Pending,
     });
 
     // Pre-computed masked presentation for the API-key card (view layer must

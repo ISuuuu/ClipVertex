@@ -632,6 +632,7 @@ impl HostState {
                 item_id,
                 status,
                 text,
+                manual: _,
             } => {
                 if status != domain::models::OcrStatus::Failed {
                     let _ = self.db.update_item_ocr_text(item_id, &text);
@@ -842,6 +843,8 @@ pub fn card_view_item(item: &domain::models::ClipboardItem) -> CardViewItem {
         full_image_path: item.full_image_path.clone(),
         is_ocr_keyword_matched: item.is_ocr_keyword_matched,
         sensitive,
+        sha256: item.sha256.clone(),
+        ocr_status: item.ocr_status,
     }
 }
 
