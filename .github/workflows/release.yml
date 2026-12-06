@@ -137,6 +137,14 @@ jobs:
           }
           Move-Item "$stage/ClipVertex-Setup-$num.exe" "dist/ClipVertex-$version-setup-x86_64.exe"
 
+      - name: 生成 SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $version = $env:VERSION
+          Get-FileHash "dist/ClipVertex-$version-portable-x86_64.zip", "dist/ClipVertex-$version-setup-x86_64.exe" -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLowerInvariant())  $(Split-Path -Leaf $_.Path)" } |
+            Set-Content -LiteralPath 'dist/SHA256SUMS.txt' -Encoding ascii
+
       - name: 抽取当前版本 Release Notes
         shell: pwsh
         run: |
@@ -167,3 +175,4 @@ jobs:
           files: |
             dist/ClipVertex-*-portable-x86_64.zip
             dist/ClipVertex-*-setup-x86_64.exe
+            dist/SHA256SUMS.txt
