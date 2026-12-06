@@ -169,6 +169,7 @@ fn ocr_finished(responses: &[WorkerResponse]) -> Vec<(i64, OcrStatus, String)> {
                 item_id,
                 status,
                 text,
+                manual: _,
             } => Some((*item_id, *status, text.clone())),
             _ => None,
         })
@@ -518,6 +519,7 @@ fn lan_bridge_starts_on_ephemeral_loopback_and_respects_pause() {
     let mut flow = LanFlow::new();
     let config = LanFlowConfig {
         bind_ip: "127.0.0.1".to_string(),
+        advertise_ip: String::new(),
         preferred_port: 0,
         auto_mask: true,
         peer_pin: None,
@@ -564,9 +566,9 @@ fn lan_bridge_starts_on_ephemeral_loopback_and_respects_pause() {
 
     // The bridge queue itself is bounded.
     for index in 0..(LAN_EVENT_QUEUE_CAPACITY + 20) {
-        assert!(flow.push_inbound_event(LanInboundEvent::Status {
+        assert!(flow.push_inbound_event(LanInboundEvent::StatusText {
             running: true,
-            url: format!("status-{index}"),
+            message: format!("status-{index}"),
         }));
     }
     assert_eq!(flow.drain_events().len(), LAN_EVENT_QUEUE_CAPACITY);

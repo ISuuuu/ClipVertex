@@ -649,14 +649,21 @@ fn drain_lan(state: &mut HostState) {
                 state.reload_all();
                 changed = true;
             }
-            LanInboundEvent::Status { running, url } => {
-                state.lan.running = running;
+            LanInboundEvent::PairingReady { url } => {
+                state.lan.running = true;
                 if !url.is_empty() {
                     let (port, token) = crate::host::state::parse_pairing_url(&url);
                     state.lan.url = url.clone();
                     state.lan.status = url;
                     state.lan_port = port;
                     state.lan_token = token;
+                }
+                changed = true;
+            }
+            LanInboundEvent::StatusText { running, message } => {
+                state.lan.running = running;
+                if !message.is_empty() {
+                    state.lan.status = message;
                 }
                 changed = true;
             }

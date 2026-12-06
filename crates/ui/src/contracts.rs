@@ -143,6 +143,8 @@ pub struct CardViewItem {
     pub full_image_path: String,
     pub is_ocr_keyword_matched: bool,
     pub sensitive: Option<SensitiveView>,
+    pub sha256: String,
+    pub ocr_status: domain::models::OcrStatus,
 }
 
 impl CardViewItem {
@@ -280,6 +282,7 @@ pub struct FrameLayoutOutput {
     pub settings_max_scroll: f32,
     pub actions_max_scroll: f32,
     pub pills_max_scroll_x: f32,
+    pub pills_bar_rect: RectF,
 }
 
 impl FrameLayoutOutput {
@@ -446,6 +449,8 @@ pub enum UiCommand {
     OpenAddActionOverlay,
     SliderBrightness,
     SliderVolume,
+    SliderSidebarHeight,
+    SliderOpacity,
     ToggleVolumeMute,
 
     // Settings

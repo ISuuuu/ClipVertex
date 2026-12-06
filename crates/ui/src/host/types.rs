@@ -52,6 +52,8 @@ pub struct HostRuntimeConfig {
     pub database_root: PathBuf,
     pub image_root: PathBuf,
     pub log_path: PathBuf,
+    pub recovered_from_corrupt: bool,
+    pub corrupt_backup: Option<PathBuf>,
 }
 
 impl HostRuntimeConfig {
@@ -94,10 +96,13 @@ pub struct ClipboardCapturePayload {
     pub from_private_source: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MediaSnapshot {
     pub has_media: bool,
     pub is_playing: bool,
+    pub title: String,
+    pub artist: String,
+    pub source_app_id: String,
 }
 
 #[derive(Debug, Clone)]
@@ -120,6 +125,10 @@ pub enum WorkerRequest {
     },
     GcOrphans,
     HardwarePoll,
+    SetHardware {
+        brightness: Option<i32>,
+        volume: Option<i32>,
+    },
     Shutdown,
 }
 
@@ -134,6 +143,7 @@ pub enum WorkerResponse {
         item_id: i64,
         status: OcrStatus,
         text: String,
+        manual: bool,
     },
     BackfillProgress {
         processed: usize,
@@ -168,13 +178,15 @@ pub enum WorkerResponse {
 pub enum LanInboundEvent {
     Text { text: String, peer: String },
     Image { item_id: i64, peer: String },
-    Status { running: bool, url: String },
+    PairingReady { url: String },
+    StatusText { running: bool, message: String },
 }
 
 /// Minimal options needed to start the LAN bridge.
 #[derive(Debug, Clone)]
 pub struct LanFlowConfig {
     pub bind_ip: String,
+    pub advertise_ip: String,
     pub preferred_port: u16,
     pub auto_mask: bool,
     pub peer_pin: Option<String>,
@@ -185,6 +197,7 @@ impl Default for LanFlowConfig {
     fn default() -> Self {
         Self {
             bind_ip: "0.0.0.0".to_string(),
+            advertise_ip: String::new(),
             preferred_port: 0,
             auto_mask: true,
             peer_pin: None,

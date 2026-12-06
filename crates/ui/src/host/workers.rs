@@ -311,6 +311,9 @@ impl WorkerPool {
             }),
             WorkerRequest::GcOrphans => self.gc.send(WorkerRequest::GcOrphans),
             WorkerRequest::HardwarePoll => self.hardware.send(WorkerRequest::HardwarePoll),
+            WorkerRequest::SetHardware { brightness, volume } => self
+                .hardware
+                .send(WorkerRequest::SetHardware { brightness, volume }),
             WorkerRequest::Shutdown => {
                 self.clipboard.send(WorkerRequest::Shutdown);
                 self.ocr.send(WorkerRequest::Shutdown);
@@ -376,7 +379,7 @@ impl WorkerPool {
 
     /// `None` until the first hardware poll completes; never fabricated.
     pub fn hardware_placeholder(&self) -> Option<(i32, i32, bool, MediaSnapshot)> {
-        *lock(&self.shared.latest_hardware)
+        lock(&self.shared.latest_hardware).clone()
     }
 
     /// Last OCR result, or `None` when no OCR job has finished yet.
@@ -632,6 +635,7 @@ fn run_single_ocr(shared: &Shared, item_id: i64, image_path: &Path, manual: bool
         item_id,
         status,
         text,
+        manual,
     });
 }
 
@@ -823,8 +827,11 @@ fn hardware_loop(receiver: Receiver<WorkerRequest>, shared: Arc<Shared>) {
                 let media = MediaSnapshot {
                     has_media: media.has_media,
                     is_playing: media.is_playing,
+                    title: media.title,
+                    artist: media.artist,
+                    source_app_id: media.source_app_id,
                 };
-                *lock(&shared.latest_hardware) = Some((brightness, volume, muted, media));
+                *lock(&shared.latest_hardware) = Some((brightness, volume, muted, media.clone()));
                 shared.publish(WorkerResponse::HardwareSynced {
                     brightness,
                     volume,

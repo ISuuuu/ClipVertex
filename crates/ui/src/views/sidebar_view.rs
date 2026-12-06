@@ -667,6 +667,8 @@ pub fn draw_category_pills(
         }
         x += pw + 5.0;
     }
+    st.pills_max_scroll_x = ((x + st.pills_scroll_x) - clip_area.x - clip_area.w).max(0.0);
+    st.out.pills_bar_rect = clip_area;
     st.pop_hit_clip();
     c.pop_clip();
 
@@ -1206,7 +1208,7 @@ pub fn draw_settings_content(
         tr(&lang, "SidebarHeightLabel"),
         &format!("{sb_h_pct}%"),
         ((sb_h_pct - 45) as f32 / 55.0).clamp(0.0, 1.0),
-        UiCommand::UpdateSetting(SettingPatch::SidebarHeight(sb_h_pct)),
+        UiCommand::SliderSidebarHeight,
     );
     y += 40.0;
     draw_segmented(
@@ -1336,7 +1338,7 @@ pub fn draw_settings_content(
         tr(&lang, "OpacityLabel"),
         &format!("{transp_pct}%"),
         (transp_pct as f32 / 85.0).clamp(0.0, 1.0),
-        UiCommand::UpdateSetting(SettingPatch::Opacity(op_norm)),
+        UiCommand::SliderOpacity,
     );
     y += 44.0;
 

@@ -237,9 +237,9 @@ fn map_event(event: LanEvent) -> Option<LanInboundEvent> {
             item_id: item.id,
             peer: item.source_app,
         }),
-        LanEvent::Status(status) => Some(LanInboundEvent::Status {
+        LanEvent::Status(status) => Some(LanInboundEvent::StatusText {
             running: true,
-            url: status,
+            message: status,
         }),
     }
 }

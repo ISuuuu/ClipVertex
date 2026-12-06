@@ -858,7 +858,10 @@ fn simple_dispatch(state: &mut HostState, command: UiCommand) {
             state.focused = crate::contracts::FocusedField::AddActionName;
             state.invalidate();
         }
-        UiCommand::SliderBrightness | UiCommand::SliderVolume => {}
+        UiCommand::SliderBrightness
+        | UiCommand::SliderVolume
+        | UiCommand::SliderSidebarHeight
+        | UiCommand::SliderOpacity => {}
         UiCommand::ToggleVolumeMute => {
             if let Some(muted) = toggle_master_mute() {
                 state.vol_muted = muted;
@@ -940,6 +943,7 @@ fn toggle_lan(state: &mut HostState) {
         let settings = &state.settings_mgr.settings;
         let config = LanFlowConfig {
             bind_ip: win::sys_ctrl::get_best_lan_ip(),
+            advertise_ip: String::new(),
             preferred_port: domain::lan_sync::DEFAULT_HTTP_PORT,
             auto_mask: settings.auto_mask_sensitive_data,
             peer_pin: None,
