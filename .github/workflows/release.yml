@@ -1,0 +1,169 @@
+name: 发布 Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '发布版本号，例如 v0.1.0（留空则使用当前 tag）'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+
+      - name: 缓存构建产物
+        uses: Swatinem/rust-cache@v2
+
+      - name: 确定版本号
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          $version = if ($env:INPUT_VERSION) { $env:INPUT_VERSION } else { $env:GITHUB_REF_NAME }
+          $version = $version.Trim()
+          if ($version -notmatch '^v?\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+            throw "版本号格式无效：$version（应为 v0.1.0 这类形式）"
+          }
+          if (-not $version.StartsWith('v')) { $version = "v$version" }
+          "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "发布版本：$version"
+
+      - name: 校验版本号与 Cargo.toml 一致
+        shell: pwsh
+        run: |
+          $num = $env:VERSION.TrimStart('v')
+          $cargo = Get-Content -LiteralPath 'Cargo.toml' -Raw -Encoding UTF8
+          if ($cargo -match '(?m)^version\s*=\s*"([^"]+)"') {
+            $repoVersion = $Matches[1]
+          } else {
+            throw 'Cargo.toml 中找不到 workspace.package.version'
+          }
+          $rc = Get-Content -LiteralPath 'crates/app/app.rc' -Raw -Encoding UTF8
+          if ($rc -match 'VALUE\s+"ProductVersion",\s*"([^"]+)"') {
+            $rcVersion = $Matches[1]
+          } else {
+            throw 'app.rc 中找不到 ProductVersion'
+          }
+          if ($repoVersion -ne $num -or $rcVersion -ne $num) {
+            throw "版本号不一致：目标=$num，Cargo.toml=$repoVersion，app.rc=$rcVersion。请先同步两处版本号。"
+          }
+
+      - name: 格式检查
+        run: cargo fmt --all -- --check
+
+      - name: Clippy 检查
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: 单元测试
+        run: cargo test --workspace
+
+      - name: 构建 Release
+        run: cargo build -p app --release
+
+      - name: 打包便携版
+        shell: pwsh
+        run: |
+          $version = $env:VERSION
+          $stage = 'dist/staging/portable'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item 'target/release/ClipVertex.exe' "$stage/ClipVertex.exe"
+          Copy-Item 'LICENSE' "$stage/LICENSE"
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/ClipVertex-$version-portable-x86_64.zip" -Force
+
+      - name: 定位 NSIS
+        shell: pwsh
+        run: |
+          function Find-Makensis {
+            $cmd = Get-Command makensis -ErrorAction SilentlyContinue
+            if ($cmd) { return $cmd.Source }
+            $candidates = @(
+              "${env:ProgramFiles(x86)}\NSIS\makensis.exe",
+              "$env:ProgramFiles\NSIS\makensis.exe"
+            )
+            foreach ($candidate in $candidates) {
+              if ($candidate -and (Test-Path -LiteralPath $candidate)) { return $candidate }
+            }
+            return $null
+          }
+          $makensis = Find-Makensis
+          if (-not $makensis) {
+            choco install nsis -y --no-progress
+            $makensis = Find-Makensis
+          }
+          if (-not $makensis) { throw '未能定位 makensis.exe，请先安装 NSIS。' }
+          "MAKENSIS=$makensis" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "makensis: $makensis"
+
+      - name: 构建 NSIS 安装包
+        shell: pwsh
+        run: |
+          $version = $env:VERSION
+          $num = $version.TrimStart('v')
+          $stage = 'dist/staging/installer'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item 'target/release/ClipVertex.exe' "$stage/ClipVertex.exe"
+          Copy-Item 'README.md'      "$stage/README.md"
+          Copy-Item 'LICENSE'        "$stage/LICENSE"
+          Copy-Item 'publish/installer.nsi' "$stage/installer.nsi"
+          Push-Location $stage
+          try {
+            & $env:MAKENSIS '/INPUTCHARSET' 'UTF8' "/DAPPVERSION=$num" 'installer.nsi'
+            if ($LASTEXITCODE -ne 0) { throw "makensis 失败，退出码 $LASTEXITCODE" }
+          } finally {
+            Pop-Location
+          }
+          Move-Item "$stage/ClipVertex-Setup-$num.exe" "dist/ClipVertex-$version-setup-x86_64.exe"
+
+      - name: 抽取当前版本 Release Notes
+        shell: pwsh
+        run: |
+          $num = $env:VERSION.TrimStart('v')
+          $lines = @(Get-Content -LiteralPath 'CHANGELOG.md' -Encoding UTF8)
+          $pattern = '^## \[' + [regex]::Escape($num) + '\]'
+          $start = -1
+          for ($i = 0; $i -lt $lines.Count; $i++) {
+            if ($lines[$i] -match $pattern) { $start = $i; break }
+          }
+          if ($start -lt 0) { throw "CHANGELOG.md 中缺少 [$num] 章节" }
+          $end = $lines.Count
+          for ($i = $start + 1; $i -lt $lines.Count; $i++) {
+            if ($lines[$i] -match '^## \[') { $end = $i; break }
+          }
+          $notes = $lines[$start..($end - 1)] -join "`n"
+          Set-Content -LiteralPath 'release-notes.md' -Value $notes -Encoding UTF8
+
+      - name: 创建 GitHub Release 并上传资产
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.VERSION }}
+          name: ClipVertex ${{ env.VERSION }}
+          body_path: release-notes.md
+          draft: false
+          prerelease: ${{ contains(env.VERSION, '-') }}
+          fail_on_unmatched_files: true
+          files: |
+            dist/ClipVertex-*-portable-x86_64.zip
+            dist/ClipVertex-*-setup-x86_64.exe

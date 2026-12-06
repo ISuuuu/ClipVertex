@@ -4,7 +4,7 @@
 //! Wave 1-A adds the business modules (`database`, `settings`, `sensitive`,
 //! `lan_crypto`, `lan_sync`, `profile_backup`, `qrcode`).
 
-pub const APP_VERSION: &str = "0.1.0";
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod card_meta;
 pub mod database;

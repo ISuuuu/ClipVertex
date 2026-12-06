@@ -514,8 +514,16 @@ fn gc_removes_only_orphan_images() {
 // Clipboard flow (privacy + self-write suppression)
 // ---------------------------------------------------------------------------
 
+fn clipboard_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[test]
 fn clipboard_flow_suppresses_its_own_write_then_captures_external_text() {
+    let _clip_guard = clipboard_test_lock();
     let harness = Harness::new("clipboard");
     let mut flow = ClipboardFlow::new();
     flow.set_image_root(harness.images_dir());
@@ -548,6 +556,7 @@ fn clipboard_flow_suppresses_its_own_write_then_captures_external_text() {
 
 #[test]
 fn clipboard_flow_paused_never_captures() {
+    let _clip_guard = clipboard_test_lock();
     let mut flow = ClipboardFlow::new();
     if !set_clipboard_text("paused clipboard content") {
         return;
@@ -867,8 +876,10 @@ fn set_hardware_coalesces_and_handles_requests_without_blocking() {
 
 #[test]
 fn clipboard_flow_sync_sequence_and_null_paste_target() {
+    let _clip_guard = clipboard_test_lock();
     let mut flow = ClipboardFlow::new();
     flow.sync_clipboard_sequence();
+    flow.set_paste_target(HWND::default());
     assert!(!flow.paste_plain("no valid target window"));
 }
 
