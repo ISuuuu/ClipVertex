@@ -3,8 +3,7 @@ use domain::models::{BackdropMode, MonitorStrategy, ThemeKind, WindowMode};
 use domain::theme::Rgba;
 
 use crate::contracts::{
-    ActiveOverlay, CardViewItem, FocusedField, SettingPatch, SidebarView, SystemUri, UiCommand,
-    UpdateUiPhase,
+    ActiveOverlay, CardViewItem, FocusedField, SettingPatch, SidebarView, UiCommand, UpdateUiPhase,
 };
 use crate::gfx::{Canvas, FontRole, RectF, TextAlign};
 use crate::views::icons::{draw_icon, IconKind};
@@ -144,82 +143,37 @@ fn render_sidebar_inner(
         }
         st.push_hit(ver_r, UiCommand::OpenUpdateOverlay, true);
     } else {
-        // Tactile segmented button capsule for [Clipboard | Actions] with full half-zone hitboxes
-        let right_tools_w = 118.0;
-        let seg_r = RectF::new(10.0, 7.0, (dip_w - right_tools_w - 14.0).max(142.0), 32.0);
-        c.fill_rounded(seg_r, 8.0, th.input_bg);
-        c.stroke_rounded(seg_r.inset(0.5), 8.0, 1.0, th.border);
-
-        let inner_pad = 3.0;
-        let half_w = (seg_r.w - inner_pad * 2.0) * 0.5;
-        let btn_h = seg_r.h - inner_pad * 2.0;
-
-        let tab_defs = [
-            (
-                RectF::new(seg_r.x + inner_pad, seg_r.y + inner_pad, half_w, btn_h),
-                SidebarView::Clipboard,
-                IconKind::Clipboard,
-                tr(&lang, "SidebarClipboard"),
+        // Compact title chip sized to its content.
+        let label = tr(&lang, "SidebarClipboard");
+        let tw = c.gfx.measure_text_width(label, FontRole::Ui115Med);
+        let chip_w = 14.0 + 6.0 + tw + 24.0;
+        let chip_r = RectF::new(10.0, 7.0, chip_w, 32.0);
+        c.fill_rounded(chip_r, 8.0, th.card_bg);
+        c.stroke_rounded(
+            chip_r.inset(0.5),
+            8.0,
+            1.0,
+            th.accent.with_alpha_override(125),
+        );
+        draw_icon(
+            c,
+            IconKind::Clipboard,
+            RectF::new(
+                chip_r.x + 12.0,
+                chip_r.y + (chip_r.h - 14.0) * 0.5,
+                14.0,
+                14.0,
             ),
-            (
-                RectF::new(
-                    seg_r.x + inner_pad + half_w,
-                    seg_r.y + inner_pad,
-                    half_w,
-                    btn_h,
-                ),
-                SidebarView::Actions,
-                IconKind::Grid,
-                tr(&lang, "SidebarActions"),
-            ),
-        ];
-
-        for (tr_rect, view, ic, label) in tab_defs {
-            let active = st.sidebar_view == view;
-            let hov = hover_pt
-                .map(|(x, y)| tr_rect.contains(x, y))
-                .unwrap_or(false);
-            if active {
-                c.fill_rounded(tr_rect, 6.0, th.card_bg);
-                c.stroke_rounded(
-                    tr_rect.inset(0.5),
-                    6.0,
-                    1.0,
-                    th.accent.with_alpha_override(125),
-                );
-            } else if hov {
-                c.fill_rounded(tr_rect, 6.0, th.card_hover);
-            }
-            let fg = if active {
-                th.accent
-            } else if hov {
-                th.text_primary
-            } else {
-                th.text_secondary
-            };
-            let tw = c.gfx.measure_text_width(label, FontRole::Ui115Med);
-            let total_w = 14.0 + 6.0 + tw;
-            let sx = tr_rect.x + (tr_rect.w - total_w) * 0.5;
-            draw_icon(
-                c,
-                ic,
-                RectF::new(sx, tr_rect.y + (tr_rect.h - 14.0) * 0.5, 14.0, 14.0),
-                fg,
-            );
-            c.draw_text(
-                label,
-                RectF::new(sx + 20.0, tr_rect.y, tw + 4.0, tr_rect.h),
-                if active {
-                    FontRole::Ui115Med
-                } else {
-                    FontRole::Ui115
-                },
-                if active { th.text_primary } else { fg },
-                TextAlign::Left,
-                true,
-            );
-            st.push_hit(tr_rect, UiCommand::SwitchTab(view), true);
-        }
+            th.accent,
+        );
+        c.draw_text(
+            label,
+            RectF::new(chip_r.x + 32.0, chip_r.y, tw + 4.0, chip_r.h),
+            FontRole::Ui115Med,
+            th.text_primary,
+            TextAlign::Left,
+            true,
+        );
 
         // Right chrome buttons: LAN Phone, Quick Theme (Light/Dark), Pin, Settings (sliders icon)
         let btn_y = 11.0;
@@ -300,7 +254,6 @@ fn render_sidebar_inner(
 
     match st.sidebar_view {
         SidebarView::Clipboard => draw_sidebar_clipboard(c, st, &th, content_r, hover_pt),
-        SidebarView::Actions => draw_sidebar_actions(c, st, &th, content_r, hover_pt),
         SidebarView::Settings => draw_settings_content(c, st, &th, content_r, hover_pt),
     }
 
@@ -754,327 +707,6 @@ fn format_toggle_hotkey_label(settings: &domain::models::AppSettings, lang: &str
     } else {
         format!("{modifiers}+{key}")
     }
-}
-
-fn draw_sidebar_actions(
-    c: &Canvas<'_>,
-    st: &mut ViewCtx<'_, '_>,
-    th: &ThemeRuntime,
-    area: RectF,
-    hover_pt: Option<(f32, f32)>,
-) {
-    let lang = st.lang().to_string();
-    let pad = 12.0;
-    let w = area.w - pad * 2.0;
-
-    c.push_clip(area);
-    st.push_hit_clip(area);
-    let hover_in = hover_pt.filter(|&(hx, hy)| area.contains(hx, hy));
-    let start_y = area.y + 12.0 - st.actions_scroll_y;
-    let mut y = start_y;
-
-    // Now Playing Media Bar
-    if st.media.has_media {
-        let mr = RectF::new(area.x + pad, y, w, 52.0);
-        c.fill_rounded(mr, 8.0, th.card_bg);
-        c.stroke_rounded(mr.inset(0.5), 8.0, 1.0, th.border);
-        let title = if st.media.title.is_empty() {
-            "Media".to_string()
-        } else {
-            st.media.title.to_string()
-        };
-        let artist = st.media.artist;
-        c.draw_text(
-            &title,
-            RectF::new(mr.x + 10.0, mr.y + 7.0, mr.w - 102.0, 18.0),
-            FontRole::Ui115Med,
-            th.text_primary,
-            TextAlign::Left,
-            true,
-        );
-        c.draw_text(
-            artist,
-            RectF::new(mr.x + 10.0, mr.y + 27.0, mr.w - 102.0, 16.0),
-            FontRole::Ui10,
-            th.text_secondary,
-            TextAlign::Left,
-            true,
-        );
-        let b1 = RectF::new(mr.x + mr.w - 86.0, mr.y + 13.0, 24.0, 26.0);
-        let b2 = RectF::new(mr.x + mr.w - 58.0, mr.y + 13.0, 24.0, 26.0);
-        let b3 = RectF::new(mr.x + mr.w - 30.0, mr.y + 13.0, 24.0, 26.0);
-        let play_ic = if st.media.is_playing {
-            IconKind::Pause
-        } else {
-            IconKind::Play
-        };
-        draw_icon_btn(
-            c,
-            st,
-            th,
-            b1,
-            IconKind::Prev,
-            false,
-            false,
-            hover_in.map(|(x, y)| b1.contains(x, y)).unwrap_or(false),
-            UiCommand::MediaPrev,
-        );
-        draw_icon_btn(
-            c,
-            st,
-            th,
-            b2,
-            play_ic,
-            st.media.is_playing,
-            false,
-            hover_in.map(|(x, y)| b2.contains(x, y)).unwrap_or(false),
-            UiCommand::MediaPlayPause,
-        );
-        draw_icon_btn(
-            c,
-            st,
-            th,
-            b3,
-            IconKind::Next,
-            false,
-            false,
-            hover_in.map(|(x, y)| b3.contains(x, y)).unwrap_or(false),
-            UiCommand::MediaNext,
-        );
-        y += 62.0;
-    }
-
-    // Section: System Core Controls
-    c.draw_text(
-        tr(&lang, "SidebarCoreActions"),
-        RectF::new(area.x + pad + 2.0, y, w, 18.0),
-        FontRole::Ui105,
-        th.text_secondary,
-        TextAlign::Left,
-        true,
-    );
-    y += 22.0;
-
-    let tiles = [
-        (
-            IconKind::Wifi,
-            "Wi-Fi",
-            UiCommand::OpenSystemUri(SystemUri::WifiSettings),
-        ),
-        (
-            IconKind::Bluetooth,
-            if lang == "en-US" {
-                "Bluetooth"
-            } else {
-                "蓝牙"
-            },
-            UiCommand::OpenSystemUri(SystemUri::BluetoothSettings),
-        ),
-        (
-            IconKind::Settings,
-            tr(&lang, "ToolTipSettings"),
-            UiCommand::OpenSystemUri(SystemUri::SystemSettings),
-        ),
-        (
-            IconKind::Scissors,
-            if lang == "en-US" { "Snip" } else { "截图" },
-            UiCommand::OpenSystemUri(SystemUri::ScreenClip),
-        ),
-        (
-            IconKind::Moon,
-            tr(&lang, "TileWinTheme"),
-            UiCommand::SysToggleWinTheme,
-        ),
-        (
-            IconKind::Mic,
-            tr(&lang, "TileMicMute"),
-            UiCommand::SysToggleMicMute,
-        ),
-    ];
-
-    let cols = 3;
-    let gap = 7.0;
-    let tile_w = (w - gap * (cols as f32 - 1.0)) / cols as f32;
-    let tile_h = 54.0;
-    for (i, (ic, lbl, act)) in tiles.into_iter().enumerate() {
-        let col = i % cols;
-        let row = i / cols;
-        let tr_rect = RectF::new(
-            area.x + pad + col as f32 * (tile_w + gap),
-            y + row as f32 * (tile_h + gap),
-            tile_w,
-            tile_h,
-        );
-        let hov = hover_in
-            .map(|(x, y)| tr_rect.contains(x, y))
-            .unwrap_or(false);
-        c.fill_rounded(tr_rect, 8.0, if hov { th.card_hover } else { th.card_bg });
-        c.stroke_rounded(tr_rect.inset(0.5), 8.0, 1.0, th.border);
-        draw_icon(
-            c,
-            ic,
-            RectF::new(
-                tr_rect.x + (tr_rect.w - 16.0) * 0.5,
-                tr_rect.y + 10.0,
-                16.0,
-                16.0,
-            ),
-            if hov { th.accent } else { th.text_primary },
-        );
-        c.draw_text(
-            lbl,
-            RectF::new(tr_rect.x + 4.0, tr_rect.y + 30.0, tr_rect.w - 8.0, 16.0),
-            FontRole::Ui105,
-            if hov {
-                th.text_primary
-            } else {
-                th.text_secondary
-            },
-            TextAlign::Center,
-            true,
-        );
-        st.push_hit(tr_rect, act, true);
-    }
-    y += 2.0 * (tile_h + gap) + 2.0;
-
-    // Clear system clipboard sleek button
-    let clr_clip_r = RectF::new(area.x + pad, y, w, 30.0);
-    draw_pill_btn(
-        c,
-        st,
-        th,
-        clr_clip_r,
-        tr(&lang, "TileClearClip"),
-        false,
-        false,
-        false,
-        hover_in
-            .map(|(x, y)| clr_clip_r.contains(x, y))
-            .unwrap_or(false),
-        UiCommand::SysClearClipboard,
-    );
-    y += 38.0;
-
-    // Hardware Sliders Card (Brightness + Volume)
-    let sl_card = RectF::new(area.x + pad, y, w, 92.0);
-    c.fill_rounded(sl_card, 8.0, th.card_bg);
-    c.stroke_rounded(sl_card.inset(0.5), 8.0, 1.0, th.border);
-    let br_val = st.brightness;
-    let vol_val = st.volume;
-    let vol_muted = st.vol_muted;
-    let _ = draw_slider_row(
-        c,
-        st,
-        th,
-        RectF::new(sl_card.x + 8.0, sl_card.y + 6.0, sl_card.w - 16.0, 38.0),
-        Some(IconKind::Sun),
-        tr(&lang, "SidebarBrightness"),
-        &format!("{br_val}%"),
-        br_val as f32 / 100.0,
-        UiCommand::SliderBrightness,
-    );
-    let vol_lbl = if vol_muted {
-        format!("{} (M)", tr(&lang, "SidebarVolume"))
-    } else {
-        tr(&lang, "SidebarVolume").to_string()
-    };
-    let _ = draw_slider_row(
-        c,
-        st,
-        th,
-        RectF::new(sl_card.x + 8.0, sl_card.y + 46.0, sl_card.w - 16.0, 38.0),
-        Some(IconKind::Volume),
-        &vol_lbl,
-        &format!("{vol_val}%"),
-        vol_val as f32 / 100.0,
-        UiCommand::SliderVolume,
-    );
-    // Click volume icon to toggle mute
-    st.push_hit(
-        RectF::new(sl_card.x + 8.0, sl_card.y + 46.0, 26.0, 22.0),
-        UiCommand::ToggleVolumeMute,
-        true,
-    );
-    y += 102.0;
-
-    // Section: Custom Actions
-    c.draw_text(
-        tr(&lang, "SidebarCustomActions"),
-        RectF::new(area.x + pad + 2.0, y, w - 70.0, 24.0),
-        FontRole::Ui105,
-        th.text_secondary,
-        TextAlign::Left,
-        true,
-    );
-    let add_r = RectF::new(area.x + pad + w - 58.0, y, 58.0, 24.0);
-    draw_pill_btn(
-        c,
-        st,
-        th,
-        add_r,
-        &format!("+ {}", tr(&lang, "SidebarAddAction")),
-        false,
-        false,
-        false,
-        hover_in.map(|(x, y)| add_r.contains(x, y)).unwrap_or(false),
-        UiCommand::OpenAddActionOverlay,
-    );
-    y += 30.0;
-
-    let actions = st.settings.custom_actions.clone();
-    for (i, act) in actions.iter().enumerate() {
-        let row_r = RectF::new(area.x + pad, y, w, 36.0);
-        y += 42.0;
-        if row_r.y + row_r.h < area.y || row_r.y > area.y + area.h {
-            continue;
-        }
-        let hov = hover_in.map(|(x, y)| row_r.contains(x, y)).unwrap_or(false);
-        c.fill_rounded(row_r, 7.0, if hov { th.card_hover } else { th.card_bg });
-        c.stroke_rounded(row_r.inset(0.5), 7.0, 1.0, th.border);
-        c.draw_text(
-            &act.name,
-            RectF::new(row_r.x + 12.0, row_r.y, row_r.w - 96.0, row_r.h),
-            FontRole::Ui115Med,
-            th.text_primary,
-            TextAlign::Left,
-            true,
-        );
-        if !act.hotkey.is_empty() {
-            c.draw_text(
-                &act.hotkey,
-                RectF::new(row_r.x + row_r.w - 92.0, row_r.y, 60.0, row_r.h),
-                FontRole::Mono10,
-                th.text_secondary,
-                TextAlign::Right,
-                true,
-            );
-        }
-        st.push_hit(row_r, UiCommand::RunCustomAction(i), true);
-
-        if hov {
-            let del_r = RectF::new(row_r.x + row_r.w - 28.0, row_r.y + 7.0, 22.0, 22.0);
-            let dh = hover_in.map(|(x, y)| del_r.contains(x, y)).unwrap_or(false);
-            draw_icon_btn(
-                c,
-                st,
-                th,
-                del_r,
-                IconKind::Trash,
-                false,
-                true,
-                dh,
-                UiCommand::DeleteCustomAction(i),
-            );
-        }
-    }
-
-    let total_content_h = y - start_y + 8.0;
-    st.actions_max_scroll = (total_content_h - area.h).max(0.0);
-    st.actions_scroll_y = st.actions_scroll_y.clamp(0.0, st.actions_max_scroll);
-
-    st.pop_hit_clip();
-    c.pop_clip();
-    draw_scrollbar(c, th, area, st.actions_scroll_y, st.actions_max_scroll);
 }
 
 /// Shared Settings scroll view used by both SidebarWindow and CenteredWindow overlay.
@@ -2126,121 +1758,6 @@ pub fn draw_active_overlay(
                 UiCommand::AddTagSave,
             );
         }
-        ActiveOverlay::AddAction => {
-            let mw = (bounds.w - 36.0).clamp(260.0, 324.0);
-            let mh = 244.0;
-            let mr = RectF::new(
-                bounds.x + (bounds.w - mw) * 0.5,
-                bounds.y + (bounds.h - mh) * 0.5,
-                mw,
-                mh,
-            );
-            c.fill_rounded(mr, 12.0, th.spec.surface.with_alpha(252));
-            c.stroke_rounded(mr.inset(0.5), 12.0, 1.0, th.border);
-            st.push_hit(mr, UiCommand::FocusField(FocusedField::None), false);
-
-            c.draw_text(
-                tr(&lang, "SidebarAddAction"),
-                RectF::new(mr.x + 16.0, mr.y + 14.0, mw - 32.0, 22.0),
-                FontRole::Title13Semi,
-                th.text_primary,
-                TextAlign::Left,
-                true,
-            );
-            let name_s = st.add_action_name;
-            let cmd_s = st.add_action_cmd;
-            let hk_s = st.add_action_hotkey;
-            draw_text_input(
-                c,
-                st,
-                th,
-                RectF::new(mr.x + 16.0, mr.y + 46.0, mw - 32.0, 30.0),
-                FocusedField::AddActionName,
-                &name_s,
-                if lang == "en-US" {
-                    "Action name"
-                } else {
-                    "动作名称"
-                },
-                None,
-                false,
-            );
-            draw_text_input(
-                c,
-                st,
-                th,
-                RectF::new(mr.x + 16.0, mr.y + 84.0, mw - 32.0, 30.0),
-                FocusedField::AddActionCmd,
-                &cmd_s,
-                if lang == "en-US" {
-                    "Command / EXE path / URL"
-                } else {
-                    "命令 / 程序路径 / 网址"
-                },
-                None,
-                false,
-            );
-            draw_text_input(
-                c,
-                st,
-                th,
-                RectF::new(mr.x + 16.0, mr.y + 122.0, mw - 32.0, 30.0),
-                FocusedField::AddActionHotkey,
-                &hk_s,
-                if lang == "en-US" {
-                    "Optional global hotkey (e.g. Ctrl+Alt+T)"
-                } else {
-                    "可选全局快捷键（如 Ctrl+Alt+T）"
-                },
-                None,
-                false,
-            );
-            draw_toggle_row(
-                c,
-                st,
-                th,
-                RectF::new(mr.x + 16.0, mr.y + 160.0, mw - 32.0, 28.0),
-                if lang == "en-US" {
-                    "Activate running window"
-                } else {
-                    "优先唤醒已运行窗口"
-                },
-                st.add_action_activate,
-                hover_pt,
-                UiCommand::AddActionToggleActivate,
-            );
-
-            let cancel_r = RectF::new(mr.x + mw - 148.0, mr.y + mh - 42.0, 62.0, 28.0);
-            let save_r = RectF::new(mr.x + mw - 78.0, mr.y + mh - 42.0, 62.0, 28.0);
-            draw_pill_btn(
-                c,
-                st,
-                th,
-                cancel_r,
-                tr(&lang, "BtnCancel"),
-                false,
-                false,
-                false,
-                hover_pt
-                    .map(|(x, y)| cancel_r.contains(x, y))
-                    .unwrap_or(false),
-                UiCommand::OverlayCancel,
-            );
-            draw_pill_btn(
-                c,
-                st,
-                th,
-                save_r,
-                tr(&lang, "BtnSaveTag"),
-                false,
-                true,
-                false,
-                hover_pt
-                    .map(|(x, y)| save_r.contains(x, y))
-                    .unwrap_or(false),
-                UiCommand::AddActionSave,
-            );
-        }
         ActiveOverlay::Update => {
             draw_update_overlay(c, st, th, bounds, hover_pt, &lang);
         }
@@ -2652,7 +2169,7 @@ fn draw_update_overlay(
 
 #[cfg(test)]
 mod tests {
-    use domain::models::{AppSettings, CustomActionItem, DbStats};
+    use domain::models::{AppSettings, DbStats};
     use win::com::ComGuard;
 
     use super::*;
@@ -2676,100 +2193,6 @@ mod tests {
 
         settings.hotkey_modifiers.clear();
         assert_eq!(format_toggle_hotkey_label(&settings, "en-US"), "Alt+V");
-    }
-
-    #[test]
-    fn actions_panel_computes_scroll_range_and_shifts_rows_when_scrolled() {
-        let _com = ComGuard::sta();
-        let gfx = GfxContext::new().expect("gfx");
-        let settings = AppSettings {
-            custom_actions: (0..10)
-                .map(|idx| CustomActionItem {
-                    name: format!("Action {idx}"),
-                    command_or_path: format!("echo {idx}"),
-                    ..CustomActionItem::default()
-                })
-                .collect(),
-            ..AppSettings::default()
-        };
-        let stats = DbStats::default();
-        let make_model = |scroll_y: f32| UiRenderModel {
-            settings: &settings,
-            lang: "zh-CN",
-            cards: &[],
-            custom_tags: &[],
-            stats: &stats,
-            paste_queue: &[],
-            external_batch_items: &[],
-            revealed_masks: &[],
-            active_category: "all",
-            selected_index: 0,
-            hovered_card_idx: None,
-            hovered_card_rect: None,
-            multi_select_mode: false,
-            selected_card_ids: &[],
-            external_batch_active: false,
-            sidebar_view: SidebarView::Actions,
-            overlay: ActiveOverlay::None,
-            focused: FocusedField::None,
-            is_pinned: false,
-            search_input: TextBufferView::default(),
-            scratchpad_input: TextBufferView::default(),
-            scratchpad_expanded: false,
-            blacklist_input: TextBufferView::default(),
-            add_tag_name: TextBufferView::default(),
-            add_tag_icon: TextBufferView::default(),
-            add_tag_template: TextBufferView::default(),
-            add_action_name: TextBufferView::default(),
-            add_action_cmd: TextBufferView::default(),
-            add_action_hotkey: TextBufferView::default(),
-            add_action_activate: false,
-            list_scroll_y: 0.0,
-            list_max_scroll: 0.0,
-            settings_scroll_y: 0.0,
-            settings_max_scroll: 0.0,
-            actions_scroll_y: scroll_y,
-            actions_max_scroll: 0.0,
-            pills_scroll_x: 0.0,
-            pills_max_scroll_x: 0.0,
-            dragging_slider: None,
-            slider_track_rect: RectF::default(),
-            brightness: 80,
-            volume: 60,
-            vol_muted: false,
-            media: MediaView::default(),
-            memory_text: "4 MB",
-            toast: None,
-            lan: None,
-            ocr_backfill_progress: None,
-            update: UpdateView::default(),
-            caret_anchor_dip: (0.0, 0.0),
-        };
-
-        let mut out_top = FrameLayoutOutput::default();
-        let m_top = make_model(0.0);
-        gfx.render_offscreen_rgba(360, 620, 1.0, |c| {
-            render_sidebar(c, &m_top, &mut out_top, 360.0, 620.0, None);
-        })
-        .expect("render actions top");
-        assert!(
-            out_top.actions_max_scroll > 50.0,
-            "10 custom actions should overflow 620px sidebar height"
-        );
-
-        let mut out_scrolled = FrameLayoutOutput::default();
-        let m_scrolled = make_model(out_top.actions_max_scroll);
-        gfx.render_offscreen_rgba(360, 620, 1.0, |c| {
-            render_sidebar(c, &m_scrolled, &mut out_scrolled, 360.0, 620.0, None);
-        })
-        .expect("render actions bottom");
-        assert!(
-            out_scrolled
-                .hit_zones
-                .iter()
-                .any(|z| matches!(z.command, UiCommand::RunCustomAction(9))),
-            "last custom action must become hit-testable when scrolled to bottom"
-        );
     }
 
     #[test]
@@ -2810,10 +2233,6 @@ mod tests {
             add_tag_name: TextBufferView::default(),
             add_tag_icon: TextBufferView::default(),
             add_tag_template: TextBufferView::default(),
-            add_action_name: TextBufferView::default(),
-            add_action_cmd: TextBufferView::default(),
-            add_action_hotkey: TextBufferView::default(),
-            add_action_activate: false,
             list_scroll_y: 0.0,
             list_max_scroll: 0.0,
             settings_scroll_y: 0.0,
@@ -2920,10 +2339,6 @@ mod tests {
             add_tag_name: TextBufferView::default(),
             add_tag_icon: TextBufferView::default(),
             add_tag_template: TextBufferView::default(),
-            add_action_name: TextBufferView::default(),
-            add_action_cmd: TextBufferView::default(),
-            add_action_hotkey: TextBufferView::default(),
-            add_action_activate: false,
             list_scroll_y: 0.0,
             list_max_scroll: 0.0,
             settings_scroll_y: 0.0,

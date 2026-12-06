@@ -400,18 +400,6 @@ fn on_left_button_down(host: &Rc<RefCell<HostState>>, lparam: LPARAM) {
 
         if let Some(zone) = hit_zone_at_zone(state, px, py).cloned() {
             match zone.command {
-                UiCommand::SliderBrightness => {
-                    state.slider_track_rect = zone.rect;
-                    state.dragging_slider = Some(DraggingSlider::Brightness);
-                    capture_hwnd = Some(state.hwnd);
-                    apply_slider(state, DraggingSlider::Brightness, px);
-                }
-                UiCommand::SliderVolume => {
-                    state.slider_track_rect = zone.rect;
-                    state.dragging_slider = Some(DraggingSlider::Volume);
-                    capture_hwnd = Some(state.hwnd);
-                    apply_slider(state, DraggingSlider::Volume, px);
-                }
                 UiCommand::SliderSidebarHeight => {
                     state.slider_track_rect = zone.rect;
                     state.dragging_slider = Some(DraggingSlider::SidebarHeight);
@@ -566,18 +554,13 @@ fn on_mouse_wheel(state: &mut HostState, wparam: WPARAM) {
     let before = (
         state.list_scroll_y,
         state.settings_scroll_y,
-        state.actions_scroll_y,
         state.pills_scroll_x,
     );
     let in_settings = (state.is_sidebar() && state.sidebar_view == SidebarView::Settings)
         || (!state.is_sidebar() && state.overlay == ActiveOverlay::CenteredSettings);
-    let in_actions = state.is_sidebar() && state.sidebar_view == SidebarView::Actions;
     if in_settings {
         state.settings_scroll_y =
             clamp_scroll(state.settings_scroll_y - step, state.settings_max_scroll);
-    } else if in_actions {
-        state.actions_scroll_y =
-            clamp_scroll(state.actions_scroll_y - step, state.actions_max_scroll);
     } else if state.pills_max_scroll_x > 0.0
         && state
             .hover_pt
@@ -590,7 +573,6 @@ fn on_mouse_wheel(state: &mut HostState, wparam: WPARAM) {
     let after = (
         state.list_scroll_y,
         state.settings_scroll_y,
-        state.actions_scroll_y,
         state.pills_scroll_x,
     );
     if before != after {
@@ -768,24 +750,6 @@ fn on_key_down(host: &Rc<RefCell<HostState>>, wparam: WPARAM) {
                     (ActiveOverlay::AddTag, FocusedField::AddTagTemplate, true) => {
                         FocusedField::AddTagIcon
                     }
-                    (ActiveOverlay::AddAction, FocusedField::AddActionName, false) => {
-                        FocusedField::AddActionCmd
-                    }
-                    (ActiveOverlay::AddAction, FocusedField::AddActionCmd, false) => {
-                        FocusedField::AddActionHotkey
-                    }
-                    (ActiveOverlay::AddAction, FocusedField::AddActionHotkey, false) => {
-                        FocusedField::AddActionName
-                    }
-                    (ActiveOverlay::AddAction, FocusedField::AddActionName, true) => {
-                        FocusedField::AddActionHotkey
-                    }
-                    (ActiveOverlay::AddAction, FocusedField::AddActionCmd, true) => {
-                        FocusedField::AddActionName
-                    }
-                    (ActiveOverlay::AddAction, FocusedField::AddActionHotkey, true) => {
-                        FocusedField::AddActionCmd
-                    }
                     (_, other, _) => other,
                 };
                 state.invalidate();
@@ -807,11 +771,6 @@ fn on_key_down(host: &Rc<RefCell<HostState>>, wparam: WPARAM) {
                     }
                     FocusedField::AddTagName | FocusedField::AddTagIcon => {
                         KeyPostAction::Dispatch(UiCommand::AddTagSave)
-                    }
-                    FocusedField::AddActionName
-                    | FocusedField::AddActionCmd
-                    | FocusedField::AddActionHotkey => {
-                        KeyPostAction::Dispatch(UiCommand::AddActionSave)
                     }
                     _ => {
                         state.focused = FocusedField::None;
@@ -845,8 +804,6 @@ fn on_key_down(host: &Rc<RefCell<HostState>>, wparam: WPARAM) {
             }
         } else if key == VK_RETURN.0 && state.overlay == ActiveOverlay::AddTag {
             KeyPostAction::Dispatch(UiCommand::AddTagSave)
-        } else if key == VK_RETURN.0 && state.overlay == ActiveOverlay::AddAction {
-            KeyPostAction::Dispatch(UiCommand::AddActionSave)
         } else {
             let on_clipboard_view = state.overlay == ActiveOverlay::None
                 && (!state.is_sidebar() || state.sidebar_view == SidebarView::Clipboard);

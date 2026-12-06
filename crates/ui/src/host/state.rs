@@ -328,10 +328,6 @@ pub struct HostState {
     pub add_tag_name: TextBuffer,
     pub add_tag_icon: TextBuffer,
     pub add_tag_template: TextBuffer,
-    pub add_action_name: TextBuffer,
-    pub add_action_cmd: TextBuffer,
-    pub add_action_hotkey: TextBuffer,
-    pub add_action_activate: bool,
 
     // Scroll offsets (kept per page while the window lives).
     pub list_scroll_y: f32,
@@ -496,10 +492,6 @@ impl HostState {
             add_tag_name: TextBuffer::default(),
             add_tag_icon: TextBuffer::from_text("#"),
             add_tag_template: TextBuffer::default(),
-            add_action_name: TextBuffer::default(),
-            add_action_cmd: TextBuffer::default(),
-            add_action_hotkey: TextBuffer::default(),
-            add_action_activate: false,
             list_scroll_y: 0.0,
             list_max_scroll: 0.0,
             settings_scroll_y: 0.0,
@@ -1120,10 +1112,6 @@ impl HostState {
             add_tag_name: self.add_tag_name.view(),
             add_tag_icon: self.add_tag_icon.view(),
             add_tag_template: self.add_tag_template.view(),
-            add_action_name: self.add_action_name.view(),
-            add_action_cmd: self.add_action_cmd.view(),
-            add_action_hotkey: self.add_action_hotkey.view(),
-            add_action_activate: self.add_action_activate,
             list_scroll_y: self.list_scroll_y,
             list_max_scroll: self.list_max_scroll,
             settings_scroll_y: self.settings_scroll_y,
@@ -1162,9 +1150,6 @@ impl HostState {
             FocusedField::AddTagName => Some(&mut self.add_tag_name),
             FocusedField::AddTagIcon => Some(&mut self.add_tag_icon),
             FocusedField::AddTagTemplate => Some(&mut self.add_tag_template),
-            FocusedField::AddActionName => Some(&mut self.add_action_name),
-            FocusedField::AddActionCmd => Some(&mut self.add_action_cmd),
-            FocusedField::AddActionHotkey => Some(&mut self.add_action_hotkey),
             FocusedField::None => None,
         }
     }

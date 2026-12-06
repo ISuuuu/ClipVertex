@@ -43,7 +43,6 @@ impl RectF {
 pub enum SidebarView {
     #[default]
     Clipboard,
-    Actions,
     Settings,
 }
 
@@ -53,7 +52,6 @@ pub enum ActiveOverlay {
     None,
     LanSync,
     AddTag,
-    AddAction,
     CenteredSettings,
     Update,
 }
@@ -68,9 +66,6 @@ pub enum FocusedField {
     AddTagName,
     AddTagIcon,
     AddTagTemplate,
-    AddActionName,
-    AddActionCmd,
-    AddActionHotkey,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,11 +238,6 @@ pub struct UiRenderModel<'a> {
     pub add_tag_icon: TextBufferView<'a>,
     pub add_tag_template: TextBufferView<'a>,
 
-    pub add_action_name: TextBufferView<'a>,
-    pub add_action_cmd: TextBufferView<'a>,
-    pub add_action_hotkey: TextBufferView<'a>,
-    pub add_action_activate: bool,
-
     pub list_scroll_y: f32,
     pub list_max_scroll: f32,
     pub settings_scroll_y: f32,
@@ -370,26 +360,6 @@ impl FrameLayoutOutput {
     }
 }
 
-/// Whitelisted system URIs. Arbitrary `ms-*:` strings are never accepted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SystemUri {
-    WifiSettings,
-    BluetoothSettings,
-    SystemSettings,
-    ScreenClip,
-}
-
-impl SystemUri {
-    pub fn as_uri(self) -> &'static str {
-        match self {
-            SystemUri::WifiSettings => "ms-settings:network-wifi",
-            SystemUri::BluetoothSettings => "ms-settings:bluetooth",
-            SystemUri::SystemSettings => "ms-settings:",
-            SystemUri::ScreenClip => "ms-screenclip:",
-        }
-    }
-}
-
 /// Typed setting mutations. Replaces `UiAction::SetXxx(&'static str)`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SettingPatch {
@@ -476,22 +446,9 @@ pub enum UiCommand {
     CardContextMenu(i64),
     CardDelete(i64),
 
-    // Quick actions
-    MediaPrev,
-    MediaPlayPause,
-    MediaNext,
-    OpenSystemUri(SystemUri),
-    SysToggleWinTheme,
-    SysToggleMicMute,
-    SysClearClipboard,
-    RunCustomAction(usize),
-    DeleteCustomAction(usize),
-    OpenAddActionOverlay,
-    SliderBrightness,
-    SliderVolume,
+    // Sliders (settings page)
     SliderSidebarHeight,
     SliderOpacity,
-    ToggleVolumeMute,
 
     // Settings
     UpdateSetting(SettingPatch),
@@ -517,8 +474,6 @@ pub enum UiCommand {
     LanStopService,
     OverlayCancel,
     AddTagSave,
-    AddActionToggleActivate,
-    AddActionSave,
 
     // Footer
     TrimMemoryNow,

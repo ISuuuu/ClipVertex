@@ -565,19 +565,6 @@ fn window_mode_switch_syncs_settings_view_and_clears_transient_state() {
         assert_eq!(state.sidebar_view, SidebarView::Settings);
         assert_eq!(state.overlay, ActiveOverlay::None);
     }
-
-    // Switching from a non-settings sidebar tab (Actions) -> Centered must
-    // reset sidebar_view to Clipboard without opening CenteredSettings.
-    commands::dispatch(&host, UiCommand::SwitchTab(SidebarView::Actions));
-    commands::dispatch(
-        &host,
-        UiCommand::UpdateSetting(SettingPatch::WindowMode(WindowMode::Centered)),
-    );
-    {
-        let state = host.borrow();
-        assert_eq!(state.sidebar_view, SidebarView::Clipboard);
-        assert_eq!(state.overlay, ActiveOverlay::None);
-    }
 }
 
 #[test]

@@ -1054,21 +1054,13 @@ impl HostState {
         }
     }
 
-    /// Drives the hardware/action-page polling timer.
+    /// Hardware polling is no longer needed; keep the timer stopped.
     pub(crate) fn sync_hw_timer(&mut self) {
         if self.hwnd.0.is_null() {
             return;
         }
-        let want = self.visible && self.is_sidebar() && self.sidebar_view == SidebarView::Actions;
         unsafe {
-            if want {
-                let _ = SetTimer(self.hwnd, TIMER_HW_SYNC, 900, None);
-            } else {
-                let _ = KillTimer(self.hwnd, TIMER_HW_SYNC);
-            }
-        }
-        if want {
-            self.pool.request_hardware_poll();
+            let _ = KillTimer(self.hwnd, TIMER_HW_SYNC);
         }
     }
 

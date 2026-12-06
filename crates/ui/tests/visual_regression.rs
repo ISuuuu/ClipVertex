@@ -478,10 +478,6 @@ struct Variant {
     add_tag_name: String,
     add_tag_icon: String,
     add_tag_template: String,
-    add_action_name: String,
-    add_action_cmd: String,
-    add_action_hotkey: String,
-    add_action_activate: bool,
     lan: Option<(u16, String, String, Option<QrFixture>)>,
     scroll_y: f32,
 }
@@ -507,10 +503,6 @@ impl Variant {
             add_tag_name: String::new(),
             add_tag_icon: "#".to_string(),
             add_tag_template: String::new(),
-            add_action_name: String::new(),
-            add_action_cmd: String::new(),
-            add_action_hotkey: String::new(),
-            add_action_activate: true,
             lan: None,
             scroll_y: 0.0,
         }
@@ -561,10 +553,6 @@ impl Variant {
             add_tag_name: buf(&self.add_tag_name),
             add_tag_icon: buf(&self.add_tag_icon),
             add_tag_template: buf(&self.add_tag_template),
-            add_action_name: buf(&self.add_action_name),
-            add_action_cmd: buf(&self.add_action_cmd),
-            add_action_hotkey: buf(&self.add_action_hotkey),
-            add_action_activate: self.add_action_activate,
             list_scroll_y: self.scroll_y,
             list_max_scroll: 0.0,
             settings_scroll_y: 0.0,
@@ -788,12 +776,6 @@ fn render_case(gfx: &GfxContext, fixture: &Fixture, name: &str) -> (u32, u32, Ve
             let m = v.model(fixture, lang);
             sidebar_pixels(gfx, &m, None)
         }
-        "sidebar_actions" => {
-            let mut v = Variant::new(ThemeKind::Dark);
-            v.sidebar_view = SidebarView::Actions;
-            let m = v.model(fixture, lang);
-            sidebar_pixels(gfx, &m, None)
-        }
         "sidebar_settings" => {
             let mut v = Variant::new(ThemeKind::Dark);
             v.sidebar_view = SidebarView::Settings;
@@ -870,16 +852,6 @@ fn render_case(gfx: &GfxContext, fixture: &Fixture, name: &str) -> (u32, u32, Ve
             v.add_tag_name = "开发".to_string();
             v.add_tag_icon = "💻".to_string();
             v.add_tag_template = "将 {{clipboard}} 重写为 {{input:语言=Rust}} 实现".to_string();
-            let m = v.model(fixture, lang);
-            sidebar_pixels(gfx, &m, None)
-        }
-        "overlay_custom_action" => {
-            let mut v = Variant::new(ThemeKind::Dark);
-            v.overlay = ActiveOverlay::AddAction;
-            v.add_action_name = "计算器".to_string();
-            v.add_action_cmd = "calc".to_string();
-            v.add_action_hotkey = "Ctrl+Alt+C".to_string();
-            v.add_action_activate = true;
             let m = v.model(fixture, lang);
             sidebar_pixels(gfx, &m, None)
         }
@@ -974,7 +946,7 @@ fn golden_visual_regression() {
             .iter()
             .map(|v| v.as_str().to_string())
             .collect();
-        assert_eq!(names.len(), 16, "golden manifest must list 16 pages");
+        assert_eq!(names.len(), 14, "golden manifest must list 14 pages");
 
         for file in &names {
             let stem = file.trim_end_matches(".png");

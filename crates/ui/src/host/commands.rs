@@ -14,23 +14,19 @@ use std::rc::Rc;
 use domain::card_meta::{analyze_card_meta, normalize_plain_text, try_format_json};
 use domain::i18n::{tr, tr_fmt1, tr_fmt2};
 use domain::macros::{contains_macro, expand_macros, extract_input_prompts, has_input_prompts};
-use domain::models::{ClipboardItem, CustomActionItem, ItemType, ThemeKind};
+use domain::models::{ClipboardItem, ItemType, ThemeKind};
 use domain::profile_backup::{
     export_package_with_options, import_package_with_secret_protector,
     inspect_backup_custom_actions,
 };
-use win::clipboard::{clear_system_clipboard, get_clipboard_text};
-use win::media::{control_media, MediaAction};
+use win::clipboard::get_clipboard_text;
 use win::memory::trim_working_set;
 use win::paste::{
     copy_item_to_clipboard, copy_multiple_items_to_clipboard, paste_item_to_target,
     paste_multiple_items_to_target,
 };
 use win::sound::{play_copy_cue, play_pop_cue};
-use win::sys_ctrl::{
-    execute_custom_action, open_system_uri, set_start_with_windows, toggle_master_mute,
-    toggle_mic_mute, toggle_windows_theme,
-};
+use win::sys_ctrl::set_start_with_windows;
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -955,99 +951,7 @@ fn simple_dispatch(state: &mut HostState, command: UiCommand) {
             state.invalidate();
         }
 
-        UiCommand::MediaPrev => {
-            control_media(MediaAction::Previous);
-            state.invalidate();
-        }
-        UiCommand::MediaPlayPause => {
-            control_media(MediaAction::TogglePlayPause);
-            state.media.is_playing = !state.media.is_playing;
-            state.invalidate();
-        }
-        UiCommand::MediaNext => {
-            control_media(MediaAction::Next);
-            state.invalidate();
-        }
-        UiCommand::OpenSystemUri(uri) => {
-            if uri == crate::contracts::SystemUri::ScreenClip && !state.is_pinned {
-                state.hide_window_immediate();
-            }
-            open_system_uri(map_system_uri(uri));
-        }
-        UiCommand::SysToggleWinTheme => {
-            if let Some(is_dark) = toggle_windows_theme() {
-                let key = if is_dark {
-                    "ToastThemeToggledDark"
-                } else {
-                    "ToastThemeToggledLight"
-                };
-                let message = tr(&lang, key).to_string();
-                state.set_toast(message);
-            }
-        }
-        UiCommand::SysToggleMicMute => {
-            if let Some(muted) = toggle_mic_mute() {
-                let key = if muted {
-                    "ToastMicMuted"
-                } else {
-                    "ToastMicUnmuted"
-                };
-                let message = tr(&lang, key).to_string();
-                state.set_toast(message);
-            }
-        }
-        UiCommand::SysClearClipboard => {
-            if clear_system_clipboard() {
-                let message = tr(&lang, "ToastClipboardCleared").to_string();
-                state.set_toast(message);
-            }
-        }
-        UiCommand::RunCustomAction(index) => {
-            if let Some(action) = state
-                .settings_mgr
-                .settings
-                .custom_actions
-                .get(index)
-                .cloned()
-            {
-                if !state.is_pinned {
-                    state.hide_window_immediate();
-                }
-                if !execute_custom_action(&action) {
-                    let message = if lang == "en-US" {
-                        format!("Failed to launch: {}", action.name)
-                    } else {
-                        format!("启动失败：{}", action.name)
-                    };
-                    state.set_toast(message);
-                }
-            }
-        }
-        UiCommand::DeleteCustomAction(index) => {
-            if index < state.settings_mgr.settings.custom_actions.len() {
-                state.settings_mgr.settings.custom_actions.remove(index);
-                state.apply_settings_change();
-            }
-        }
-        UiCommand::OpenAddActionOverlay => {
-            state.add_action_name.clear();
-            state.add_action_cmd.clear();
-            state.add_action_hotkey.clear();
-            state.add_action_activate = true;
-            state.overlay = crate::contracts::ActiveOverlay::AddAction;
-            state.focused = crate::contracts::FocusedField::AddActionName;
-            state.invalidate();
-        }
-        UiCommand::SliderBrightness
-        | UiCommand::SliderVolume
-        | UiCommand::SliderSidebarHeight
-        | UiCommand::SliderOpacity => {}
-        UiCommand::ToggleVolumeMute => {
-            if let Some(muted) = toggle_master_mute() {
-                state.vol_muted = muted;
-                state.invalidate();
-            }
-        }
+        UiCommand::SliderSidebarHeight | UiCommand::SliderOpacity => {}
 
         UiCommand::UpdateSetting(patch) => {
             apply_setting_patch(state, patch);
@@ -1140,11 +1044,6 @@ fn simple_dispatch(state: &mut HostState, command: UiCommand) {
             state.invalidate();
         }
         UiCommand::AddTagSave => save_tag(state),
-        UiCommand::AddActionToggleActivate => {
-            state.add_action_activate = !state.add_action_activate;
-            state.invalidate();
-        }
-        UiCommand::AddActionSave => save_action(state),
 
         UiCommand::TrimMemoryNow => {
             state.thumbs.clear();
@@ -1470,40 +1369,6 @@ fn save_tag(state: &mut HostState) {
     state.focused = crate::contracts::FocusedField::None;
     state.reload_all();
     state.invalidate();
-}
-
-fn save_action(state: &mut HostState) {
-    let name = state.add_action_name.text.trim().to_string();
-    let command = state.add_action_cmd.text.trim().to_string();
-    if name.is_empty() || command.is_empty() {
-        return;
-    }
-    let action = CustomActionItem {
-        name,
-        command_or_path: command,
-        icon: String::new(),
-        hotkey: state.add_action_hotkey.text.trim().to_string(),
-        activate_existing_instance: state.add_action_activate,
-        ..Default::default()
-    };
-    state.settings_mgr.settings.custom_actions.push(action);
-    state.add_action_name.clear();
-    state.add_action_cmd.clear();
-    state.add_action_hotkey.clear();
-    state.overlay = crate::contracts::ActiveOverlay::None;
-    state.focused = crate::contracts::FocusedField::None;
-    state.apply_settings_change();
-}
-
-fn map_system_uri(uri: crate::contracts::SystemUri) -> win::sys_ctrl::SystemUri {
-    match uri {
-        crate::contracts::SystemUri::WifiSettings => win::sys_ctrl::SystemUri::WifiSettings,
-        crate::contracts::SystemUri::BluetoothSettings => {
-            win::sys_ctrl::SystemUri::BluetoothSettings
-        }
-        crate::contracts::SystemUri::SystemSettings => win::sys_ctrl::SystemUri::SystemSettings,
-        crate::contracts::SystemUri::ScreenClip => win::sys_ctrl::SystemUri::ScreenClip,
-    }
 }
 
 fn apply_setting_patch(state: &mut HostState, patch: SettingPatch) {
