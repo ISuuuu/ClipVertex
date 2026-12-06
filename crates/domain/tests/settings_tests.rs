@@ -10,7 +10,12 @@ use domain::models::{
 use domain::settings::{self, SettingsManager};
 
 fn write_settings(dir: &std::path::Path, body: &str) {
+    fs::create_dir_all(dir).expect("create settings dir");
     fs::write(dir.join("settings.json"), body).expect("write settings");
+}
+
+fn data_dir(root: &std::path::Path) -> std::path::PathBuf {
+    settings::get_portable_data_dir(root)
 }
 
 #[test]
@@ -77,8 +82,9 @@ fn roundtrips_full_v41_settings() {
 #[test]
 fn corrupt_config_is_backed_up_and_reported() {
     let dir = TempDir::new("corrupt");
+    let data = data_dir(&dir);
     let corrupt = b"{ this is definitely not json";
-    fs::write(dir.join("settings.json"), corrupt).expect("write corrupt");
+    write_settings(&data, "{ this is definitely not json");
 
     let manager = SettingsManager::load_with_root(dir.to_path_buf());
     assert!(manager.report.recovered_from_corrupt);
@@ -95,11 +101,12 @@ fn corrupt_config_is_backed_up_and_reported() {
 #[test]
 fn save_is_atomic_and_leaves_no_temp_files() {
     let dir = TempDir::new("atomic");
+    let data = data_dir(&dir);
     let manager = SettingsManager::load_with_root(dir.to_path_buf());
     manager.save().expect("save");
 
     let mut temp_files = Vec::new();
-    for entry in fs::read_dir(&dir).expect("read dir").flatten() {
+    for entry in fs::read_dir(&data).expect("read dir").flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.contains(".tmp.") {
             temp_files.push(name);
@@ -107,7 +114,7 @@ fn save_is_atomic_and_leaves_no_temp_files() {
     }
     assert!(temp_files.is_empty(), "no temp files left: {temp_files:?}");
 
-    let saved = fs::read_to_string(dir.join("settings.json")).expect("read saved");
+    let saved = fs::read_to_string(data.join("settings.json")).expect("read saved");
     assert!(saved.contains("\"ThemeMode\""));
     assert!(saved.contains("\"MonitorStrategy\""));
 }
@@ -179,7 +186,7 @@ fn legacy_search_order_and_data_migration_work() {
     assert_eq!(mgr.settings.language, "en-US");
     assert_eq!(mgr.settings.max_history_count, 222);
 
-    let migrated_db = DatabaseService::open(&app_root).expect("open migrated");
+    let migrated_db = DatabaseService::open(data_dir(&app_root)).expect("open migrated");
     let items = migrated_db.get_recent_items("", "all", 50).expect("query");
     assert!(items.iter().any(|i| i.content == "from copybox data"));
 
@@ -196,12 +203,13 @@ fn legacy_search_order_and_data_migration_work() {
 #[test]
 fn portable_move_updates_storage_and_relocates_wallpaper() {
     let dir = TempDir::new("portable_move");
+    let data = data_dir(&dir);
     let local_app = TempDir::new("portable_local");
-    // Create a DB at the new portable root and a wallpaper under Wallpapers/.
+    // Create a DB at the new portable data directory and a wallpaper under data/Wallpapers/.
     {
-        let _db = DatabaseService::open(&dir).expect("db at new root");
+        let _db = DatabaseService::open(&data).expect("db at new data dir");
     }
-    let wallpapers = dir.join("Wallpapers");
+    let wallpapers = data.join("Wallpapers");
     fs::create_dir_all(&wallpapers).expect("wallpapers dir");
     let moved_wp = wallpapers.join("bg.png");
     fs::write(&moved_wp, b"png").expect("write wallpaper");
@@ -216,12 +224,12 @@ fn portable_move_updates_storage_and_relocates_wallpaper() {
         old_path.replace('\\', "\\\\"),
         old_wp.replace('\\', "\\\\"),
     );
-    write_settings(&dir, &body);
+    write_settings(&data, &body);
 
     let mgr =
         SettingsManager::load_with_local_data(dir.to_path_buf(), local_app.to_path_buf(), false);
     assert!(mgr.settings.follow_app_directory);
-    assert_eq!(mgr.settings.storage_directory, dir.to_string_lossy());
+    assert_eq!(mgr.settings.storage_directory, data.to_string_lossy());
     assert_eq!(
         mgr.settings.custom_background_image_path,
         moved_wp.to_string_lossy()
@@ -231,13 +239,14 @@ fn portable_move_updates_storage_and_relocates_wallpaper() {
 #[test]
 fn no_save_and_unique_corrupt_backups_work() {
     let dir = TempDir::new("nosave");
+    let data = data_dir(&dir);
     let corrupt = b"{ broken json";
-    fs::write(dir.join("settings.json"), corrupt).expect("write corrupt");
+    write_settings(&data, "{ broken json");
 
     let first = SettingsManager::load_with_root_no_save(dir.to_path_buf());
     assert!(first.report.recovered_from_corrupt);
     let bak1 = first.report.corrupt_backup.clone().expect("bak1");
-    assert_eq!(fs::read(dir.join("settings.json")).expect("read"), corrupt);
+    assert_eq!(fs::read(data.join("settings.json")).expect("read"), corrupt);
 
     // Calling load_with_root immediately afterwards must still see corrupt JSON
     // and produce a distinct backup path in the same second.
@@ -252,6 +261,7 @@ fn no_save_and_unique_corrupt_backups_work() {
 #[test]
 fn sanitize_strips_null_values_and_save_falls_back_on_permission_denied() {
     let dir = TempDir::new("nulls");
+    let data = data_dir(&dir);
     let local_app = TempDir::new("nulls_local");
     let body = r#"{
         "Language": null,
@@ -262,7 +272,7 @@ fn sanitize_strips_null_values_and_save_falls_back_on_permission_denied() {
             { "Name": "Tool", "Icon": null, "CommandOrPath": "calc" }
         ]
     }"#;
-    write_settings(&dir, body);
+    write_settings(&data, body);
 
     let mgr =
         SettingsManager::load_with_local_data(dir.to_path_buf(), local_app.to_path_buf(), false);
@@ -272,13 +282,13 @@ fn sanitize_strips_null_values_and_save_falls_back_on_permission_denied() {
     assert_eq!(mgr.settings.custom_actions.len(), 1);
     assert_eq!(mgr.settings.custom_actions[0].icon, "");
 
-    // Replace settings.json with a directory so portable rename hits PermissionDenied.
-    fs::remove_file(dir.join("settings.json")).expect("remove file");
-    fs::create_dir_all(dir.join("settings.json")).expect("dir blocks file rename");
+    // Replace data/settings.json with a directory so portable rename hits PermissionDenied.
+    fs::remove_file(data.join("settings.json")).expect("remove file");
+    fs::create_dir_all(data.join("settings.json")).expect("dir blocks file rename");
     mgr.save_with_local_data(&local_app)
         .expect("save should fall back to local app data");
     assert!(local_app.join("ClipVertex").join("settings.json").is_file());
-    assert!(dir.join("settings.json").is_dir());
+    assert!(data.join("settings.json").is_dir());
 }
 
 #[test]
@@ -335,12 +345,54 @@ fn set_follow_app_directory_with_db_migrates_and_checkpoints() {
         .set_follow_app_directory_with_db(true, true, Some(&db))
         .expect("follow app dir");
     assert!(migrated);
-    assert_eq!(mgr.storage_dir(), app_root.to_path_buf());
+    let expected_data = data_dir(&app_root);
+    assert_eq!(mgr.storage_dir(), expected_data);
     drop(db);
 
-    let reopened = DatabaseService::open(&app_root).expect("open app_root db");
+    let reopened = DatabaseService::open(&expected_data).expect("open data db");
     let items = reopened.get_recent_items("", "all", 50).expect("query");
     assert!(items
         .iter()
         .any(|i| i.content == "checkpointed follow payload"));
+}
+
+#[test]
+fn migrates_legacy_root_data_into_portable_data_subdir() {
+    let app_root = TempDir::new("legacy_root_data");
+    let local_app = TempDir::new("legacy_root_local");
+
+    {
+        let db = DatabaseService::open(&app_root).expect("open root db");
+        let mut item = ClipboardItem {
+            item_type: ItemType::Text,
+            content: "legacy root clipboard item".to_string(),
+            summary: "legacy".to_string(),
+            ..Default::default()
+        };
+        db.insert_item(&mut item).expect("insert");
+    }
+    let root_body = format!(
+        r#"{{"StorageDirectory":"{}","ThemeMode":"Aurora"}}"#,
+        app_root.to_string_lossy().replace('\\', "\\\\")
+    );
+    write_settings(&app_root, &root_body);
+
+    let mgr = SettingsManager::load_with_local_data(
+        app_root.to_path_buf(),
+        local_app.to_path_buf(),
+        true,
+    );
+    let expected_data = data_dir(&app_root);
+    assert!(mgr.report.loaded_from_legacy);
+    assert!(mgr.report.migrated_storage);
+    assert!(mgr.settings.follow_app_directory);
+    assert_eq!(mgr.settings.theme_mode, ThemeKind::Aurora);
+    assert_eq!(mgr.storage_dir(), expected_data);
+    assert!(expected_data.join("settings.json").is_file());
+
+    let reopened = DatabaseService::open(&expected_data).expect("open data db");
+    let items = reopened.get_recent_items("", "all", 50).expect("query");
+    assert!(items
+        .iter()
+        .any(|i| i.content == "legacy root clipboard item"));
 }

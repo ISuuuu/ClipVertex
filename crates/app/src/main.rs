@@ -8,7 +8,7 @@
 use std::io::Write;
 use std::path::PathBuf;
 
-use domain::settings::{get_app_root_directory, SettingsManager};
+use domain::settings::{get_app_root_directory, get_portable_data_dir, SettingsManager};
 use ui::host::{run_app, HostRuntimeConfig};
 use win::com::{ComGuard, OleGuard};
 use win::tray::{broadcast_activate_existing, SingleInstanceGuard};
@@ -96,7 +96,7 @@ fn main() -> std::process::ExitCode {
         .map(|pair| PathBuf::from(&pair[1]));
 
     let app_root = custom_dir.unwrap_or_else(get_app_root_directory);
-    let crash_log = app_root.join("crash.log");
+    let crash_log = get_portable_data_dir(&app_root).join("crash.log");
     install_crash_hook(crash_log.clone());
 
     unsafe {

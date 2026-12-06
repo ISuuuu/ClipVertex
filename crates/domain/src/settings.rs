@@ -50,7 +50,12 @@ pub fn get_local_app_data_dir() -> PathBuf {
         .unwrap_or_else(get_app_root_directory)
 }
 
-/// Prefer the portable directory next to the executable when it is writable,
+/// Returns the portable `data` directory under `app_root`.
+pub fn get_portable_data_dir(app_root: &Path) -> PathBuf {
+    app_root.join("data")
+}
+
+/// Prefer `<app_root>\\data` when the executable directory is writable,
 /// otherwise fall back to `%LOCALAPPDATA%\\ClipVertex\\Data`.
 pub fn get_default_storage_path_for(app_root: &Path) -> PathBuf {
     default_storage_path_for(app_root, &get_local_app_data_dir())
@@ -60,7 +65,7 @@ fn default_storage_path_for(app_root: &Path, local_app_data: &Path) -> PathBuf {
     let probe = app_root.join(".write_test.tmp");
     if fs::write(&probe, b"ok").is_ok() {
         let _ = fs::remove_file(&probe);
-        return app_root.to_path_buf();
+        return get_portable_data_dir(app_root);
     }
     local_app_data.join("ClipVertex").join("Data")
 }
@@ -111,7 +116,7 @@ impl SettingsManager {
     }
 
     pub fn portable_config_path(&self) -> PathBuf {
-        self.app_root.join("settings.json")
+        get_portable_data_dir(&self.app_root).join("settings.json")
     }
 
     pub fn storage_dir(&self) -> PathBuf {
@@ -424,23 +429,27 @@ fn load_settings_from_root_with_local_data(
     app_root: &Path,
     local_app_data: &Path,
 ) -> (AppSettings, SettingsLoadReport, bool) {
-    let local = app_root.join("settings.json");
+    let data_dir = get_portable_data_dir(app_root);
+    let local = data_dir.join("settings.json");
+    let legacy_root_config = app_root.join("settings.json");
     let local_clipvertex = local_app_data.join("ClipVertex").join("settings.json");
     let legacy_copybox = local_app_data.join("CopyBox").join("settings.json");
     let legacy_clipvault = local_app_data.join("ClipVault").join("settings.json");
     let legacy_data_copybox = local_app_data.join("CopyBox").join("Data");
     let legacy_data_clipvault = local_app_data.join("ClipVault").join("Data");
 
-    let (target, loaded_from_legacy) = if local.exists() {
-        (local.clone(), false)
+    let (target, loaded_from_legacy, loaded_from_app_root) = if local.exists() {
+        (local.clone(), false, false)
+    } else if legacy_root_config.exists() {
+        (legacy_root_config, true, true)
     } else if local_clipvertex.exists() {
-        (local_clipvertex, true)
+        (local_clipvertex, true, false)
     } else if legacy_copybox.exists() {
-        (legacy_copybox, true)
+        (legacy_copybox, true, false)
     } else if legacy_clipvault.exists() {
-        (legacy_clipvault, true)
+        (legacy_clipvault, true, false)
     } else {
-        (local.clone(), false)
+        (local.clone(), false, false)
     };
 
     let mut report = SettingsLoadReport {
@@ -482,30 +491,36 @@ fn load_settings_from_root_with_local_data(
 
     let default_root = default_storage_path_for(app_root, local_app_data);
     let default_root_str = default_root.to_string_lossy().into_owned();
+    let app_root_str = app_root.to_string_lossy().into_owned();
 
     if parsed_ok {
         let original_dir = settings.storage_directory.clone();
         let norm_orig = normalize_path_str(&original_dir);
         let is_legacy_default = !original_dir.trim().is_empty()
             && (norm_orig == normalize_path_str(&legacy_data_copybox.to_string_lossy())
-                || norm_orig == normalize_path_str(&legacy_data_clipvault.to_string_lossy()));
+                || norm_orig == normalize_path_str(&legacy_data_clipvault.to_string_lossy())
+                || norm_orig == normalize_path_str(&app_root_str));
 
         if !had_follow_prop {
             let is_same_root = original_dir.trim().is_empty()
                 || norm_orig == normalize_path_str(&default_root_str);
             let orig_has_db =
                 !original_dir.trim().is_empty() && dir_has_db(Path::new(&original_dir));
-            let root_has_db = dir_has_db(app_root);
+            let target_has_db = dir_has_db(&default_root) || dir_has_db(app_root);
             let moved_portable = !original_dir.trim().is_empty()
                 && !is_legacy_default
                 && !orig_has_db
-                && root_has_db;
+                && target_has_db;
             settings.follow_app_directory = is_same_root || is_legacy_default || moved_portable;
         }
 
         if settings.follow_app_directory {
-            if !local.exists() && !dir_has_db(app_root) && !dir_has_db(&default_root) {
-                if loaded_from_legacy && is_legacy_default {
+            if !local.exists() && !dir_has_db(&default_root) {
+                if dir_has_db(app_root) {
+                    if try_migrate_first_legacy_data(&[app_root], &default_root) {
+                        report.migrated_storage = true;
+                    }
+                } else if loaded_from_legacy && is_legacy_default && !loaded_from_app_root {
                     if try_migrate_first_legacy_data(&[Path::new(&original_dir)], &default_root) {
                         report.migrated_storage = true;
                     }
@@ -517,6 +532,11 @@ fn load_settings_from_root_with_local_data(
                 {
                     report.migrated_storage = true;
                 }
+            } else if !dir_has_db(&default_root)
+                && dir_has_db(app_root)
+                && try_migrate_first_legacy_data(&[app_root], &default_root)
+            {
+                report.migrated_storage = true;
             }
             settings.storage_directory = default_root_str;
 
@@ -524,10 +544,14 @@ fn load_settings_from_root_with_local_data(
                 && !Path::new(&settings.custom_background_image_path).exists()
             {
                 if let Some(fname) = Path::new(&settings.custom_background_image_path).file_name() {
-                    let candidate = default_root.join("Wallpapers").join(fname);
-                    if candidate.exists() {
+                    let candidate_data = default_root.join("Wallpapers").join(fname);
+                    let candidate_root = app_root.join("Wallpapers").join(fname);
+                    if candidate_data.exists() {
                         settings.custom_background_image_path =
-                            candidate.to_string_lossy().into_owned();
+                            candidate_data.to_string_lossy().into_owned();
+                    } else if candidate_root.exists() {
+                        settings.custom_background_image_path =
+                            candidate_root.to_string_lossy().into_owned();
                     }
                 }
             }
@@ -537,16 +561,17 @@ fn load_settings_from_root_with_local_data(
         }
     } else {
         settings.storage_directory = default_root_str;
-        if !target.exists()
-            && !local.exists()
-            && !dir_has_db(app_root)
-            && !dir_has_db(&default_root)
-            && try_migrate_first_legacy_data(
+        if !target.exists() && !local.exists() && !dir_has_db(&default_root) {
+            if dir_has_db(app_root) {
+                if try_migrate_first_legacy_data(&[app_root], &default_root) {
+                    report.migrated_storage = true;
+                }
+            } else if try_migrate_first_legacy_data(
                 &[&legacy_data_copybox, &legacy_data_clipvault],
                 &default_root,
-            )
-        {
-            report.migrated_storage = true;
+            ) {
+                report.migrated_storage = true;
+            }
         }
     }
 
