@@ -1091,6 +1091,8 @@ impl HostState {
         );
         self.pool
             .set_deduplicate_on_copy(flow_settings.deduplicate_on_copy);
+        self.pool
+            .set_max_history_count(flow_settings.max_history_count);
 
         let scratchpad = self.settings_mgr.settings.scratchpad_content.clone();
         if self.scratchpad.text != scratchpad {

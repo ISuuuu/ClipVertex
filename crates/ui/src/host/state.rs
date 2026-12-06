@@ -431,6 +431,9 @@ impl HostState {
         state
             .pool
             .set_deduplicate_on_copy(state.settings_mgr.settings.deduplicate_on_copy);
+        state
+            .pool
+            .set_max_history_count(state.settings_mgr.settings.max_history_count);
         state.reload_all();
         Ok(state)
     }

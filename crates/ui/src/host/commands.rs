@@ -39,7 +39,7 @@ use crate::contracts::{
 };
 use crate::host::context_menu::{
     confirm_dialog, pick_folder, pick_open_file, pick_save_file, show_card_context_menu,
-    show_tag_assign_menu, show_tag_delete_menu,
+    show_tag_assign_menu_for_card, show_tag_delete_menu,
 };
 use crate::host::state::{card_to_clipboard_item, HostState};
 use crate::host::template_dialog::show_template_dialog;
@@ -144,13 +144,7 @@ pub(crate) fn copy_card(host: &Rc<RefCell<HostState>>, id: i64, plain: bool) {
     let state = &mut *guard;
     let item = to_item(&card);
     let ok = if item.is_image() || item.is_file() {
-        copy_item_to_clipboard(
-            &item,
-            &state.settings_mgr.settings,
-            state.clip_flow.guard(),
-            None,
-            plain,
-        )
+        copy_item_to_clipboard_synced(state, &item, plain)
     } else {
         let prior = if contains_macro(&item.content) {
             get_clipboard_text()
@@ -235,15 +229,18 @@ fn paste_item_direct(
             || {},
         )
     };
-    if ok && keep_open {
+    if ok {
         if let Ok(mut guard) = host.try_borrow_mut() {
-            let key = if plain {
-                "ToastPlainPasted"
-            } else {
-                "ToastPasted"
-            };
-            let message = tr(&guard.lang, key).to_string();
-            guard.set_toast(message);
+            guard.clip_flow.sync_clipboard_sequence();
+            if keep_open {
+                let key = if plain {
+                    "ToastPlainPasted"
+                } else {
+                    "ToastPasted"
+                };
+                let message = tr(&guard.lang, key).to_string();
+                guard.set_toast(message);
+            }
         }
     }
 }
@@ -297,6 +294,24 @@ fn minimize_window(host: &Rc<RefCell<HostState>>) {
     }
 }
 
+fn copy_item_to_clipboard_synced(
+    state: &mut HostState,
+    item: &domain::models::ClipboardItem,
+    plain: bool,
+) -> bool {
+    let copied = copy_item_to_clipboard(
+        item,
+        &state.settings_mgr.settings,
+        state.clip_flow.guard(),
+        None,
+        plain,
+    );
+    if copied {
+        state.clip_flow.sync_clipboard_sequence();
+    }
+    copied
+}
+
 fn copy_card_snapshot(
     host: &Rc<RefCell<HostState>>,
     card: &CardViewItem,
@@ -309,13 +324,7 @@ fn copy_card_snapshot(
     let state = &mut *guard;
     let item = to_item(card);
     let ok = if item.is_image() || item.is_file() {
-        copy_item_to_clipboard(
-            &item,
-            &state.settings_mgr.settings,
-            state.clip_flow.guard(),
-            None,
-            plain,
-        )
+        copy_item_to_clipboard_synced(state, &item, plain)
     } else {
         let prior = if contains_macro(&item.content) {
             get_clipboard_text()
@@ -403,22 +412,24 @@ fn open_tag_menu(host: &Rc<RefCell<HostState>>, id: i64) {
             return;
         };
         let state = &*guard;
-        if state.card(id).is_none() {
+        let Some(card) = state.card(id).cloned() else {
             return;
-        }
-        (state.hwnd, state.lang.clone(), state.custom_tags.clone())
+        };
+        (
+            state.hwnd,
+            state.lang.clone(),
+            card,
+            state.custom_tags.clone(),
+        )
     };
-    let (hwnd, lang, tags) = snapshot;
-    let Some(tag) = show_tag_assign_menu(hwnd, &lang, &tags) else {
+    let (hwnd, lang, card, tags) = snapshot;
+    let Some(choice) = show_tag_assign_menu_for_card(hwnd, &lang, &card, &tags) else {
         return;
     };
     let Ok(mut guard) = host.try_borrow_mut() else {
         return;
     };
-    let state = &mut *guard;
-    let _ = state.db.set_item_custom_tag(id, &tag);
-    state.reload_all();
-    state.invalidate();
+    apply_card_choice(&mut guard, id, choice);
 }
 
 fn delete_custom_tag(host: &Rc<RefCell<HostState>>, name: &str) {
@@ -833,6 +844,7 @@ fn simple_dispatch(state: &mut HostState, command: UiCommand) {
                 state.clip_flow.guard(),
             );
             if ok {
+                state.clip_flow.sync_clipboard_sequence();
                 play_copy_cue(&state.settings_mgr.settings);
                 let key = if as_files {
                     "MultiFilesCopiedToast"
@@ -1219,6 +1231,7 @@ fn copy_multi_borrowed(state: &mut HostState, paste: bool) {
             || {},
         );
         if ok {
+            state.clip_flow.sync_clipboard_sequence();
             state.clear_multi_select();
             if keep_open {
                 let lang = state.lang.clone();
@@ -1240,6 +1253,7 @@ fn copy_multi_borrowed(state: &mut HostState, paste: bool) {
         state.clip_flow.guard(),
     );
     if ok {
+        state.clip_flow.sync_clipboard_sequence();
         if paste {
             state.clear_multi_select();
         }
