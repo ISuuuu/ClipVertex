@@ -207,7 +207,7 @@ fn paste_item_direct(
         let Ok(mut guard) = host.try_borrow_mut() else {
             return;
         };
-        let keep = guard.is_sidebar() && guard.is_pinned;
+        let keep = guard.is_pinned;
         if !keep {
             guard.hide_window_immediate();
         }
@@ -704,7 +704,11 @@ fn simple_dispatch(state: &mut HostState, command: UiCommand) {
         }
         UiCommand::TogglePinWindow => {
             state.is_pinned = !state.is_pinned;
-            state.sync_edge_timer();
+            if state.is_sidebar() {
+                state.sync_edge_timer();
+            } else {
+                state.apply_centered_topmost();
+            }
             state.invalidate();
         }
         UiCommand::ToggleLanOverlay => toggle_lan(state),

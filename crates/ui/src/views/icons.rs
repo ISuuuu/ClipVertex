@@ -36,6 +36,8 @@ pub enum IconKind {
     Next,
     CheckSquare,
     LayersPlus,
+    Heart,
+    HeartFilled,
 }
 
 /// Crisp 16x16 monochrome linear icons matching DesignSystem.xaml (zero font glyph fallback issues)
@@ -292,6 +294,117 @@ pub fn draw_icon(c: &Canvas<'_>, icon: IconKind, r: RectF, color: Rgba) {
             line(12.2, 8.4, 12.2, 11.0);
             line(11.8, 2.2, 11.8, 6.4);
             line(9.7, 4.3, 13.9, 4.3);
+        }
+        IconKind::Heart => {
+            // Symmetric 16x16 hollow heart outline matching HeartFilled silhouette
+            let pts = [
+                (8.00, 4.87),
+                (7.29, 3.66),
+                (6.06, 2.94),
+                (4.64, 2.94),
+                (3.41, 3.66),
+                (2.69, 4.89),
+                (2.69, 6.31),
+                (3.22, 7.34),
+                (8.00, 13.20),
+                (12.78, 7.34),
+                (13.31, 6.31),
+                (13.31, 4.89),
+                (12.59, 3.66),
+                (11.36, 2.94),
+                (9.94, 2.94),
+                (8.71, 3.66),
+                (8.00, 4.87),
+            ];
+            for w in pts.windows(2) {
+                line(w[0].0, w[0].1, w[1].0, w[1].1);
+            }
+        }
+        IconKind::HeartFilled => {
+            // Symmetric 16x16 solid heart: two upper lobes + tangent lower V polygon
+            let (lx, ly) = p(5.35, 5.6);
+            let (rx, ry) = p(10.65, 5.6);
+            let lobe_r = 2.75 * s;
+            c.fill_circle(lx, ly, lobe_r, color);
+            c.fill_circle(rx, ry, lobe_r, color);
+            let body = [
+                p(3.22, 7.34),
+                p(5.35, 5.6),
+                p(8.0, 6.2),
+                p(10.65, 5.6),
+                p(12.78, 7.34),
+                p(8.0, 13.2),
+            ];
+            c.fill_polygon(&body, color);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gfx::GfxContext;
+
+    #[test]
+    fn heart_and_heart_filled_render_cleanly_at_multiple_scales() {
+        let _com = win::com::ComGuard::sta();
+        let gfx = GfxContext::new().expect("gfx");
+        let color = Rgba::new(0xEF, 0x44, 0x44, 255);
+
+        for size in [16u32, 32u32] {
+            let (hw, hh, hbuf) = gfx
+                .render_offscreen_rgba(size, size, 1.0, |c| {
+                    c.clear(Rgba::new(0, 0, 0, 0));
+                    draw_icon(
+                        c,
+                        IconKind::Heart,
+                        RectF::new(0.0, 0.0, size as f32, size as f32),
+                        color,
+                    );
+                })
+                .expect("draw Heart");
+            let alpha =
+                |buf: &[u8], w: u32, x: u32, y: u32| -> u8 { buf[((y * w + x) * 4 + 3) as usize] };
+            let ink_pixels = |buf: &[u8]| -> usize {
+                buf.as_chunks::<4>().0.iter().filter(|px| px[3] > 0).count()
+            };
+            assert_eq!(
+                alpha(&hbuf, hw, 0, 0),
+                0,
+                "corners outside hollow heart stay clear"
+            );
+            assert_eq!(
+                alpha(&hbuf, hw, hw / 2, hh / 2),
+                0,
+                "center inside hollow heart stays clear"
+            );
+            assert!(ink_pixels(&hbuf) > 0, "hollow heart must draw stroke");
+
+            let (fw, fh, fbuf) = gfx
+                .render_offscreen_rgba(size, size, 1.0, |c| {
+                    c.clear(Rgba::new(0, 0, 0, 0));
+                    draw_icon(
+                        c,
+                        IconKind::HeartFilled,
+                        RectF::new(0.0, 0.0, size as f32, size as f32),
+                        color,
+                    );
+                })
+                .expect("draw HeartFilled");
+            assert_eq!(
+                alpha(&fbuf, fw, 0, 0),
+                0,
+                "corners outside filled heart stay clear"
+            );
+            assert_eq!(
+                alpha(&fbuf, fw, fw / 2, fh / 2),
+                255,
+                "center inside filled heart is solid"
+            );
+            assert!(
+                ink_pixels(&fbuf) > ink_pixels(&hbuf),
+                "filled heart must cover more pixels than hollow heart"
+            );
         }
     }
 }
