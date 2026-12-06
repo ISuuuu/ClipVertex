@@ -261,7 +261,7 @@ fn shutdown_sequences_are_idempotent_and_panic_free() {
 }
 
 #[test]
-fn manual_dnd_pauses_clipboard_and_lan_together() {
+fn manual_dnd_does_not_pause_capture_while_apply_pause_pauses_both() {
     let state = build_state("pause");
     let host = Rc::new(RefCell::new(state));
 
@@ -271,19 +271,240 @@ fn manual_dnd_pauses_clipboard_and_lan_together() {
     );
     {
         let state = host.borrow();
-        assert!(state.clip_flow.is_paused(), "clipboard monitor paused");
-        assert!(state.lan_flow.is_paused(), "LAN receiver paused");
+        assert!(state.settings_mgr.settings.is_manual_dnd_mode);
+        assert!(
+            !state.clip_flow.is_paused(),
+            "manual DND must not pause clipboard monitor"
+        );
+        assert!(
+            !state.lan_flow.is_paused(),
+            "manual DND must not pause LAN receiver"
+        );
     }
 
-    commands::dispatch(
-        &host,
-        UiCommand::UpdateSetting(SettingPatch::ManualDnd(false)),
-    );
+    host.borrow_mut().apply_pause(true);
+    {
+        let state = host.borrow();
+        assert!(state.clip_flow.is_paused(), "apply_pause pauses clipboard");
+        assert!(state.lan_flow.is_paused(), "apply_pause pauses LAN");
+    }
+
+    host.borrow_mut().apply_pause(false);
     {
         let state = host.borrow();
         assert!(!state.clip_flow.is_paused());
         assert!(!state.lan_flow.is_paused());
     }
+}
+
+#[test]
+fn category_filter_supports_text_code_and_custom_tags() {
+    let host = Rc::new(RefCell::new(build_state("categories")));
+
+    commands::dispatch(&host, UiCommand::SelectCategory("text".to_string()));
+    assert_eq!(
+        host.borrow().category_filter(),
+        domain::models::CategoryFilter::Text
+    );
+
+    commands::dispatch(&host, UiCommand::SelectCategory("code".to_string()));
+    assert_eq!(
+        host.borrow().category_filter(),
+        domain::models::CategoryFilter::Code
+    );
+
+    commands::dispatch(&host, UiCommand::SelectCategory("tag:Work".to_string()));
+    assert_eq!(
+        host.borrow().category_filter(),
+        domain::models::CategoryFilter::Custom("Work".to_string())
+    );
+}
+
+#[test]
+fn max_history_zero_is_preserved_and_nonzero_prunes() {
+    let mut state = build_state("max_history");
+    let initial = state.cards.len();
+    for i in 0..25 {
+        insert_text(&state, &format!("item-{i}"));
+    }
+    state.reload_all();
+    assert_eq!(state.cards.len(), initial + 25);
+    let before_prune = state.db.get_stats().total_count;
+    assert_eq!(before_prune, initial as i64 + 25);
+
+    let host = Rc::new(RefCell::new(state));
+    commands::dispatch(&host, UiCommand::UpdateSetting(SettingPatch::MaxHistory(0)));
+    assert_eq!(host.borrow().settings_mgr.settings.max_history_count, 0);
+    assert_eq!(host.borrow().db.get_stats().total_count, before_prune);
+
+    commands::dispatch(
+        &host,
+        UiCommand::UpdateSetting(SettingPatch::MaxHistory(20)),
+    );
+    assert_eq!(host.borrow().settings_mgr.settings.max_history_count, 20);
+    let after_prune = host.borrow().db.get_stats().total_count;
+    assert!(after_prune < before_prune && after_prune >= 20);
+}
+
+#[test]
+fn cascade_clear_all_removes_all_db_rows_and_transient_state() {
+    let mut state = build_state("clear_all");
+    let initial = state.cards.len();
+    let first = insert_text(&state, "alpha");
+    let second = insert_text(&state, "beta");
+    state.reload_all();
+    assert_eq!(state.cards.len(), initial + 2);
+
+    state.multi_select_mode = true;
+    state.selected_card_ids.push(first.id);
+    state.selected_card_ids.push(second.id);
+    state.paste_queue.push(state.cards[0].clone());
+
+    state.db.clear_all().expect("clear db");
+    state.cascade_clear_all();
+
+    assert_eq!(state.db.get_stats().total_count, 0);
+    assert!(state.cards.is_empty());
+    assert!(!state.multi_select_mode);
+    assert!(state.selected_card_ids.is_empty());
+    assert!(state.paste_queue.is_empty());
+}
+
+#[test]
+fn close_window_with_exit_app_close_action_keeps_hide_path_separate() {
+    let host = Rc::new(RefCell::new(build_state("close_action")));
+    commands::dispatch(
+        &host,
+        UiCommand::UpdateSetting(SettingPatch::CloseAction("ExitApp".to_string())),
+    );
+    assert_eq!(host.borrow().settings_mgr.settings.close_action, "ExitApp");
+    // With HWND::default(), post_close safely becomes a no-op without panicking.
+    commands::dispatch(&host, UiCommand::CloseWindow);
+}
+
+#[test]
+fn custom_wallpaper_setting_switches_to_custom_theme() {
+    let host = Rc::new(RefCell::new(build_state("wallpaper")));
+    {
+        let mut state = host.borrow_mut();
+        state.settings_mgr.settings.custom_background_image_path = "C:\\wall\\bg.png".to_string();
+    }
+    commands::dispatch(
+        &host,
+        UiCommand::UpdateSetting(SettingPatch::Theme(ThemeKind::Custom)),
+    );
+    let state = host.borrow();
+    assert_eq!(state.settings_mgr.settings.theme_mode, ThemeKind::Custom);
+    assert_eq!(
+        state.settings_mgr.settings.custom_background_image_path,
+        "C:\\wall\\bg.png"
+    );
+}
+
+#[test]
+fn add_tag_save_inserts_template_card() {
+    let host = Rc::new(RefCell::new(build_state("add_tag")));
+    {
+        let mut state = host.borrow_mut();
+        state.add_tag_name.set_text("Snippets");
+        state.add_tag_icon.set_text("S");
+        state.add_tag_template.set_text("SELECT 1;");
+    }
+    commands::dispatch(&host, UiCommand::AddTagSave);
+    let state = host.borrow();
+    assert!(state.custom_tags.iter().any(|t| t.tag_name == "Snippets"));
+    assert!(state
+        .cards
+        .iter()
+        .any(|c| c.custom_tag == "Snippets" && c.content == "SELECT 1;"));
+}
+
+#[test]
+fn card_to_clipboard_item_preserves_image_sha256() {
+    let mut item = ClipboardItem {
+        item_type: ItemType::Image,
+        content: "img/hash.png".to_string(),
+        summary: "[Image]".to_string(),
+        sha256: "deadbeef1234".to_string(),
+        created_at: now_iso_string(),
+        ..Default::default()
+    };
+    let mut state = build_state("card_sha");
+    let id = state.db.insert_item(&mut item).expect("insert image");
+    assert!(id > 0);
+    state.reload_all();
+    let card = state.cards.iter().find(|c| c.id == id).expect("image card");
+    let roundtrip = ui::host::state::card_to_clipboard_item(card);
+    assert_eq!(roundtrip.sha256, "deadbeef1234");
+}
+
+#[test]
+fn hardware_synced_ignores_negative_one_and_preserves_media_metadata() {
+    let mut state = build_state("hw_sync");
+    state.brightness = 55;
+    state.volume = 66;
+    state.vol_muted = false;
+
+    let changed = state.apply_worker_response(WorkerResponse::HardwareSynced {
+        brightness: -1,
+        volume: -1,
+        muted: true,
+        media: ui::host::types::MediaSnapshot {
+            has_media: true,
+            is_playing: true,
+            title: "Track".to_string(),
+            artist: "Artist".to_string(),
+            source_app_id: "Spotify.exe".to_string(),
+        },
+    });
+    assert!(changed);
+    assert_eq!(state.brightness, 55);
+    assert_eq!(state.volume, 66);
+    assert!(state.vol_muted);
+    assert_eq!(state.media.artist, "Artist");
+    assert_eq!(state.media.source_app_id, "Spotify.exe");
+}
+
+#[test]
+fn ocr_finished_respects_manual_flag_for_toast() {
+    let mut state = build_state("ocr_toast");
+    state.apply_worker_response(WorkerResponse::OcrFinished {
+        item_id: 1,
+        status: domain::models::OcrStatus::Done,
+        text: "auto text".to_string(),
+        manual: false,
+    });
+    assert!(state.toast.is_none());
+
+    state.apply_worker_response(WorkerResponse::OcrFinished {
+        item_id: 2,
+        status: domain::models::OcrStatus::Done,
+        text: "   ".to_string(),
+        manual: true,
+    });
+    assert!(state.toast.is_some());
+
+    state.clear_toast();
+    state.apply_worker_response(WorkerResponse::OcrFinished {
+        item_id: 3,
+        status: domain::models::OcrStatus::Done,
+        text: "hello ocr".to_string(),
+        manual: true,
+    });
+    assert!(state.toast.is_some());
+}
+
+#[test]
+fn text_buffer_insert_str_and_cursor_navigation() {
+    let mut buf = ui::host::state::TextBuffer::from_text("ac");
+    assert!(buf.move_left());
+    buf.insert_str("b1");
+    assert_eq!(buf.text, "ab1c");
+    assert!(buf.move_home());
+    assert!(buf.delete_forward());
+    assert_eq!(buf.text, "b1c");
+    assert!(buf.move_end());
+    assert!(!buf.move_right());
 }
 
 #[test]
