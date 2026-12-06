@@ -149,6 +149,7 @@ mod tests {
     use super::*;
     use crate::contracts::{
         ActiveOverlay, CardViewItem, FocusedField, MediaView, SidebarView, TextBufferView,
+        UpdateView,
     };
 
     fn test_card(id: i64) -> CardViewItem {
@@ -160,6 +161,7 @@ mod tests {
             source_app: "App".into(),
             created_at: "2026-01-01T00:00:00Z".into(),
             is_pinned: false,
+            is_favorite: false,
             char_count: 5,
             custom_tag: String::new(),
             ocr_text: String::new(),
@@ -226,6 +228,7 @@ mod tests {
             toast: None,
             lan: None,
             ocr_backfill_progress: None,
+            update: UpdateView::default(),
             caret_anchor_dip: (0.0, 0.0),
         }
     }

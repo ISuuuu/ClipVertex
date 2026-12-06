@@ -326,6 +326,9 @@ impl WorkerPool {
                 max_edge_px,
             }),
             WorkerRequest::GcOrphans => self.gc.send(WorkerRequest::GcOrphans),
+            WorkerRequest::PruneExpired { retention_days } => self
+                .clipboard
+                .send(WorkerRequest::PruneExpired { retention_days }),
             WorkerRequest::HardwarePoll => self.hardware.send(WorkerRequest::HardwarePoll),
             WorkerRequest::SetHardware { brightness, volume } => self
                 .hardware
@@ -426,6 +429,9 @@ fn clipboard_loop(
                     &mut icon_cache,
                     payload,
                 );
+            }
+            WorkerRequest::PruneExpired { retention_days } => {
+                prune_expired_in_worker(&shared, gc_sender.as_ref(), retention_days);
             }
             WorkerRequest::Shutdown => break,
             _ => {}
@@ -571,6 +577,7 @@ fn persist_clipboard(
             payload.captured_at.clone()
         },
         is_pinned: false,
+        is_favorite: false,
         char_count: payload.char_count,
         sha256: payload.sha256.clone(),
         custom_tag: String::new(),
@@ -611,6 +618,30 @@ fn persist_clipboard(
         Err(error) => shared.publish(WorkerResponse::Failed {
             request_id: Some(payload.request_id),
             message: format!("insert failed: {error}"),
+        }),
+    }
+}
+
+fn prune_expired_in_worker(
+    shared: &Shared,
+    gc_sender: Option<&SyncSender<WorkerRequest>>,
+    retention_days: i32,
+) {
+    let Some(database) = shared.database() else {
+        return;
+    };
+    match database.prune_expired_items(retention_days) {
+        Ok(removed) => {
+            if removed > 0 {
+                if let Some(sender) = gc_sender {
+                    let _ = sender.try_send(WorkerRequest::GcOrphans);
+                }
+            }
+            shared.publish(WorkerResponse::ExpiredPruned { removed });
+        }
+        Err(error) => shared.publish(WorkerResponse::Failed {
+            request_id: None,
+            message: format!("expire prune failed: {error}"),
         }),
     }
 }

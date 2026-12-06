@@ -903,6 +903,10 @@ name = "win"
 version = "0.1.0"
 dependencies = [
  "domain",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
  "windows",
  "windows-core 0.58.0",
 ]

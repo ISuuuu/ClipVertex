@@ -44,11 +44,14 @@ use crate::gfx::{Canvas, GfxContext};
 use crate::host::commands;
 use crate::host::state::{HostState, TIMER_SETTINGS_FLUSH, TIMER_TOAST_EXPIRE};
 use crate::host::types::{
-    LanInboundEvent, WorkerRequest, TIMER_CLICK_OUTSIDE, TIMER_EDGE_POLL, TIMER_HOVER_PREVIEW,
-    TIMER_HW_SYNC, TIMER_IDLE_TRIM, TIMER_MEM_REFRESH, WM_APP_ANIM_TICK, WM_APP_BACKFILL_DONE,
-    WM_APP_BACKFILL_PROGRESS, WM_APP_HARDWARE_SYNC, WM_APP_LAN_EVENT, WM_APP_OCR_DONE,
-    WM_APP_OUTSIDE_CLICK, WM_APP_TRAY_EVENT, WM_APP_WORKER_EVENT,
+    LanInboundEvent, WorkerRequest, TIMER_AUTO_UPDATE_CHECK, TIMER_CLICK_OUTSIDE, TIMER_EDGE_POLL,
+    TIMER_EXPIRY_CLEANUP, TIMER_HOVER_PREVIEW, TIMER_HW_SYNC, TIMER_IDLE_TRIM, TIMER_MEM_REFRESH,
+    TIMER_UPDATE_BLINK, WM_APP_ANIM_TICK, WM_APP_BACKFILL_DONE, WM_APP_BACKFILL_PROGRESS,
+    WM_APP_HARDWARE_SYNC, WM_APP_LAN_EVENT, WM_APP_OCR_DONE, WM_APP_OUTSIDE_CLICK,
+    WM_APP_TRAY_EVENT, WM_APP_UPDATE_EVENT, WM_APP_WORKER_EVENT,
 };
+
+pub(crate) const WM_CLOSE_REQ: u32 = WM_CLOSE;
 use crate::host::{host_from, show_window_host, take_host_slot, toggle_window_host};
 use crate::views::centered_view::{centered_grid_cols, render_centered};
 use crate::views::sidebar_view::{card_height_sidebar, render_sidebar};
@@ -1041,6 +1044,31 @@ fn on_timer(host: &Rc<RefCell<HostState>>, timer: usize) {
                 let _ = KillTimer(state.hwnd, TIMER_TOAST_EXPIRE);
             }
         }
+        TIMER_EXPIRY_CLEANUP => {
+            unsafe {
+                let _ = KillTimer(state.hwnd, TIMER_EXPIRY_CLEANUP);
+            }
+            let retention_days = state.settings_mgr.settings.history_retention_days;
+            if retention_days > 0 {
+                let _ = state
+                    .pool
+                    .submit(WorkerRequest::PruneExpired { retention_days });
+            }
+        }
+        TIMER_AUTO_UPDATE_CHECK => {
+            unsafe {
+                let _ = KillTimer(state.hwnd, TIMER_AUTO_UPDATE_CHECK);
+            }
+            state.start_update_check(false);
+        }
+        TIMER_UPDATE_BLINK => {
+            if state.visible && state.update.has_available() {
+                state.update.blink_on = !state.update.blink_on;
+                state.invalidate();
+            } else {
+                state.sync_update_blink_timer();
+            }
+        }
         _ => {}
     }
 }
@@ -1255,6 +1283,7 @@ fn on_activate(host: &Rc<RefCell<HostState>>, wparam: WPARAM, lparam: LPARAM) {
             state.hide_window();
         }
     } else if state.settings_mgr.settings.hide_on_deactivate
+        && !state.is_pinned
         && !unsafe { IsIconic(state.hwnd).as_bool() }
         && !is_taskbar_window(other_hwnd)
     {
@@ -1281,7 +1310,7 @@ fn on_dpi_changed(host: &Rc<RefCell<HostState>>, wparam: WPARAM, lparam: LPARAM)
     unsafe {
         let _ = SetWindowPos(
             state.hwnd,
-            if state.is_sidebar() {
+            if state.is_sidebar() || state.is_pinned {
                 HWND_TOPMOST
             } else {
                 HWND_NOTOPMOST
@@ -1742,6 +1771,16 @@ pub(crate) unsafe extern "system" fn main_wnd_proc(
             if let Some(host) = host_from(hwnd) {
                 if let Ok(mut guard) = host.try_borrow_mut() {
                     drain_lan(&mut guard);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_UPDATE_EVENT => {
+            if let Some(host) = host_from(hwnd) {
+                if let Ok(mut guard) = host.try_borrow_mut() {
+                    if guard.drain_update_events() {
+                        guard.invalidate();
+                    }
                 }
             }
             LRESULT(0)

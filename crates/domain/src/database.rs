@@ -21,17 +21,19 @@ use std::str::FromStr;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
+use chrono::Local;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
 use uuid::Uuid;
 
 use crate::error::CoreResult;
 use crate::models::{
-    now_iso_string, CategoryFilter, ClipboardItem, CustomTagItem, DbStats, ItemType, OcrStatus,
+    now_iso_string, parse_iso_datetime, CategoryFilter, ClipboardItem, CustomTagItem, DbStats,
+    ItemType, OcrStatus,
 };
 
 const ITEM_COLUMNS: &str =
     "Id, ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, \
-     CharCount, Sha256, CustomTag, OcrText, OcrStatus, SourceIcon";
+     CharCount, Sha256, CustomTag, OcrText, OcrStatus, SourceIcon, IsFavorite";
 
 const ORPHAN_FILE_MIN_AGE: Duration = Duration::from_secs(15);
 
@@ -113,8 +115,8 @@ impl DatabaseService {
         }
         guard.conn.execute(
             "INSERT INTO ClipboardItems
-             (ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText, OcrStatus, SourceIcon)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+             (ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText, OcrStatus, SourceIcon, IsFavorite)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 item.item_type.as_str(),
                 item.content,
@@ -129,6 +131,7 @@ impl DatabaseService {
                 item.ocr_text,
                 item.ocr_status.as_str(),
                 item.source_icon,
+                i64::from(item.is_favorite),
             ],
         )?;
         let id = guard.conn.last_insert_rowid();
@@ -172,6 +175,7 @@ impl DatabaseService {
 
         match category {
             CategoryFilter::All => {}
+            CategoryFilter::Favorite => conditions.push("COALESCE(IsFavorite, 0) = 1".to_string()),
             CategoryFilter::Pinned => conditions.push("IsPinned = 1".to_string()),
             CategoryFilter::Text => conditions.push("LOWER(ItemType) = 'text'".to_string()),
             CategoryFilter::Code => conditions.push("LOWER(ItemType) = 'code'".to_string()),
@@ -295,6 +299,15 @@ impl DatabaseService {
         Ok(())
     }
 
+    pub fn toggle_favorite(&self, id: i64) -> CoreResult<()> {
+        let guard = self.lock();
+        guard.conn.execute(
+            "UPDATE ClipboardItems SET IsFavorite = CASE WHEN COALESCE(IsFavorite, 0) = 1 THEN 0 ELSE 1 END WHERE Id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+
     pub fn promote_duplicate_by_hash(
         &self,
         sha256: &str,
@@ -376,10 +389,10 @@ impl DatabaseService {
 
     pub fn clear_all(&self) -> CoreResult<()> {
         let guard = self.lock();
-        // Pinned and tagged items are protected from a "clear history" action;
-        // `seeded` prevents the demo cards from being re-inserted afterwards.
+        // Pinned, favorited, and tagged items are protected from a "clear history"
+        // action; `seeded` prevents the demo cards from being re-inserted afterwards.
         guard.conn.execute(
-            "DELETE FROM ClipboardItems WHERE IsPinned = 0 AND (CustomTag IS NULL OR CustomTag = '')",
+            "DELETE FROM ClipboardItems WHERE IsPinned = 0 AND COALESCE(IsFavorite, 0) = 0 AND (CustomTag IS NULL OR CustomTag = '')",
             [],
         )?;
         Ok(())
@@ -394,13 +407,56 @@ impl DatabaseService {
             "DELETE FROM ClipboardItems
              WHERE Id IN (
                  SELECT Id FROM ClipboardItems
-                 WHERE IsPinned = 0 AND (CustomTag IS NULL OR CustomTag = '')
+                 WHERE IsPinned = 0 AND COALESCE(IsFavorite, 0) = 0 AND (CustomTag IS NULL OR CustomTag = '')
                  ORDER BY CreatedAt DESC, Id DESC
                  LIMIT -1 OFFSET ?1
              )",
             params![max_non_protected],
         )?;
         Ok(deleted)
+    }
+
+    /// Removes non-protected items older than `retention_days`.
+    ///
+    /// Returns `0` when `retention_days <= 0` ("never expire"). Unparseable
+    /// `CreatedAt` strings are conservatively skipped rather than deleted.
+    pub fn prune_expired_items(&self, retention_days: i32) -> CoreResult<usize> {
+        if retention_days <= 0 {
+            return Ok(0);
+        }
+        let cutoff = Local::now() - chrono::Duration::days(i64::from(retention_days));
+        let mut guard = self.lock();
+        let expired_ids: Vec<i64> = {
+            let mut stmt = guard.conn.prepare(
+                "SELECT Id, CreatedAt FROM ClipboardItems \
+                 WHERE IsPinned = 0 AND COALESCE(IsFavorite, 0) = 0 \
+                   AND (CustomTag IS NULL OR CustomTag = '')",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+            let mut ids = Vec::new();
+            for row in rows {
+                let (id, created_at) = row?;
+                if let Some(dt) = parse_iso_datetime(&created_at) {
+                    if dt < cutoff {
+                        ids.push(id);
+                    }
+                }
+            }
+            ids
+        };
+        if expired_ids.is_empty() {
+            return Ok(0);
+        }
+
+        let tx = guard.conn.transaction()?;
+        let mut total_deleted = 0usize;
+        for chunk in expired_ids.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql = format!("DELETE FROM ClipboardItems WHERE Id IN ({placeholders})");
+            total_deleted += tx.execute(&sql, params_from_iter(chunk.iter()))?;
+        }
+        tx.commit()?;
+        Ok(total_deleted)
     }
 
     pub fn count_images_missing_ocr(&self) -> i64 {
@@ -437,7 +493,7 @@ impl DatabaseService {
         let storage = guard.storage_dir.clone();
         let mut stmt = guard.conn.prepare(&format!(
             "SELECT {ITEM_COLUMNS} FROM ClipboardItems \
-             WHERE ItemType != 'Image' AND (IsPinned = 1 OR (CustomTag IS NOT NULL AND CustomTag != '')) \
+             WHERE ItemType != 'Image' AND (IsPinned = 1 OR COALESCE(IsFavorite, 0) = 1 OR (CustomTag IS NOT NULL AND CustomTag != '')) \
              ORDER BY CreatedAt DESC, Id DESC"
         ))?;
         let rows = stmt.query_map([], |r| read_item_row(r, &storage))?;
@@ -530,8 +586,8 @@ impl DatabaseService {
             };
             tx.execute(
                 "INSERT INTO ClipboardItems
-                 (ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText, OcrStatus, SourceIcon)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                 (ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText, OcrStatus, SourceIcon, IsFavorite)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     s.item_type.as_str(),
                     s.content,
@@ -546,6 +602,7 @@ impl DatabaseService {
                     s.ocr_text,
                     ocr_status.as_str(),
                     safe_icon,
+                    i64::from(s.is_favorite),
                 ],
             )?;
             result.items_added += 1;
@@ -787,7 +844,8 @@ fn open_inner(storage_dir: &Path) -> CoreResult<DbInner> {
              CustomTag TEXT DEFAULT '',
              OcrText TEXT DEFAULT '',
              OcrStatus TEXT DEFAULT 'Pending',
-             SourceIcon TEXT DEFAULT ''
+             SourceIcon TEXT DEFAULT '',
+             IsFavorite INTEGER DEFAULT 0
          );
 
          CREATE TABLE IF NOT EXISTS CustomTags (
@@ -823,6 +881,7 @@ fn ensure_v3_columns(conn: &Connection) -> CoreResult<()> {
     let mut has_ocr = false;
     let mut has_ocr_status = false;
     let mut has_source_icon = false;
+    let mut has_favorite = false;
     {
         let mut stmt = conn.prepare("PRAGMA table_info(ClipboardItems)")?;
         let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
@@ -836,6 +895,8 @@ fn ensure_v3_columns(conn: &Connection) -> CoreResult<()> {
                 has_ocr_status = true;
             } else if col.eq_ignore_ascii_case("SourceIcon") {
                 has_source_icon = true;
+            } else if col.eq_ignore_ascii_case("IsFavorite") {
+                has_favorite = true;
             }
         }
     }
@@ -870,8 +931,18 @@ fn ensure_v3_columns(conn: &Connection) -> CoreResult<()> {
             [],
         )?;
     }
+    if !has_favorite {
+        conn.execute(
+            "ALTER TABLE ClipboardItems ADD COLUMN IsFavorite INTEGER DEFAULT 0",
+            [],
+        )?;
+    }
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_items_custom_tag ON ClipboardItems(CustomTag)",
+        [],
+    )?;
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_items_favorite ON ClipboardItems(IsFavorite)",
         [],
     )?;
     Ok(())
@@ -1039,6 +1110,7 @@ fn read_item_row(r: &Row<'_>, storage_dir: &Path) -> rusqlite::Result<ClipboardI
         source_icon,
         created_at,
         is_pinned: r.get::<_, Option<i64>>(7)?.unwrap_or(0) == 1,
+        is_favorite: r.get::<_, Option<i64>>(14)?.unwrap_or(0) == 1,
         char_count: r.get::<_, Option<i64>>(8)?.unwrap_or(0),
         sha256: r.get::<_, Option<String>>(9)?.unwrap_or_default(),
         custom_tag: r.get::<_, Option<String>>(10)?.unwrap_or_default(),

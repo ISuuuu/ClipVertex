@@ -18,6 +18,7 @@ pub mod paste;
 pub mod sound;
 pub mod sys_ctrl;
 pub mod tray;
+pub mod updater;
 pub mod window_fx;
 
 /// Crate-level version marker used by tests to verify workspace wiring.

@@ -832,6 +832,74 @@ fn persist_clipboard_prunes_old_unprotected_items_and_triggers_gc() {
 }
 
 #[test]
+fn prune_expired_worker_deletes_old_unprotected_items_and_gcs_images() {
+    let mut harness = Harness::new("prune_expired_gc");
+    harness.db().clear_all().expect("clear seed rows");
+    harness
+        .pool_mut()
+        .set_gc_debounce(Duration::from_millis(20));
+    let stale_path = harness.write_png("expired_stale.png", 4, 4);
+    let old = SystemTime::now() - Duration::from_secs(3_600);
+    let file = fs::File::options()
+        .write(true)
+        .open(&stale_path)
+        .expect("open stale image");
+    file.set_times(fs::FileTimes::new().set_modified(old))
+        .expect("age stale image");
+    drop(file);
+
+    let old_ts = (chrono::Local::now() - chrono::Duration::days(60))
+        .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, false);
+
+    let mut old_img = ClipboardItem {
+        item_type: ItemType::Image,
+        content: "images/expired_stale.png".to_string(),
+        summary: "[截图/图片] 0.1 KB".to_string(),
+        created_at: old_ts.clone(),
+        sha256: "sha-expired-img".to_string(),
+        ..Default::default()
+    };
+    harness
+        .db()
+        .insert_item(&mut old_img)
+        .expect("insert old img");
+
+    let mut old_fav = ClipboardItem {
+        item_type: ItemType::Text,
+        content: "old fav".to_string(),
+        summary: "old fav".to_string(),
+        created_at: old_ts,
+        is_favorite: true,
+        sha256: "sha-old-fav".to_string(),
+        ..Default::default()
+    };
+    harness
+        .db()
+        .insert_item(&mut old_fav)
+        .expect("insert old fav");
+
+    assert!(harness
+        .pool()
+        .submit(WorkerRequest::PruneExpired { retention_days: 30 }));
+    let responses = harness.drain_until(Duration::from_secs(15), |collected| {
+        let has_pruned = collected
+            .iter()
+            .any(|r| matches!(r, WorkerResponse::ExpiredPruned { removed: 1.. }));
+        let has_gc = collected
+            .iter()
+            .any(|r| matches!(r, WorkerResponse::GcFinished { .. }));
+        has_pruned && has_gc
+    });
+
+    assert!(responses
+        .iter()
+        .any(|r| matches!(r, WorkerResponse::ExpiredPruned { removed: 1 })));
+    assert!(!stale_path.exists());
+    assert_eq!(count_rows_with_sha(harness.db(), "sha-expired-img"), 0);
+    assert_eq!(count_rows_with_sha(harness.db(), "sha-old-fav"), 1);
+}
+
+#[test]
 fn set_hardware_coalesces_and_handles_requests_without_blocking() {
     let mut pool = WorkerPool::new(HWND::default());
     let started = Instant::now();

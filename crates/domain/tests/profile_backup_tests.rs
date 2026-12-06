@@ -156,3 +156,49 @@ fn export_to_directory_target_fails_without_removing_target_or_leaving_temp() {
         assert!(!name.contains(".tmp."), "temp file leaked: {name}");
     }
 }
+
+#[test]
+fn export_import_roundtrip_preserves_favorite_only_items() {
+    use domain::models::CategoryFilter;
+
+    let dir_src = TempDir::new("backup_fav_src");
+    let db_src = DatabaseService::open(&dir_src).expect("db_src");
+    db_src.clear_all().expect("clear seed");
+
+    let mut fav_only = text_item("favorite only snippet", false, "");
+    fav_only.is_favorite = true;
+    fav_only.sha256 = sha256_hex(fav_only.content.as_bytes());
+    db_src.insert_item(&mut fav_only).expect("insert fav_only");
+
+    let mut ordinary = text_item("ordinary should not export", false, "");
+    ordinary.sha256 = sha256_hex(ordinary.content.as_bytes());
+    db_src.insert_item(&mut ordinary).expect("insert ordinary");
+
+    let mgr_src = SettingsManager::load_with_root(dir_src.to_path_buf());
+    let backup_path = dir_src.join("fav_backup.json");
+    let counts =
+        export_package_with_options(&backup_path, &mgr_src, &db_src, false).expect("export");
+    assert_eq!(counts.snippets, 1);
+
+    let raw = fs::read_to_string(&backup_path).expect("read backup");
+    let pkg: ProfileBackupPackage = serde_json::from_str(&raw).expect("parse backup");
+    assert_eq!(pkg.pinned_and_tagged_snippets.len(), 1);
+    assert!(pkg.pinned_and_tagged_snippets[0].is_favorite);
+    assert!(!pkg.pinned_and_tagged_snippets[0].is_pinned);
+
+    let dir_dst = TempDir::new("backup_fav_dst");
+    let db_dst = DatabaseService::open(&dir_dst).expect("db_dst");
+    db_dst.clear_all().expect("clear dst seed");
+    let mut mgr_dst = SettingsManager::load_with_root(dir_dst.to_path_buf());
+
+    let imported = import_package(&backup_path, &mut mgr_dst, &db_dst, false).expect("import");
+    assert_eq!(imported.snippets_added, 1);
+
+    let favs = db_dst
+        .get_items("", &CategoryFilter::Favorite, 20)
+        .expect("query favs");
+    assert_eq!(favs.len(), 1);
+    assert_eq!(favs[0].content, "favorite only snippet");
+    assert!(favs[0].is_favorite);
+    assert!(!favs[0].is_pinned);
+}

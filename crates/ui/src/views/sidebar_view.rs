@@ -4,14 +4,15 @@ use domain::theme::Rgba;
 
 use crate::contracts::{
     ActiveOverlay, CardViewItem, FocusedField, SettingPatch, SidebarView, SystemUri, UiCommand,
+    UpdateUiPhase,
 };
 use crate::gfx::{Canvas, FontRole, RectF, TextAlign};
 use crate::views::icons::{draw_icon, IconKind};
 use crate::views::widgets::{
     draw_card, draw_external_batch_bar, draw_icon_btn, draw_multi_select_bar, draw_pill_btn,
     draw_scrollbar, draw_search_input, draw_segmented, draw_slider_row, draw_text_input,
-    draw_toast, draw_toggle_row, draw_window_chrome, multi_select_bar_height, RgbaAlphaExt,
-    ThemeRuntime,
+    draw_toast, draw_toggle_row, draw_update_blink_dot, draw_window_chrome,
+    multi_select_bar_height, RgbaAlphaExt, ThemeRuntime,
 };
 use crate::views::ViewCtx;
 
@@ -116,14 +117,32 @@ fn render_sidebar_inner(
             true,
         );
         let ver_badge = format!("v{}", domain::APP_VERSION);
+        let ver_r = RectF::new(dip_w - 86.0, 9.0, 74.0, 28.0);
+        let ver_hov = hover_pt.map(|(x, y)| ver_r.contains(x, y)).unwrap_or(false);
+        if ver_hov {
+            c.fill_rounded(ver_r, 6.0, th.card_hover);
+        }
         c.draw_text(
             &ver_badge,
-            RectF::new(dip_w - 72.0, 0.0, 60.0, header_h),
+            RectF::new(ver_r.x, ver_r.y, ver_r.w - 12.0, ver_r.h),
             FontRole::Mono10,
-            th.text_secondary,
+            if ver_hov {
+                th.accent
+            } else {
+                th.text_secondary
+            },
             TextAlign::Right,
             true,
         );
+        if st.update.has_available {
+            draw_update_blink_dot(
+                c,
+                ver_r.x + ver_r.w - 5.0,
+                ver_r.y + ver_r.h * 0.5,
+                st.update.blink_on,
+            );
+        }
+        st.push_hit(ver_r, UiCommand::OpenUpdateOverlay, true);
     } else {
         // Tactile segmented button capsule for [Clipboard | Actions] with full half-zone hitboxes
         let right_tools_w = 118.0;
@@ -259,6 +278,14 @@ fn render_sidebar_inner(
             hover_pt.map(|(x, y)| set_r.contains(x, y)).unwrap_or(false),
             UiCommand::OpenSettings,
         );
+        if st.update.has_available {
+            draw_update_blink_dot(
+                c,
+                set_r.x + set_r.w - 3.5,
+                set_r.y + 3.5,
+                st.update.blink_on,
+            );
+        }
     }
 
     // Footer (30px)
@@ -588,6 +615,7 @@ pub fn draw_category_pills(
     let lang = st.lang().to_string();
     let built_ins = [
         ("all", tr(&lang, "SidebarFilterAll").to_string()),
+        ("favorite", String::new()),
         ("text", tr(&lang, "SidebarFilterText").to_string()),
         ("image", tr(&lang, "SidebarFilterImage").to_string()),
         ("code", tr(&lang, "SidebarFilterCode").to_string()),
@@ -606,6 +634,48 @@ pub fn draw_category_pills(
     st.push_hit_clip(clip_area);
     let mut x = clip_area.x - st.pills_scroll_x;
     for (cat_id, label) in built_ins {
+        if cat_id == "favorite" {
+            let pw = 30.0;
+            let r = RectF::new(x, clip_area.y, pw, clip_area.h);
+            if r.x + r.w >= clip_area.x && r.x <= clip_area.x + clip_area.w {
+                let active = active_cat == cat_id;
+                let hov = hover_pt
+                    .filter(|&(hx, hy)| clip_area.contains(hx, hy))
+                    .map(|(hx, hy)| r.contains(hx, hy))
+                    .unwrap_or(false);
+                let (bg, border, fg) = if active {
+                    (
+                        th.accent_soft,
+                        th.accent.with_alpha_override(115),
+                        Rgba::new(0xF4, 0x3F, 0x5E, 255),
+                    )
+                } else if hov {
+                    (th.card_hover, th.border, Rgba::new(0xF4, 0x3F, 0x5E, 220))
+                } else {
+                    (th.card_bg, th.border, th.text_secondary)
+                };
+                c.fill_rounded(r, 6.0, bg);
+                c.stroke_rounded(r.inset(0.5), 6.0, 1.0, border);
+                draw_icon(
+                    c,
+                    if active {
+                        IconKind::HeartFilled
+                    } else {
+                        IconKind::Heart
+                    },
+                    RectF::new(
+                        r.x + (r.w - 13.0) * 0.5,
+                        r.y + (r.h - 13.0) * 0.5,
+                        13.0,
+                        13.0,
+                    ),
+                    fg,
+                );
+                st.push_hit(r, UiCommand::SelectCategory(cat_id.to_string()), true);
+            }
+            x += pw + 5.0;
+            continue;
+        }
         let pw = (c.gfx.measure_text_width(&label, FontRole::Ui115) + 18.0).max(40.0);
         let r = RectF::new(x, clip_area.y, pw, clip_area.h);
         if r.x + r.w >= clip_area.x && r.x <= clip_area.x + clip_area.w {
@@ -1297,6 +1367,18 @@ pub fn draw_settings_content(
         hover_in,
         UiCommand::UpdateSetting(SettingPatch::StartWithWindows(!s.start_with_windows)),
     );
+    y += 30.0;
+
+    draw_toggle_row(
+        c,
+        st,
+        th,
+        RectF::new(area.x + pad, y, w, 28.0),
+        tr(&lang, "ChkHideTrayTaskbar"),
+        s.hide_tray_and_taskbar,
+        hover_in,
+        UiCommand::UpdateSetting(SettingPatch::HideTrayAndTaskbar(!s.hide_tray_and_taskbar)),
+    );
     y += 36.0;
 
     // 2. Appearance
@@ -1493,6 +1575,47 @@ pub fn draw_settings_content(
         ],
         hover_in,
     );
+    y += 32.0;
+
+    c.draw_text(
+        tr(&lang, "RetentionLabel"),
+        RectF::new(area.x + pad + 2.0, y, w, 16.0),
+        FontRole::Ui10,
+        th.text_secondary,
+        TextAlign::Left,
+        true,
+    );
+    y += 18.0;
+    let ret = s.history_retention_days;
+    draw_segmented(
+        c,
+        st,
+        th,
+        RectF::new(area.x + pad, y, w, 26.0),
+        &[
+            (
+                tr(&lang, "Retention30Days"),
+                ret == 30,
+                UiCommand::UpdateSetting(SettingPatch::HistoryRetentionDays(30)),
+            ),
+            (
+                tr(&lang, "Retention90Days"),
+                ret == 90,
+                UiCommand::UpdateSetting(SettingPatch::HistoryRetentionDays(90)),
+            ),
+            (
+                tr(&lang, "Retention180Days"),
+                ret == 180,
+                UiCommand::UpdateSetting(SettingPatch::HistoryRetentionDays(180)),
+            ),
+            (
+                tr(&lang, "RetentionNever"),
+                ret <= 0,
+                UiCommand::UpdateSetting(SettingPatch::HistoryRetentionDays(0)),
+            ),
+        ],
+        hover_in,
+    );
     y += 34.0;
 
     draw_segmented(
@@ -1638,6 +1761,50 @@ pub fn draw_settings_content(
         hover_in.map(|(x, y)| imp_r.contains(x, y)).unwrap_or(false),
         UiCommand::ImportBackup,
     );
+    y += 36.0;
+
+    // 6. Software Updates
+    section_title(c, &mut y, tr(&lang, "UpdateSectionTitle"));
+    draw_toggle_row(
+        c,
+        st,
+        th,
+        RectF::new(area.x + pad, y, w, 28.0),
+        tr(&lang, "ChkAutoCheckUpdate"),
+        s.auto_check_update,
+        hover_in,
+        UiCommand::UpdateSetting(SettingPatch::AutoCheckUpdate(!s.auto_check_update)),
+    );
+    y += 32.0;
+
+    let upd_lbl = if st.update.has_available {
+        tr_fmt1(&lang, "UpdateAvailableFmt", st.update.version)
+    } else if st.update.phase == UpdateUiPhase::Checking {
+        tr(&lang, "UpdateChecking").to_string()
+    } else {
+        tr(&lang, "BtnCheckUpdate").to_string()
+    };
+    let upd_r = RectF::new(area.x + pad, y, w, 28.0);
+    draw_pill_btn(
+        c,
+        st,
+        th,
+        upd_r,
+        &upd_lbl,
+        st.update.has_available,
+        false,
+        false,
+        hover_in.map(|(x, y)| upd_r.contains(x, y)).unwrap_or(false),
+        UiCommand::OpenUpdateOverlay,
+    );
+    if st.update.has_available {
+        draw_update_blink_dot(
+            c,
+            upd_r.x + upd_r.w - 12.0,
+            upd_r.y + 14.0,
+            st.update.blink_on,
+        );
+    }
     y += 36.0;
 
     let stats_str = tr_fmt3(
@@ -2061,7 +2228,384 @@ pub fn draw_active_overlay(
                 UiCommand::AddActionSave,
             );
         }
+        ActiveOverlay::Update => {
+            draw_update_overlay(c, st, th, bounds, hover_pt, &lang);
+        }
         ActiveOverlay::None | ActiveOverlay::CenteredSettings => {}
+    }
+}
+
+fn format_bytes_human(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.0} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn draw_update_overlay(
+    c: &Canvas<'_>,
+    st: &mut ViewCtx<'_, '_>,
+    th: &ThemeRuntime,
+    bounds: RectF,
+    hover_pt: Option<(f32, f32)>,
+    lang: &str,
+) {
+    let upd = st.update;
+    let mw = (bounds.w - 36.0).clamp(260.0, 344.0);
+    let has_notes = !upd.notes.trim().is_empty();
+    let mh = if has_notes { 276.0 } else { 206.0 };
+    let mr = RectF::new(
+        bounds.x + (bounds.w - mw) * 0.5,
+        bounds.y + (bounds.h - mh) * 0.5,
+        mw,
+        mh,
+    );
+    c.fill_rounded(mr, 12.0, th.spec.surface.with_alpha(252));
+    c.stroke_rounded(mr.inset(0.5), 12.0, 1.0, th.border);
+    st.push_hit(mr, UiCommand::FocusField(FocusedField::None), false);
+
+    let title = if upd.has_available {
+        tr_fmt1(lang, "UpdateAvailableFmt", upd.version)
+    } else {
+        tr(lang, "UpdateSectionTitle").to_string()
+    };
+    c.draw_text(
+        &title,
+        RectF::new(mr.x + 16.0, mr.y + 14.0, mw - 96.0, 22.0),
+        FontRole::Title13Semi,
+        th.text_primary,
+        TextAlign::Left,
+        true,
+    );
+
+    let kind_lbl = tr(lang, upd.install_kind_key);
+    let kind_w = (c.gfx.measure_text_width(kind_lbl, FontRole::Ui10) + 14.0).clamp(44.0, 76.0);
+    let kind_r = RectF::new(mr.x + mw - 16.0 - kind_w, mr.y + 16.0, kind_w, 18.0);
+    c.fill_rounded(kind_r, 5.0, th.accent_soft);
+    c.draw_text(
+        kind_lbl,
+        kind_r,
+        FontRole::Ui10,
+        th.accent,
+        TextAlign::Center,
+        true,
+    );
+
+    let cur_line = format!(
+        "v{} -> {}",
+        domain::APP_VERSION,
+        if upd.version.is_empty() {
+            format!("v{}", domain::APP_VERSION)
+        } else {
+            format!("v{}", upd.version)
+        }
+    );
+    c.draw_text(
+        &cur_line,
+        RectF::new(mr.x + 16.0, mr.y + 38.0, mw - 32.0, 16.0),
+        FontRole::Mono10,
+        th.text_secondary,
+        TextAlign::Left,
+        true,
+    );
+
+    let mut cur_y = mr.y + 60.0;
+    if has_notes {
+        let notes_r = RectF::new(mr.x + 16.0, cur_y, mw - 32.0, 78.0);
+        c.fill_rounded(notes_r, 7.0, th.input_bg);
+        c.stroke_rounded(notes_r.inset(0.5), 7.0, 1.0, th.border);
+        let preview_notes: String = upd.notes.trim().chars().take(240).collect();
+        c.draw_text(
+            &preview_notes,
+            RectF::new(
+                notes_r.x + 8.0,
+                notes_r.y + 6.0,
+                notes_r.w - 16.0,
+                notes_r.h - 12.0,
+            ),
+            FontRole::Ui105,
+            th.text_secondary,
+            TextAlign::Left,
+            false,
+        );
+        cur_y += 88.0;
+    }
+
+    // Status + Progress bar
+    let status_line = match upd.phase {
+        UpdateUiPhase::Downloading => {
+            let dl = format_bytes_human(upd.downloaded_bytes);
+            let total_s = upd
+                .total_bytes
+                .map(format_bytes_human)
+                .unwrap_or_else(|| "?".to_string());
+            let spd = if upd.speed_bps > 0 {
+                format!(" · {}/s", format_bytes_human(upd.speed_bps))
+            } else {
+                String::new()
+            };
+            format!("{dl} / {total_s}{spd}")
+        }
+        UpdateUiPhase::Reconnecting => tr_fmt2(
+            lang,
+            "UpdateStatusReconnectingFmt",
+            upd.reconnect_attempt,
+            upd.reconnect_max,
+        ),
+        _ if !upd.status_message.is_empty() => upd.status_message.to_string(),
+        _ => String::new(),
+    };
+    if !status_line.is_empty() {
+        c.draw_text(
+            &status_line,
+            RectF::new(mr.x + 16.0, cur_y, mw - 32.0, 18.0),
+            FontRole::Ui105,
+            if upd.phase == UpdateUiPhase::Failed {
+                th.danger
+            } else {
+                th.text_secondary
+            },
+            TextAlign::Left,
+            true,
+        );
+    }
+    cur_y += 22.0;
+
+    let ratio = match upd.phase {
+        UpdateUiPhase::ReadyToInstall => 1.0,
+        UpdateUiPhase::Downloading | UpdateUiPhase::Reconnecting | UpdateUiPhase::Verifying => {
+            match upd.total_bytes {
+                Some(total) if total > 0 => {
+                    (upd.downloaded_bytes as f32 / total as f32).clamp(0.0, 1.0)
+                }
+                _ => 0.0,
+            }
+        }
+        _ => 0.0,
+    };
+    let show_bar = matches!(
+        upd.phase,
+        UpdateUiPhase::Downloading
+            | UpdateUiPhase::Reconnecting
+            | UpdateUiPhase::Verifying
+            | UpdateUiPhase::ReadyToInstall
+            | UpdateUiPhase::Failed
+    ) && (upd.downloaded_bytes > 0 || upd.phase != UpdateUiPhase::Failed);
+    if show_bar {
+        let bar_r = RectF::new(mr.x + 16.0, cur_y + 4.0, mw - 58.0, 8.0);
+        c.fill_rounded(bar_r, 4.0, th.input_bg);
+        if ratio > 0.0 {
+            let fill_w = (bar_r.w * ratio).max(8.0);
+            c.fill_rounded(
+                RectF::new(bar_r.x, bar_r.y, fill_w, bar_r.h),
+                4.0,
+                th.accent,
+            );
+        }
+        let pct_str = format!("{}%", (ratio * 100.0).round() as u32);
+        c.draw_text(
+            &pct_str,
+            RectF::new(mr.x + mw - 52.0, cur_y, 36.0, 16.0),
+            FontRole::Mono10,
+            th.text_secondary,
+            TextAlign::Right,
+            true,
+        );
+    }
+
+    // Action buttons row
+    let btn_y = mr.y + mh - 42.0;
+    let hov = |r: RectF| hover_pt.map(|(x, y)| r.contains(x, y)).unwrap_or(false);
+    match upd.phase {
+        UpdateUiPhase::Checking => {
+            let close_r = RectF::new(mr.x + mw - 92.0, btn_y, 76.0, 28.0);
+            draw_pill_btn(
+                c,
+                st,
+                th,
+                close_r,
+                tr(lang, "BtnLater"),
+                false,
+                false,
+                false,
+                hov(close_r),
+                UiCommand::OverlayCancel,
+            );
+        }
+        UpdateUiPhase::Downloading | UpdateUiPhase::Reconnecting | UpdateUiPhase::Verifying => {
+            let cancel_r = RectF::new(mr.x + mw - 108.0, btn_y, 92.0, 28.0);
+            draw_pill_btn(
+                c,
+                st,
+                th,
+                cancel_r,
+                tr(lang, "BtnCancelDownload"),
+                false,
+                false,
+                true,
+                hov(cancel_r),
+                UiCommand::CancelUpdateDownload,
+            );
+        }
+        UpdateUiPhase::ReadyToInstall => {
+            let later_r = RectF::new(mr.x + 16.0, btn_y, 76.0, 28.0);
+            let install_r = RectF::new(mr.x + 100.0, btn_y, mw - 116.0, 28.0);
+            draw_pill_btn(
+                c,
+                st,
+                th,
+                later_r,
+                tr(lang, "BtnLater"),
+                false,
+                false,
+                false,
+                hov(later_r),
+                UiCommand::OverlayCancel,
+            );
+            draw_pill_btn(
+                c,
+                st,
+                th,
+                install_r,
+                tr(lang, "BtnInstallAndRestart"),
+                false,
+                true,
+                false,
+                hov(install_r),
+                UiCommand::InstallUpdateAndRestart,
+            );
+        }
+        UpdateUiPhase::Available => {
+            let bw3 = (mw - 48.0) / 3.0;
+            let r1 = RectF::new(mr.x + 16.0, btn_y, bw3, 28.0);
+            let r2 = RectF::new(r1.x + bw3 + 8.0, btn_y, bw3, 28.0);
+            let r3 = RectF::new(r2.x + bw3 + 8.0, btn_y, bw3, 28.0);
+            draw_pill_btn(
+                c,
+                st,
+                th,
+                r1,
+                tr(lang, "BtnLater"),
+                false,
+                false,
+                false,
+                hov(r1),
+                UiCommand::OverlayCancel,
+            );
+            draw_pill_btn(
+                c,
+                st,
+                th,
+                r2,
+                tr(lang, "BtnOpenBrowser"),
+                false,
+                false,
+                false,
+                hov(r2),
+                UiCommand::OpenUpdateInBrowser,
+            );
+            draw_pill_btn(
+                c,
+                st,
+                th,
+                r3,
+                if upd.can_resume {
+                    tr(lang, "BtnResumeDownload")
+                } else {
+                    tr(lang, "BtnUpdateNow")
+                },
+                false,
+                true,
+                false,
+                hov(r3),
+                UiCommand::StartUpdateDownload,
+            );
+        }
+        UpdateUiPhase::Failed => {
+            let bw3 = (mw - 48.0) / 3.0;
+            let r1 = RectF::new(mr.x + 16.0, btn_y, bw3, 28.0);
+            let r2 = RectF::new(r1.x + bw3 + 8.0, btn_y, bw3, 28.0);
+            let r3 = RectF::new(r2.x + bw3 + 8.0, btn_y, bw3, 28.0);
+            draw_pill_btn(
+                c,
+                st,
+                th,
+                r1,
+                tr(lang, "BtnLater"),
+                false,
+                false,
+                false,
+                hov(r1),
+                UiCommand::OverlayCancel,
+            );
+            draw_pill_btn(
+                c,
+                st,
+                th,
+                r2,
+                tr(lang, "BtnOpenBrowser"),
+                false,
+                false,
+                false,
+                hov(r2),
+                UiCommand::OpenUpdateInBrowser,
+            );
+            let primary_cmd = if upd.has_available {
+                UiCommand::StartUpdateDownload
+            } else {
+                UiCommand::CheckForUpdates
+            };
+            let primary_lbl = if upd.can_resume && upd.has_available {
+                tr(lang, "BtnResumeDownload")
+            } else if upd.has_available {
+                tr(lang, "BtnUpdateNow")
+            } else {
+                tr(lang, "BtnCheckUpdate")
+            };
+            draw_pill_btn(
+                c,
+                st,
+                th,
+                r3,
+                primary_lbl,
+                false,
+                true,
+                false,
+                hov(r3),
+                primary_cmd,
+            );
+        }
+        UpdateUiPhase::Idle | UpdateUiPhase::UpToDate => {
+            let later_r = RectF::new(mr.x + 16.0, btn_y, 76.0, 28.0);
+            let check_r = RectF::new(mr.x + 100.0, btn_y, mw - 116.0, 28.0);
+            draw_pill_btn(
+                c,
+                st,
+                th,
+                later_r,
+                tr(lang, "BtnLater"),
+                false,
+                false,
+                false,
+                hov(later_r),
+                UiCommand::OverlayCancel,
+            );
+            draw_pill_btn(
+                c,
+                st,
+                th,
+                check_r,
+                tr(lang, "BtnCheckUpdate"),
+                false,
+                true,
+                false,
+                hov(check_r),
+                UiCommand::CheckForUpdates,
+            );
+        }
     }
 }
 
@@ -2071,7 +2615,9 @@ mod tests {
     use win::com::ComGuard;
 
     use super::*;
-    use crate::contracts::{FrameLayoutOutput, MediaView, TextBufferView, UiRenderModel};
+    use crate::contracts::{
+        FrameLayoutOutput, MediaView, TextBufferView, UiRenderModel, UpdateView,
+    };
     use crate::gfx::GfxContext;
     use crate::views::centered_view::render_centered;
 
@@ -2155,6 +2701,7 @@ mod tests {
             toast: None,
             lan: None,
             ocr_backfill_progress: None,
+            update: UpdateView::default(),
             caret_anchor_dip: (0.0, 0.0),
         };
 
@@ -2244,6 +2791,7 @@ mod tests {
             toast: None,
             lan: None,
             ocr_backfill_progress: None,
+            update: UpdateView::default(),
             caret_anchor_dip: (0.0, 0.0),
         };
 
@@ -2280,5 +2828,103 @@ mod tests {
             out_center.caret_anchor_dip.0,
             center_clr.rect.x
         );
+    }
+
+    #[test]
+    fn favorite_pill_sits_between_all_and_text_and_update_overlay_renders() {
+        let _com = ComGuard::sta();
+        let gfx = GfxContext::new().expect("gfx");
+        let settings = AppSettings::default();
+        let stats = DbStats::default();
+        let update = crate::contracts::UpdateView {
+            phase: UpdateUiPhase::Downloading,
+            has_available: true,
+            blink_on: true,
+            version: "0.2.0",
+            install_kind_key: "UpdateInstallKindPortable",
+            notes: "Bug fixes and improvements",
+            downloaded_bytes: 512 * 1024,
+            total_bytes: Some(1024 * 1024),
+            speed_bps: 256 * 1024,
+            reconnect_attempt: 0,
+            reconnect_max: 5,
+            status_message: "Downloading",
+            can_resume: false,
+            html_url: "https://github.com/ISuuuu/ClipVertex/releases",
+        };
+        let model = UiRenderModel {
+            settings: &settings,
+            lang: "zh-CN",
+            cards: &[],
+            custom_tags: &[],
+            stats: &stats,
+            paste_queue: &[],
+            external_batch_items: &[],
+            revealed_masks: &[],
+            active_category: "favorite",
+            selected_index: 0,
+            hovered_card_idx: None,
+            hovered_card_rect: None,
+            multi_select_mode: false,
+            selected_card_ids: &[],
+            external_batch_active: false,
+            sidebar_view: SidebarView::Clipboard,
+            overlay: ActiveOverlay::Update,
+            focused: FocusedField::None,
+            is_pinned: false,
+            search_input: TextBufferView::default(),
+            scratchpad_input: TextBufferView::default(),
+            scratchpad_expanded: false,
+            blacklist_input: TextBufferView::default(),
+            add_tag_name: TextBufferView::default(),
+            add_tag_icon: TextBufferView::default(),
+            add_tag_template: TextBufferView::default(),
+            add_action_name: TextBufferView::default(),
+            add_action_cmd: TextBufferView::default(),
+            add_action_hotkey: TextBufferView::default(),
+            add_action_activate: false,
+            list_scroll_y: 0.0,
+            list_max_scroll: 0.0,
+            settings_scroll_y: 0.0,
+            settings_max_scroll: 0.0,
+            actions_scroll_y: 0.0,
+            actions_max_scroll: 0.0,
+            pills_scroll_x: 0.0,
+            pills_max_scroll_x: 0.0,
+            dragging_slider: None,
+            slider_track_rect: RectF::default(),
+            brightness: 80,
+            volume: 60,
+            vol_muted: false,
+            media: MediaView::default(),
+            memory_text: "4 MB",
+            toast: None,
+            lan: None,
+            ocr_backfill_progress: None,
+            update,
+            caret_anchor_dip: (0.0, 0.0),
+        };
+
+        let mut out = FrameLayoutOutput::default();
+        gfx.render_offscreen_rgba(360, 620, 1.0, |c| {
+            render_sidebar(c, &model, &mut out, 360.0, 620.0, None);
+        })
+        .expect("render sidebar with update overlay");
+
+        let find_cat = |name: &str| {
+            out.hit_zones
+                .iter()
+                .find(|z| z.command == UiCommand::SelectCategory(name.to_string()))
+                .expect("category hit")
+                .rect
+        };
+        let all_r = find_cat("all");
+        let fav_r = find_cat("favorite");
+        let text_r = find_cat("text");
+        assert!(all_r.x < fav_r.x && fav_r.x < text_r.x);
+        assert!(out
+            .hit_zones
+            .iter()
+            .any(|z| z.command == UiCommand::CancelUpdateDownload));
     }
 }

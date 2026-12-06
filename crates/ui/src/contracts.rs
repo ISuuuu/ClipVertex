@@ -55,6 +55,7 @@ pub enum ActiveOverlay {
     AddTag,
     AddAction,
     CenteredSettings,
+    Update,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -117,6 +118,38 @@ pub struct LanView<'a> {
     pub status: &'a str,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UpdateUiPhase {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available,
+    Downloading,
+    Reconnecting,
+    Verifying,
+    ReadyToInstall,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct UpdateView<'a> {
+    pub phase: UpdateUiPhase,
+    pub has_available: bool,
+    pub blink_on: bool,
+    pub version: &'a str,
+    pub install_kind_key: &'a str,
+    pub notes: &'a str,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub speed_bps: u64,
+    pub reconnect_attempt: u32,
+    pub reconnect_max: u32,
+    pub status_message: &'a str,
+    pub can_resume: bool,
+    pub html_url: &'a str,
+}
+
 /// Pre-computed sensitive-data presentation for one card. The view layer never
 /// calls `domain::sensitive` so Wave 1-C can compile without Wave 1-A.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -137,6 +170,7 @@ pub struct CardViewItem {
     pub source_app: String,
     pub created_at: String,
     pub is_pinned: bool,
+    pub is_favorite: bool,
     pub char_count: i64,
     pub custom_tag: String,
     pub ocr_text: String,
@@ -236,6 +270,7 @@ pub struct UiRenderModel<'a> {
     pub lan: Option<LanView<'a>>,
 
     pub ocr_backfill_progress: Option<(usize, usize)>,
+    pub update: UpdateView<'a>,
 
     /// Caret anchor in DIP used by IME candidate positioning.
     pub caret_anchor_dip: (f32, f32),
@@ -379,6 +414,9 @@ pub enum SettingPatch {
     DoubleClickAction(String),
     HideOnDeactivate(bool),
     FollowAppDir(bool),
+    HideTrayAndTaskbar(bool),
+    HistoryRetentionDays(i32),
+    AutoCheckUpdate(bool),
     Hotkey { modifiers: String, key: String },
     Opacity(f64),
 }
@@ -433,6 +471,7 @@ pub enum UiCommand {
     CardOpenUrl(i64),
     CardCopy(i64),
     CardTogglePin(i64),
+    CardToggleFavorite(i64),
     CardAssignTagMenu(i64),
     CardContextMenu(i64),
     CardDelete(i64),
@@ -463,6 +502,14 @@ pub enum UiCommand {
     ImportBackup,
     ClearHistoryConfirm,
     ExitApp,
+
+    // Updates
+    OpenUpdateOverlay,
+    CheckForUpdates,
+    StartUpdateDownload,
+    CancelUpdateDownload,
+    InstallUpdateAndRestart,
+    OpenUpdateInBrowser,
 
     // Overlays
     LanCopyUrl,

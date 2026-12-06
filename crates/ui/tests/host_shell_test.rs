@@ -579,3 +579,254 @@ fn window_mode_switch_syncs_settings_view_and_clears_transient_state() {
         assert_eq!(state.overlay, ActiveOverlay::None);
     }
 }
+
+#[test]
+fn centered_toggle_pin_window_updates_flag_and_topmost_style() {
+    use windows::core::w;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, GetWindowLongPtrW, GWL_EXSTYLE, HMENU, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_POPUP,
+    };
+
+    struct DummyHwndGuard(HWND);
+    impl Drop for DummyHwndGuard {
+        fn drop(&mut self) {
+            if !self.0 .0.is_null() {
+                unsafe {
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
+    }
+
+    let hwnd = unsafe {
+        let instance = GetModuleHandleW(None).expect("module");
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("STATIC"),
+            w!("ClipVertexPinShellTest"),
+            WS_POPUP,
+            -32000,
+            0,
+            240,
+            180,
+            HWND::default(),
+            HMENU::default(),
+            instance,
+            None,
+        )
+        .expect("CreateWindowExW")
+    };
+    let _hwnd_guard = DummyHwndGuard(hwnd);
+
+    let root = temp_root("centered_pin");
+    let config = HostRuntimeConfig::new(root.clone(), root);
+    let state = HostState::try_new(config, hwnd).expect("host state");
+    let host = Rc::new(RefCell::new(state));
+
+    commands::dispatch(
+        &host,
+        UiCommand::UpdateSetting(SettingPatch::WindowMode(WindowMode::Centered)),
+    );
+    {
+        let state = host.borrow();
+        assert!(!state.is_sidebar());
+        assert!(!state.is_pinned, "is_pinned must default to false");
+        let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 };
+        assert_eq!(
+            ex_style & WS_EX_TOPMOST.0,
+            0,
+            "unpinned centered window must not have WS_EX_TOPMOST"
+        );
+    }
+
+    commands::dispatch(&host, UiCommand::TogglePinWindow);
+    {
+        let state = host.borrow();
+        assert!(state.is_pinned, "first toggle must pin centered window");
+        assert!(
+            state.render_model((0.0, 0.0)).is_pinned,
+            "render model reflects pinned state"
+        );
+        let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 };
+        assert_ne!(
+            ex_style & WS_EX_TOPMOST.0,
+            0,
+            "pinned centered window must synchronize WS_EX_TOPMOST"
+        );
+    }
+
+    commands::dispatch(&host, UiCommand::TogglePinWindow);
+    {
+        let state = host.borrow();
+        assert!(!state.is_pinned, "second toggle must unpin centered window");
+        let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 };
+        assert_eq!(
+            ex_style & WS_EX_TOPMOST.0,
+            0,
+            "unpinned centered window must clear WS_EX_TOPMOST"
+        );
+    }
+
+    drop(host);
+}
+
+#[test]
+fn favorite_toggle_and_category_filter_work_end_to_end() {
+    let state = build_state("favorite_filter");
+    let item1 = insert_text(&state, "fav target");
+    let item2 = insert_text(&state, "normal item");
+    let host = Rc::new(RefCell::new(state));
+
+    commands::dispatch(&host, UiCommand::CardToggleFavorite(item1.id));
+    commands::dispatch(&host, UiCommand::SelectCategory("favorite".to_string()));
+    {
+        let state = host.borrow();
+        assert_eq!(state.cards.len(), 1);
+        assert_eq!(state.cards[0].id, item1.id);
+        assert!(state.cards[0].is_favorite);
+    }
+
+    commands::dispatch(&host, UiCommand::SelectCategory("all".to_string()));
+    {
+        let state = host.borrow();
+        assert!(state
+            .cards
+            .iter()
+            .any(|c| c.id == item2.id && !c.is_favorite));
+    }
+    drop(host);
+}
+
+#[test]
+fn hide_tray_and_taskbar_switches_centered_ex_style() {
+    use windows::core::w;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, GetWindowLongPtrW, GWL_EXSTYLE, HMENU, WS_EX_APPWINDOW,
+        WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+
+    struct DummyHwndGuard(HWND);
+    impl Drop for DummyHwndGuard {
+        fn drop(&mut self) {
+            if !self.0 .0.is_null() {
+                unsafe {
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
+    }
+
+    let hwnd = unsafe {
+        let instance = GetModuleHandleW(None).expect("module");
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("STATIC"),
+            w!("ClipVertexTrayTest"),
+            WS_POPUP,
+            -32000,
+            0,
+            240,
+            180,
+            HWND::default(),
+            HMENU::default(),
+            instance,
+            None,
+        )
+        .expect("CreateWindowExW")
+    };
+    let _hwnd_guard = DummyHwndGuard(hwnd);
+
+    let root = temp_root("hide_tray_taskbar");
+    let config = HostRuntimeConfig::new(root.clone(), root);
+    let state = HostState::try_new(config, hwnd).expect("host state");
+    let host = Rc::new(RefCell::new(state));
+
+    commands::dispatch(
+        &host,
+        UiCommand::UpdateSetting(SettingPatch::WindowMode(WindowMode::Centered)),
+    );
+    {
+        let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 };
+        assert_ne!(ex_style & WS_EX_APPWINDOW.0, 0);
+        assert_eq!(ex_style & WS_EX_TOOLWINDOW.0, 0);
+    }
+
+    commands::dispatch(
+        &host,
+        UiCommand::UpdateSetting(SettingPatch::HideTrayAndTaskbar(true)),
+    );
+    {
+        let state = host.borrow();
+        assert!(state.settings_mgr.settings.hide_tray_and_taskbar);
+        assert!(state.tray.is_none());
+        let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 };
+        assert_eq!(ex_style & WS_EX_APPWINDOW.0, 0);
+        assert_ne!(ex_style & WS_EX_TOOLWINDOW.0, 0);
+    }
+
+    drop(host);
+}
+
+#[test]
+fn shortening_retention_days_prunes_expired_unprotected_items() {
+    let state = build_state("retention_shorten");
+    let old_ts = (chrono::Local::now() - chrono::Duration::days(45))
+        .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, false);
+
+    let mut expired_plain = ClipboardItem {
+        item_type: ItemType::Text,
+        content: "expired plain".to_string(),
+        summary: "expired plain".to_string(),
+        created_at: old_ts.clone(),
+        sha256: domain::models::sha256_hex(b"expired plain"),
+        ..Default::default()
+    };
+    state
+        .db
+        .insert_item(&mut expired_plain)
+        .expect("insert expired");
+
+    let mut expired_fav = ClipboardItem {
+        item_type: ItemType::Text,
+        content: "expired fav".to_string(),
+        summary: "expired fav".to_string(),
+        created_at: old_ts,
+        is_favorite: true,
+        sha256: domain::models::sha256_hex(b"expired fav"),
+        ..Default::default()
+    };
+    state.db.insert_item(&mut expired_fav).expect("insert fav");
+
+    let host = Rc::new(RefCell::new(state));
+    commands::dispatch(
+        &host,
+        UiCommand::UpdateSetting(SettingPatch::HistoryRetentionDays(30)),
+    );
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let responses = host.borrow().pool.drain_responses();
+        if !responses.is_empty() {
+            let mut guard = host.borrow_mut();
+            for r in responses {
+                guard.apply_worker_response(r);
+            }
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for PruneExpired"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    {
+        let state = host.borrow();
+        assert!(state.db.get_item_by_id(expired_plain.id).unwrap().is_none());
+        assert!(state.db.get_item_by_id(expired_fav.id).unwrap().is_some());
+    }
+    drop(host);
+}
