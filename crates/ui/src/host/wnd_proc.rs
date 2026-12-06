@@ -18,7 +18,9 @@ use win::tray::{
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
 use windows::Win32::Graphics::Direct2D::ID2D1RenderTarget;
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, ScreenToClient, PAINTSTRUCT};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, EndPaint, ScreenToClient, ValidateRect, PAINTSTRUCT,
+};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_A,
@@ -26,13 +28,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, DestroyWindow, GetClassNameW, GetClientRect, GetCursorPos, IsIconic, KillTimer,
-    LoadCursorW, PostQuitMessage, SetCursor, SetWindowPos, HTCLIENT, HWND_NOTOPMOST, HWND_TOPMOST,
-    IDC_ARROW, IDC_HAND, SIZE_MINIMIZED, SWP_NOACTIVATE, WA_INACTIVE, WM_ACTIVATE,
-    WM_CAPTURECHANGED, WM_CHAR, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_HOTKEY, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER,
+    DefWindowProcW, DestroyWindow, GetClassNameW, GetClientRect, GetCursorPos, GetWindowLongPtrW,
+    GetWindowRect, IsIconic, KillTimer, LoadCursorW, PostQuitMessage, SetCursor, SetWindowPos,
+    GWL_STYLE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+    HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MINMAXINFO, SIZE_MINIMIZED,
+    SWP_NOACTIVATE, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLIPBOARDUPDATE,
+    WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
+    WM_HOTKEY, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WS_THICKFRAME,
 };
 
 use crate::contracts::{ActiveOverlay, DraggingSlider, FocusedField, SidebarView, UiCommand};
@@ -46,7 +50,7 @@ use crate::host::types::{
     WM_APP_OUTSIDE_CLICK, WM_APP_TRAY_EVENT, WM_APP_WORKER_EVENT,
 };
 use crate::host::{host_from, show_window_host, take_host_slot, toggle_window_host};
-use crate::views::centered_view::render_centered;
+use crate::views::centered_view::{centered_grid_cols, render_centered};
 use crate::views::sidebar_view::{card_height_sidebar, render_sidebar};
 
 /// Paints one full frame from the frozen view layer.
@@ -610,6 +614,22 @@ fn sync_focused_text_change(state: &mut HostState) {
     }
 }
 
+fn centered_dip_width(state: &HostState) -> f32 {
+    if !state.hwnd.0.is_null() {
+        let mut rect = RECT::default();
+        if unsafe { GetClientRect(state.hwnd, &mut rect) }.is_ok() {
+            let px_w = (rect.right - rect.left).max(1) as f32;
+            return px_w / state.dpi_scale.max(0.5);
+        }
+    }
+    state
+        .settings_mgr
+        .settings
+        .centered_width
+        .map(|w| w as f32)
+        .unwrap_or(crate::host::CENTERED_DIP_W)
+}
+
 fn ensure_selected_card_in_view(state: &mut HostState) {
     let n = state.cards.len();
     if n == 0 || state.selected_index >= n {
@@ -637,12 +657,12 @@ fn ensure_selected_card_in_view(state: &mut HostState) {
             state.list_scroll_y = clamp_scroll(card_top + card_h - view_h, state.list_max_scroll);
         }
     } else {
-        const COLS: usize = 2;
+        let cols = centered_grid_cols(centered_dip_width(state));
         const CARD_H: f32 = 122.0;
         const GAP: f32 = 10.0;
-        let row = state.selected_index / COLS;
+        let row = state.selected_index / cols;
         let card_top = 2.0 + row as f32 * (CARD_H + GAP);
-        let total_rows = n.div_ceil(COLS);
+        let total_rows = n.div_ceil(cols);
         let total_h = total_rows as f32 * (CARD_H + GAP) + 12.0;
         let view_h = (total_h - state.list_max_scroll).max(CARD_H);
         if card_top < state.list_scroll_y {
@@ -834,7 +854,11 @@ fn on_key_down(host: &Rc<RefCell<HostState>>, wparam: WPARAM) {
             if n == 0 {
                 return;
             }
-            let cols = if state.is_sidebar() { 1 } else { 2 };
+            let cols = if state.is_sidebar() {
+                1
+            } else {
+                centered_grid_cols(centered_dip_width(state))
+            };
             if control && !alt && key == VK_A.0 {
                 state.select_all_visible_cards();
                 state.invalidate();
@@ -1273,6 +1297,133 @@ fn on_dpi_changed(host: &Rc<RefCell<HostState>>, wparam: WPARAM, lparam: LPARAM)
     state.invalidate();
 }
 
+pub(crate) fn centered_hit_test(dip_x: f32, dip_y: f32, dip_w: f32, dip_h: f32) -> isize {
+    const EDGE: f32 = 6.0;
+    const CORNER: f32 = 12.0;
+    if dip_w <= 0.0 || dip_h <= 0.0 {
+        return HTCLIENT as isize;
+    }
+    let left = dip_x < EDGE;
+    let right = dip_x >= dip_w - EDGE;
+    let top = dip_y < EDGE;
+    let bottom = dip_y >= dip_h - EDGE;
+    let near_left = dip_x < CORNER;
+    let near_right = dip_x >= dip_w - CORNER;
+    let near_top = dip_y < CORNER;
+    let near_bottom = dip_y >= dip_h - CORNER;
+
+    if (left && near_top) || (top && near_left) {
+        HTTOPLEFT as isize
+    } else if (right && near_top) || (top && near_right) {
+        HTTOPRIGHT as isize
+    } else if (left && near_bottom) || (bottom && near_left) {
+        HTBOTTOMLEFT as isize
+    } else if (right && near_bottom) || (bottom && near_right) {
+        HTBOTTOMRIGHT as isize
+    } else if left {
+        HTLEFT as isize
+    } else if right {
+        HTRIGHT as isize
+    } else if top {
+        HTTOP as isize
+    } else if bottom {
+        HTBOTTOM as isize
+    } else {
+        HTCLIENT as isize
+    }
+}
+
+fn on_nc_hit_test(host: &Rc<RefCell<HostState>>, lparam: LPARAM) -> Option<isize> {
+    let guard = host.try_borrow().ok()?;
+    if guard.is_sidebar()
+        || guard.hwnd.0.is_null()
+        || guard.dragging_slider.is_some()
+        || guard.drag_start.is_some()
+        || unsafe { IsIconic(guard.hwnd).as_bool() }
+    {
+        return None;
+    }
+    let mut pt = POINT {
+        x: low_word(lparam),
+        y: high_word(lparam),
+    };
+    if !unsafe { ScreenToClient(guard.hwnd, &mut pt) }.as_bool() {
+        return None;
+    }
+    let mut rect = RECT::default();
+    if unsafe { GetClientRect(guard.hwnd, &mut rect) }.is_err() {
+        return None;
+    }
+    let dpi = guard.dpi_scale.max(0.5);
+    let dip_w = (rect.right - rect.left) as f32 / dpi;
+    let dip_h = (rect.bottom - rect.top) as f32 / dpi;
+    let dip_x = pt.x as f32 / dpi;
+    let dip_y = pt.y as f32 / dpi;
+    Some(centered_hit_test(dip_x, dip_y, dip_w, dip_h))
+}
+
+fn on_get_minmax_info(hwnd: HWND, host: &Rc<RefCell<HostState>>, lparam: LPARAM) -> bool {
+    let is_centered = (unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32 & WS_THICKFRAME.0) != 0;
+    if !is_centered || lparam.0 == 0 {
+        return false;
+    }
+    let monitor = win::window_fx::get_monitor_bounds_for_window(hwnd);
+    let dpi = host
+        .try_borrow()
+        .map(|g| g.dpi_scale)
+        .unwrap_or(monitor.dpi_scale_x as f32)
+        .max(0.5);
+    let work = monitor.work_rect;
+    let work_w = (work.right - work.left).max(320);
+    let work_h = (work.bottom - work.top).max(240);
+    let min_w = ((crate::host::CENTERED_MIN_DIP_W * dpi).round() as i32).min(work_w);
+    let min_h = ((crate::host::CENTERED_MIN_DIP_H * dpi).round() as i32).min(work_h);
+    let info = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
+    info.ptMinTrackSize.x = min_w;
+    info.ptMinTrackSize.y = min_h;
+    info.ptMaxTrackSize.x = work_w;
+    info.ptMaxTrackSize.y = work_h;
+    true
+}
+
+fn on_exit_size_move(host: &Rc<RefCell<HostState>>) {
+    let Ok(mut guard) = host.try_borrow_mut() else {
+        return;
+    };
+    let state = &mut *guard;
+    if state.is_sidebar() || state.hwnd.0.is_null() || unsafe { IsIconic(state.hwnd).as_bool() } {
+        return;
+    }
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(state.hwnd, &mut rect) }.is_err() {
+        return;
+    }
+    let px_w = rect.right - rect.left;
+    let px_h = rect.bottom - rect.top;
+    if px_w <= 0 || px_h <= 0 {
+        return;
+    }
+    let monitor = win::window_fx::get_monitor_bounds_for_window(state.hwnd);
+    state.dpi_scale = monitor.dpi_scale_x.max(0.5) as f32;
+    let dip_w = ((px_w as f32 / state.dpi_scale).round() as i32)
+        .max(crate::host::CENTERED_MIN_DIP_W as i32);
+    let dip_h = ((px_h as f32 / state.dpi_scale).round() as i32)
+        .max(crate::host::CENTERED_MIN_DIP_H as i32);
+    let s = &mut state.settings_mgr.settings;
+    let changed = s.centered_x != Some(rect.left)
+        || s.centered_y != Some(rect.top)
+        || s.centered_width != Some(dip_w)
+        || s.centered_height != Some(dip_h);
+    if changed {
+        s.centered_x = Some(rect.left);
+        s.centered_y = Some(rect.top);
+        s.centered_width = Some(dip_w);
+        s.centered_height = Some(dip_h);
+        state.mark_settings_dirty();
+        state.flush_settings_now();
+    }
+}
+
 fn on_size(host: &Rc<RefCell<HostState>>, wparam: WPARAM) {
     if wparam.0 as u32 == SIZE_MINIMIZED {
         return;
@@ -1280,11 +1431,14 @@ fn on_size(host: &Rc<RefCell<HostState>>, wparam: WPARAM) {
     let Ok(mut guard) = host.try_borrow_mut() else {
         return;
     };
-    if !guard.is_sidebar() {
-        guard.layered = None;
+    if guard.visible && !guard.is_sidebar() && !guard.in_modal {
+        paint(&mut guard);
+        unsafe {
+            let _ = ValidateRect(guard.hwnd, None);
+        }
+    } else {
+        guard.invalidate();
     }
-    guard.thumbs.clear();
-    guard.invalidate();
 }
 
 fn on_set_cursor(host: &Rc<RefCell<HostState>>, lparam: LPARAM) -> bool {
@@ -1398,6 +1552,34 @@ pub(crate) unsafe extern "system" fn main_wnd_proc(
         WM_DPICHANGED => {
             if let Some(host) = host_from(hwnd) {
                 on_dpi_changed(&host, wparam, lparam);
+            }
+            LRESULT(0)
+        }
+        WM_NCCALCSIZE => {
+            if wparam.0 != 0 && (GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_THICKFRAME.0) != 0 {
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, message, wparam, lparam)
+        }
+        WM_NCHITTEST => {
+            if let Some(host) = host_from(hwnd) {
+                if let Some(ht) = on_nc_hit_test(&host, lparam) {
+                    return LRESULT(ht);
+                }
+            }
+            DefWindowProcW(hwnd, message, wparam, lparam)
+        }
+        WM_GETMINMAXINFO => {
+            if let Some(host) = host_from(hwnd) {
+                if on_get_minmax_info(hwnd, &host, lparam) {
+                    return LRESULT(0);
+                }
+            }
+            DefWindowProcW(hwnd, message, wparam, lparam)
+        }
+        WM_EXITSIZEMOVE => {
+            if let Some(host) = host_from(hwnd) {
+                on_exit_size_move(&host);
             }
             LRESULT(0)
         }
@@ -1581,5 +1763,30 @@ pub(crate) unsafe extern "system" fn main_wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, message, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn centered_hit_test_detects_edges_corners_and_preserves_interior() {
+        let w = 860.0;
+        let h = 580.0;
+        assert_eq!(centered_hit_test(2.0, 200.0, w, h), HTLEFT as isize);
+        assert_eq!(centered_hit_test(857.0, 200.0, w, h), HTRIGHT as isize);
+        assert_eq!(centered_hit_test(200.0, 2.0, w, h), HTTOP as isize);
+        assert_eq!(centered_hit_test(200.0, 577.0, w, h), HTBOTTOM as isize);
+        assert_eq!(centered_hit_test(2.0, 10.0, w, h), HTTOPLEFT as isize);
+        assert_eq!(centered_hit_test(857.0, 10.0, w, h), HTTOPRIGHT as isize);
+        assert_eq!(centered_hit_test(2.0, 572.0, w, h), HTBOTTOMLEFT as isize);
+        assert_eq!(
+            centered_hit_test(857.0, 572.0, w, h),
+            HTBOTTOMRIGHT as isize
+        );
+        // Close button rect is x in [w-38, w-12], y in [10, 36] -> must stay HTCLIENT.
+        assert_eq!(centered_hit_test(w - 20.0, 20.0, w, h), HTCLIENT as isize);
+        assert_eq!(centered_hit_test(400.0, 300.0, w, h), HTCLIENT as isize);
     }
 }

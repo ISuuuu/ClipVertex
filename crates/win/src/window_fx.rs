@@ -20,8 +20,8 @@ use windows::Win32::Graphics::Dwm::{
     DWMWCP_DONOTROUND, DWMWCP_ROUND, DWMWINDOWATTRIBUTE,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    MONITOR_DEFAULTTOPRIMARY,
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, HMONITOR, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
@@ -69,19 +69,7 @@ pub fn get_window_rect(hwnd: HWND) -> Option<RECT> {
         .then_some(rect)
 }
 
-/// Resolves the monitor used for positioning, honouring the strongly typed
-/// strategy (audit R-01).
-pub fn get_target_monitor_bounds(strategy: MonitorStrategy) -> MonitorBounds {
-    let monitor = match strategy {
-        MonitorStrategy::PrimaryOnly => unsafe {
-            MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
-        },
-        MonitorStrategy::FollowCursor => match get_cursor_pos() {
-            Some(point) => unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) },
-            None => unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) },
-        },
-    };
-
+fn monitor_bounds_from_handle(monitor: HMONITOR) -> MonitorBounds {
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
@@ -110,6 +98,36 @@ pub fn get_target_monitor_bounds(strategy: MonitorStrategy) -> MonitorBounds {
         dpi_scale_x: 1.0,
         dpi_scale_y: 1.0,
     }
+}
+
+/// Resolves the monitor used for positioning, honouring the strongly typed
+/// strategy (audit R-01).
+pub fn get_target_monitor_bounds(strategy: MonitorStrategy) -> MonitorBounds {
+    let monitor = match strategy {
+        MonitorStrategy::PrimaryOnly => unsafe {
+            MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
+        },
+        MonitorStrategy::FollowCursor => match get_cursor_pos() {
+            Some(point) => unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) },
+            None => unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) },
+        },
+    };
+    monitor_bounds_from_handle(monitor)
+}
+
+/// Resolves the monitor nearest to an existing virtual-desktop rectangle.
+pub fn get_monitor_bounds_for_rect(rect: RECT) -> MonitorBounds {
+    let monitor = unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST) };
+    monitor_bounds_from_handle(monitor)
+}
+
+/// Resolves the monitor nearest to the given window handle.
+pub fn get_monitor_bounds_for_window(hwnd: HWND) -> MonitorBounds {
+    if hwnd.0.is_null() {
+        return get_target_monitor_bounds(MonitorStrategy::PrimaryOnly);
+    }
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    monitor_bounds_from_handle(monitor)
 }
 
 /// `true` when a fullscreen game / presentation app owns the foreground.

@@ -12,6 +12,19 @@ use crate::views::widgets::{
 };
 use crate::views::ViewCtx;
 
+/// Computes the responsive card grid column count (1..=4) for Centered mode.
+pub fn centered_grid_cols(dip_w: f32) -> usize {
+    if dip_w < 640.0 {
+        1
+    } else if dip_w < 1040.0 {
+        2
+    } else if dip_w < 1420.0 {
+        3
+    } else {
+        4
+    }
+}
+
 pub fn render_centered(
     c: &mut Canvas<'_>,
     model: &crate::contracts::UiRenderModel<'_>,
@@ -187,10 +200,18 @@ fn render_centered_inner(
         UiCommand::CloseWindow,
     );
 
-    // 2. Toolbar: Search + Category Pills + Scratchpad
+    // 2. Toolbar: Search + Category Pills + Scratchpad (wraps onto 2 rows when narrow)
     let pad = 16.0;
     let mut y = header_h + 12.0;
-    let search_w = (dip_w * 0.34).clamp(220.0, 310.0);
+    let btn_w = 30.0;
+    let btn_gap = 5.0;
+    let right_btns_w = btn_w * 3.0 + btn_gap * 2.0;
+    let compact_toolbar = dip_w < 640.0;
+    let search_w = if compact_toolbar {
+        (dip_w - pad * 2.0 - right_btns_w - 10.0).max(120.0)
+    } else {
+        (dip_w * 0.34).clamp(220.0, 310.0)
+    };
     let search_r = RectF::new(pad, y, search_w, 32.0);
     let search_state = st.search_input;
     draw_text_input(
@@ -220,8 +241,6 @@ fn render_centered_inner(
         );
     }
 
-    let btn_w = 30.0;
-    let btn_gap = 5.0;
     let note_r = RectF::new(dip_w - pad - btn_w, y, btn_w, 32.0);
     let ext_r = RectF::new(note_r.x - btn_gap - btn_w, y, btn_w, 32.0);
     let multi_r = RectF::new(ext_r.x - btn_gap - btn_w, y, btn_w, 32.0);
@@ -265,15 +284,22 @@ fn render_centered_inner(
         UiCommand::ToggleScratchpad,
     );
 
-    let pills_x = search_r.x + search_r.w + 12.0;
-    let pills_r = RectF::new(
-        pills_x,
-        y + 4.0,
-        (multi_r.x - 10.0 - pills_x).max(80.0),
-        24.0,
-    );
-    draw_category_pills(c, st, &th, pills_r, hover_pt);
-    y += 42.0;
+    if compact_toolbar {
+        y += 38.0;
+        let pills_r = RectF::new(pad, y, (dip_w - pad * 2.0).max(80.0), 24.0);
+        draw_category_pills(c, st, &th, pills_r, hover_pt);
+        y += 32.0;
+    } else {
+        let pills_x = search_r.x + search_r.w + 12.0;
+        let pills_r = RectF::new(
+            pills_x,
+            y + 4.0,
+            (multi_r.x - 10.0 - pills_x).max(80.0),
+            24.0,
+        );
+        draw_category_pills(c, st, &th, pills_r, hover_pt);
+        y += 42.0;
+    }
 
     // External Batch Copy active status banner
     if st.external_batch_active {
@@ -395,12 +421,12 @@ fn render_centered_inner(
         y += 38.0;
     }
 
-    // 3. 2-Column Virtualized Card Grid
+    // 3. Responsive 1..=4 Column Virtualized Card Grid
     let footer_h = 30.0;
     let grid_r = RectF::new(0.0, y, dip_w, (dip_h - footer_h - y).max(60.0));
-    let cols = 2usize;
+    let cols = centered_grid_cols(dip_w);
     let gap = 10.0;
-    let col_w = (dip_w - pad * 2.0 - gap) * 0.5;
+    let col_w = (dip_w - pad * 2.0 - gap * (cols.saturating_sub(1) as f32)) / cols as f32;
     let card_h = 122.0;
     let rows = st.cards.len().div_ceil(cols);
     let total_h = rows as f32 * (card_h + gap) + 12.0;
@@ -445,15 +471,6 @@ fn render_centered_inner(
         th.border,
     );
 
-    c.draw_text(
-        tr(&lang, "BottomTips"),
-        RectF::new(16.0, footer_r.y, dip_w - 200.0, footer_h),
-        FontRole::Ui105,
-        th.text_secondary,
-        TextAlign::Left,
-        true,
-    );
-
     let mem_str = st.memory_text;
     let mem_w = c.gfx.measure_text_width(mem_str, FontRole::Mono10) + 12.0;
     let mem_r = RectF::new(
@@ -462,6 +479,16 @@ fn render_centered_inner(
         mem_w,
         footer_h - 8.0,
     );
+    let tips_w = (dip_w - 200.0).min((mem_r.x - 86.0 - 20.0).max(60.0));
+    c.draw_text(
+        tr(&lang, "BottomTips"),
+        RectF::new(16.0, footer_r.y, tips_w, footer_h),
+        FontRole::Ui105,
+        th.text_secondary,
+        TextAlign::Left,
+        true,
+    );
+
     let mem_h = hover_pt.map(|(x, y)| mem_r.contains(x, y)).unwrap_or(false);
     if mem_h {
         c.fill_rounded(mem_r, 4.0, th.card_hover);
@@ -491,7 +518,7 @@ fn render_centered_inner(
         c.fill_rounded(bounds, 12.0, Rgba::new(0, 0, 0, 115));
         st.push_hit(bounds, UiCommand::CloseSettings, false);
 
-        let dw = 386.0;
+        let dw = (dip_w - 20.0).clamp(260.0, 386.0);
         let dr = RectF::new(dip_w - dw - 10.0, 10.0, dw, dip_h - 20.0);
         c.fill_rounded(dr, 10.0, th.spec.canvas.with_alpha(250));
         c.stroke_rounded(dr.inset(0.5), 10.0, 1.0, th.border);
@@ -541,4 +568,179 @@ fn render_centered_inner(
     }
     // Crisp anti-aliased 1px outer border along the true 12px R-corner perimeter (concentric radius = corner_r - 0.5)
     c.stroke_rounded(bounds.inset(0.5), corner_r - 0.5, 1.0, th.border);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contracts::{
+        FrameLayoutOutput, MediaView, SidebarView, TextBufferView, UiRenderModel,
+    };
+    use crate::gfx::GfxContext;
+    use domain::models::{AppSettings, DbStats, ItemType, OcrStatus};
+
+    fn test_cards(count: usize) -> Vec<crate::contracts::CardViewItem> {
+        (0..count)
+            .map(|i| crate::contracts::CardViewItem {
+                id: (i + 1) as i64,
+                item_type: ItemType::Text,
+                content: format!("card-{i}"),
+                summary: format!("card-{i}"),
+                source_app: "Test".to_string(),
+                created_at: "2026-01-01T00:00:00".to_string(),
+                is_pinned: false,
+                char_count: 6,
+                custom_tag: String::new(),
+                ocr_text: String::new(),
+                full_image_path: String::new(),
+                is_ocr_keyword_matched: false,
+                sensitive: None,
+                sha256: String::new(),
+                ocr_status: OcrStatus::Done,
+            })
+            .collect()
+    }
+
+    fn render_at(
+        dip_w: f32,
+        dip_h: f32,
+        cards: &[crate::contracts::CardViewItem],
+    ) -> FrameLayoutOutput {
+        let settings = AppSettings::default();
+        let stats = DbStats::default();
+        let empty = TextBufferView::default();
+        let model = UiRenderModel {
+            settings: &settings,
+            lang: "zh-CN",
+            cards,
+            custom_tags: &[],
+            stats: &stats,
+            paste_queue: &[],
+            external_batch_items: &[],
+            revealed_masks: &[],
+            active_category: "all",
+            selected_index: 0,
+            hovered_card_idx: None,
+            hovered_card_rect: None,
+            multi_select_mode: false,
+            selected_card_ids: &[],
+            external_batch_active: false,
+            sidebar_view: SidebarView::Clipboard,
+            overlay: ActiveOverlay::None,
+            focused: FocusedField::None,
+            is_pinned: false,
+            search_input: empty,
+            scratchpad_input: empty,
+            scratchpad_expanded: false,
+            blacklist_input: empty,
+            add_tag_name: empty,
+            add_tag_icon: empty,
+            add_tag_template: empty,
+            add_action_name: empty,
+            add_action_cmd: empty,
+            add_action_hotkey: empty,
+            add_action_activate: false,
+            list_scroll_y: 0.0,
+            list_max_scroll: 0.0,
+            settings_scroll_y: 0.0,
+            settings_max_scroll: 0.0,
+            actions_scroll_y: 0.0,
+            actions_max_scroll: 0.0,
+            pills_scroll_x: 0.0,
+            pills_max_scroll_x: 0.0,
+            dragging_slider: None,
+            slider_track_rect: RectF::default(),
+            brightness: 100,
+            volume: 50,
+            vol_muted: false,
+            media: MediaView::default(),
+            memory_text: "12 MB",
+            toast: None,
+            lan: None,
+            ocr_backfill_progress: None,
+            caret_anchor_dip: (0.0, 0.0),
+        };
+        let gfx = GfxContext::new().expect("gfx");
+        let mut out = FrameLayoutOutput::default();
+        gfx.render_offscreen_rgba(dip_w as u32, dip_h as u32, 1.0, |c| {
+            render_centered(c, &model, &mut out, dip_w, dip_h, None);
+        })
+        .expect("render");
+        out
+    }
+
+    #[test]
+    fn centered_grid_cols_scales_between_one_and_four_columns() {
+        assert_eq!(centered_grid_cols(380.0), 1);
+        assert_eq!(centered_grid_cols(639.0), 1);
+        assert_eq!(centered_grid_cols(640.0), 2);
+        assert_eq!(centered_grid_cols(860.0), 2);
+        assert_eq!(centered_grid_cols(1039.0), 2);
+        assert_eq!(centered_grid_cols(1040.0), 3);
+        assert_eq!(centered_grid_cols(1419.0), 3);
+        assert_eq!(centered_grid_cols(1420.0), 4);
+        assert_eq!(centered_grid_cols(1920.0), 4);
+    }
+
+    #[test]
+    fn centered_layout_wraps_toolbar_and_arranges_1_to_4_columns() {
+        let _com = win::com::ComGuard::sta();
+        let cards = test_cards(5);
+        let card_rects = |out: &FrameLayoutOutput| -> Vec<RectF> {
+            out.hit_zones
+                .iter()
+                .filter_map(|z| match z.command {
+                    UiCommand::SelectCard(_) => Some(z.rect),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // 1 column + wrapped pills row
+        let narrow = render_at(380.0, 760.0, &cards);
+        assert!(
+            narrow.pills_bar_rect.y > 90.0,
+            "pills must wrap onto second row"
+        );
+        let r1 = card_rects(&narrow);
+        assert_eq!(r1.len(), 5);
+        assert_eq!(r1[0].x, r1[1].x, "narrow mode must stack cards in 1 column");
+
+        // 2 columns + single-row toolbar
+        let medium = render_at(860.0, 580.0, &cards);
+        assert!(
+            medium.pills_bar_rect.y < 70.0,
+            "medium mode uses single-row toolbar"
+        );
+        let r2 = card_rects(&medium);
+        assert_eq!(
+            r2[0].y, r2[1].y,
+            "first two cards share row 0 in 2-col mode"
+        );
+        assert!(r2[2].y > r2[0].y, "third card wraps to row 1 in 2-col mode");
+
+        // 3 columns
+        let wide3 = render_at(1280.0, 720.0, &cards);
+        let r3 = card_rects(&wide3);
+        assert_eq!(r3[0].y, r3[1].y);
+        assert_eq!(
+            r3[1].y, r3[2].y,
+            "first three cards share row 0 in 3-col mode"
+        );
+        assert!(
+            r3[3].y > r3[0].y,
+            "fourth card wraps to row 1 in 3-col mode"
+        );
+
+        // 4 columns (capped at 4)
+        let wide4 = render_at(1600.0, 720.0, &cards);
+        let r4 = card_rects(&wide4);
+        assert_eq!(r4[0].y, r4[1].y);
+        assert_eq!(r4[1].y, r4[2].y);
+        assert_eq!(
+            r4[2].y, r4[3].y,
+            "first four cards share row 0 in 4-col mode"
+        );
+        assert!(r4[4].y > r4[0].y, "fifth card wraps to row 1 in 4-col mode");
+    }
 }

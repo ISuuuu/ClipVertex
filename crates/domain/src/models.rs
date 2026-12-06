@@ -219,6 +219,14 @@ pub struct AppSettings {
     pub hotkey_key: String,
 
     pub window_mode: WindowMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub centered_x: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub centered_y: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub centered_width: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub centered_height: Option<i32>,
     pub close_action: String,
     pub double_click_action: String,
     pub hide_on_deactivate: bool,
@@ -265,6 +273,10 @@ impl Default for AppSettings {
             hotkey_modifiers: "Alt".to_string(),
             hotkey_key: "V".to_string(),
             window_mode: WindowMode::Sidebar,
+            centered_x: None,
+            centered_y: None,
+            centered_width: None,
+            centered_height: None,
             close_action: "MinimizeToTray".to_string(),
             double_click_action: "CopyOnly".to_string(),
             hide_on_deactivate: false,
@@ -606,6 +618,30 @@ mod tests {
         let raw = r#"{"LanPeerPin": "secret-99"}"#;
         let parsed: AppSettings = serde_json::from_str(raw).expect("parse LanPeerPin");
         assert_eq!(parsed.lan_peer_pin, "secret-99");
+    }
+
+    #[test]
+    fn settings_centered_geometry_defaults_and_roundtrips() {
+        let def = AppSettings::default();
+        assert_eq!(def.centered_x, None);
+        assert_eq!(def.centered_y, None);
+        assert_eq!(def.centered_width, None);
+        assert_eq!(def.centered_height, None);
+
+        let json_def = serde_json::to_string(&def).expect("serialize default");
+        assert!(!json_def.contains("CenteredWidth"));
+
+        let mut custom = def;
+        custom.centered_x = Some(120);
+        custom.centered_y = Some(80);
+        custom.centered_width = Some(920);
+        custom.centered_height = Some(640);
+        let json_custom = serde_json::to_string(&custom).expect("serialize custom");
+        let parsed: AppSettings = serde_json::from_str(&json_custom).expect("roundtrip");
+        assert_eq!(parsed.centered_x, Some(120));
+        assert_eq!(parsed.centered_y, Some(80));
+        assert_eq!(parsed.centered_width, Some(920));
+        assert_eq!(parsed.centered_height, Some(640));
     }
 
     #[test]

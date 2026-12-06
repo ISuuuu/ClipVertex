@@ -39,8 +39,8 @@ use win::paste::record_foreground_window;
 use win::sound::play_pop_cue;
 use win::tray::TrayIcon;
 use win::window_fx::{
-    apply_window_backdrop, bring_window_to_front, get_target_monitor_bounds,
-    is_foreground_fullscreen_or_game, reset_window_backdrop,
+    apply_window_backdrop, bring_window_to_front, get_monitor_bounds_for_rect,
+    get_target_monitor_bounds, is_foreground_fullscreen_or_game, reset_window_backdrop,
 };
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT, WPARAM};
@@ -63,6 +63,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ICON_BIG, ICON_SMALL, IDC_ARROW, LWA_ALPHA, MSG, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, WM_SETICON, WNDCLASSW, WS_EX_APPWINDOW,
     WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    WS_THICKFRAME,
 };
 
 use crate::contracts::{ActiveOverlay, FocusedField, SidebarView};
@@ -112,6 +113,64 @@ pub(crate) unsafe fn take_host_slot(hwnd: HWND) {
     drop(Box::from_raw(raw));
 }
 
+pub(crate) const CENTERED_MIN_DIP_W: f32 = 380.0;
+pub(crate) const CENTERED_MIN_DIP_H: f32 = 420.0;
+pub(crate) const CENTERED_MAX_AUTO_DIP_W: f32 = 1160.0;
+pub(crate) const CENTERED_MAX_AUTO_DIP_H: f32 = 780.0;
+
+pub(crate) fn compute_auto_centered_dip_size(work: RECT, dpi_scale: f32) -> (f32, f32) {
+    let dpi = dpi_scale.max(0.5);
+    let work_w_dip = (work.right - work.left).max(320) as f32 / dpi;
+    let work_h_dip = (work.bottom - work.top).max(240) as f32 / dpi;
+    let max_w = (work_w_dip - 24.0).max(320.0);
+    let max_h = (work_h_dip - 24.0).max(240.0);
+    let w = (work_w_dip * 0.62)
+        .clamp(CENTERED_MIN_DIP_W.min(max_w), CENTERED_MAX_AUTO_DIP_W)
+        .min(max_w);
+    let h = (work_h_dip * 0.72)
+        .clamp(CENTERED_MIN_DIP_H.min(max_h), CENTERED_MAX_AUTO_DIP_H)
+        .min(max_h);
+    (w, h)
+}
+
+pub(crate) fn resolve_centered_geometry(
+    work: RECT,
+    dpi_scale: f32,
+    saved_pos: Option<(i32, i32)>,
+    saved_size_dip: Option<(i32, i32)>,
+) -> TargetGeometry {
+    let dpi = dpi_scale.max(0.5);
+    let work_w = (work.right - work.left).max(320);
+    let work_h = (work.bottom - work.top).max(240);
+    let (auto_w_dip, auto_h_dip) = compute_auto_centered_dip_size(work, dpi);
+    let (dip_w, dip_h) = match saved_size_dip {
+        Some((sw, sh)) if sw > 0 && sh > 0 => (
+            (sw as f32).max(CENTERED_MIN_DIP_W),
+            (sh as f32).max(CENTERED_MIN_DIP_H),
+        ),
+        _ => (auto_w_dip, auto_h_dip),
+    };
+    let target_w = (dip_w * dpi).round().clamp(1.0, work_w as f32) as i32;
+    let target_h = (dip_h * dpi).round().clamp(1.0, work_h as f32) as i32;
+    let (target_x, target_y) = match saved_pos {
+        Some((sx, sy)) => (
+            sx.clamp(work.left, (work.right - target_w).max(work.left)),
+            sy.clamp(work.top, (work.bottom - target_h).max(work.top)),
+        ),
+        None => (
+            work.left + (work_w - target_w) / 2,
+            work.top + (work_h - target_h) / 2,
+        ),
+    };
+    TargetGeometry {
+        off_x: target_x,
+        target_x,
+        target_y,
+        target_w,
+        target_h,
+    }
+}
+
 /// Window geometry computed for the current monitor + settings.
 pub(crate) struct TargetGeometry {
     pub off_x: i32,
@@ -148,11 +207,11 @@ impl HostState {
 
     /// Target rectangle for the current window mode / dock edge.
     pub(crate) fn compute_target_geometry(&mut self) -> TargetGeometry {
-        let monitor = get_target_monitor_bounds(self.settings_mgr.settings.monitor_strategy);
-        self.dpi_scale = monitor.dpi_scale_x.max(0.5) as f32;
-        let work = monitor.work_rect;
-
         if self.is_sidebar() {
+            let monitor = get_target_monitor_bounds(self.settings_mgr.settings.monitor_strategy);
+            self.dpi_scale = monitor.dpi_scale_x.max(0.5) as f32;
+            let work = monitor.work_rect;
+
             let width = (SIDEBAR_DIP_W * self.dpi_scale).round() as i32;
             let work_h = (work.bottom - work.top).max(400);
             let percent = self
@@ -195,17 +254,29 @@ impl HostState {
                 target_h: height,
             }
         } else {
-            let width = (CENTERED_DIP_W * self.dpi_scale).round() as i32;
-            let height = (CENTERED_DIP_H * self.dpi_scale).round() as i32;
-            let x = work.left + ((work.right - work.left) - width) / 2;
-            let y = work.top + ((work.bottom - work.top) - height) / 2;
-            TargetGeometry {
-                off_x: x,
-                target_x: x,
-                target_y: y,
-                target_w: width,
-                target_h: height,
-            }
+            let s = &self.settings_mgr.settings;
+            let saved_size = s.centered_width.zip(s.centered_height);
+            let saved_pos = s.centered_x.zip(s.centered_y);
+            let monitor = if let Some((sx, sy)) = saved_pos {
+                let est_w = saved_size
+                    .map(|(w, _)| w)
+                    .unwrap_or(CENTERED_DIP_W as i32)
+                    .max(320);
+                let est_h = saved_size
+                    .map(|(_, h)| h)
+                    .unwrap_or(CENTERED_DIP_H as i32)
+                    .max(240);
+                get_monitor_bounds_for_rect(RECT {
+                    left: sx,
+                    top: sy,
+                    right: sx + est_w,
+                    bottom: sy + est_h,
+                })
+            } else {
+                get_target_monitor_bounds(s.monitor_strategy)
+            };
+            self.dpi_scale = monitor.dpi_scale_x.max(0.5) as f32;
+            resolve_centered_geometry(monitor.work_rect, self.dpi_scale, saved_pos, saved_size)
         }
     }
 
@@ -362,7 +433,7 @@ impl HostState {
             SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, cleared_ex);
 
             if want_centered {
-                let style = (WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU).0 as isize;
+                let style = (WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU | WS_THICKFRAME).0 as isize;
                 SetWindowLongPtrW(self.hwnd, GWL_STYLE, style);
                 let ex = cleared_ex | ((WS_EX_APPWINDOW | WS_EX_LAYERED).0 as isize);
                 SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex);
@@ -1563,7 +1634,7 @@ mod tests {
             root: root.clone(),
         };
 
-        let config = HostRuntimeConfig::new(root.clone(), root);
+        let config = HostRuntimeConfig::new(root.clone(), root.clone());
         let state = HostState::try_new(config, hwnd).expect("HostState::try_new");
         let host = install_host(hwnd, state);
 
@@ -1592,7 +1663,7 @@ mod tests {
             UiCommand::UpdateSetting(SettingPatch::WindowMode(WindowMode::Centered)),
         );
         {
-            let state = host.borrow();
+            let mut state = host.borrow_mut();
             assert!(!state.is_sidebar());
             assert_eq!(state.presented_window_mode, WindowMode::Centered);
             assert_eq!(state.sidebar_view, SidebarView::Clipboard);
@@ -1617,16 +1688,23 @@ mod tests {
             unsafe {
                 GetWindowRect(hwnd, &mut rect).expect("GetWindowRect");
             }
-            let expected_w = (CENTERED_DIP_W * state.dpi_scale).round() as i32;
+            let expected = state.compute_target_geometry();
             assert!(
-                ((rect.right - rect.left) - expected_w).abs() <= 1,
-                "window width {} must match centered width {expected_w}",
-                rect.right - rect.left
+                ((rect.right - rect.left) - expected.target_w).abs() <= 1,
+                "window width {} must match centered width {}",
+                rect.right - rect.left,
+                expected.target_w
             );
             let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 };
             let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 };
             assert_ne!(style & WS_MINIMIZEBOX.0, 0, "centered needs WS_MINIMIZEBOX");
             assert_ne!(style & WS_SYSMENU.0, 0, "centered needs WS_SYSMENU");
+            assert_ne!(style & WS_THICKFRAME.0, 0, "centered needs WS_THICKFRAME");
+            assert_eq!(
+                style & windows::Win32::UI::WindowsAndMessaging::WS_MAXIMIZEBOX.0,
+                0,
+                "centered must not enable WS_MAXIMIZEBOX"
+            );
             assert_ne!(
                 ex_style & WS_EX_APPWINDOW.0,
                 0,
@@ -1684,6 +1762,94 @@ mod tests {
             assert_eq!(state.overlay, ActiveOverlay::CenteredSettings);
         }
 
+        // Resize & move Centered window via Win32 and verify WM_EXITSIZEMOVE persists bounds.
+        unsafe {
+            let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, 40, 50, 720, 520, SWP_NOACTIVATE);
+            let _ = SendMessageW(
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::WM_EXITSIZEMOVE,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+        {
+            let mut state = host.borrow_mut();
+            let s = &state.settings_mgr.settings;
+            assert_eq!(s.centered_x, Some(40));
+            assert_eq!(s.centered_y, Some(50));
+            let expected_w_dip = (720.0 / state.dpi_scale).round() as i32;
+            let expected_h_dip = (520.0 / state.dpi_scale).round() as i32;
+            assert_eq!(s.centered_width, Some(expected_w_dip));
+            assert_eq!(s.centered_height, Some(expected_h_dip));
+
+            let geo = state.compute_target_geometry();
+            assert_eq!(geo.target_x, 40);
+            assert_eq!(geo.target_y, 50);
+            assert!((geo.target_w - 720).abs() <= 1);
+            assert!((geo.target_h - 520).abs() <= 1);
+
+            let reloaded = domain::settings::SettingsManager::load_with_root_no_save(root);
+            assert_eq!(reloaded.settings.centered_x, Some(40));
+            assert_eq!(reloaded.settings.centered_y, Some(50));
+            assert_eq!(reloaded.settings.centered_width, Some(expected_w_dip));
+            assert_eq!(reloaded.settings.centered_height, Some(expected_h_dip));
+        }
+
         drop(host);
+    }
+
+    #[test]
+    fn compute_auto_centered_dip_size_adapts_to_work_area() {
+        let small = RECT {
+            left: 0,
+            top: 0,
+            right: 1280,
+            bottom: 720,
+        };
+        let (sw, sh) = compute_auto_centered_dip_size(small, 1.25);
+        assert!((sw - 634.88).abs() < 1.0);
+        assert!((sh - 420.0).abs() < 1.0);
+
+        let large = RECT {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1400,
+        };
+        let (lw, lh) = compute_auto_centered_dip_size(large, 1.0);
+        assert_eq!(lw, CENTERED_MAX_AUTO_DIP_W);
+        assert_eq!(lh, CENTERED_MAX_AUTO_DIP_H);
+    }
+
+    #[test]
+    fn resolve_centered_geometry_preserves_saved_bounds_and_clamps_offscreen() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let auto_geo = resolve_centered_geometry(work, 1.0, None, None);
+        assert_eq!(auto_geo.target_w, 1160);
+        assert_eq!(auto_geo.target_h, 749);
+        assert_eq!(auto_geo.target_x, (1920 - 1160) / 2);
+        assert_eq!(auto_geo.target_y, (1040 - 749) / 2);
+
+        let saved_geo = resolve_centered_geometry(work, 1.0, Some((120, 80)), Some((900, 620)));
+        assert_eq!(saved_geo.target_x, 120);
+        assert_eq!(saved_geo.target_y, 80);
+        assert_eq!(saved_geo.target_w, 900);
+        assert_eq!(saved_geo.target_h, 620);
+
+        let clamped_geo =
+            resolve_centered_geometry(work, 1.0, Some((5000, -200)), Some((2400, 1200)));
+        assert_eq!(clamped_geo.target_w, 1920);
+        assert_eq!(clamped_geo.target_h, 1040);
+        assert_eq!(clamped_geo.target_x, 0);
+        assert_eq!(clamped_geo.target_y, 0);
+
+        let min_clamped = resolve_centered_geometry(work, 1.0, Some((100, 100)), Some((200, 200)));
+        assert_eq!(min_clamped.target_w, CENTERED_MIN_DIP_W as i32);
+        assert_eq!(min_clamped.target_h, CENTERED_MIN_DIP_H as i32);
     }
 }
