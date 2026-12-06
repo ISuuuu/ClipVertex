@@ -26,8 +26,8 @@ use domain::theme::Rgba;
 use windows::core::{w, Interface, PCWSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
-    D2D_SIZE_U,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
+    D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1Geometry, ID2D1HwndRenderTarget, ID2D1Layer,
@@ -761,6 +761,40 @@ impl<'a> Canvas<'a> {
                 None,
             );
         });
+    }
+
+    /// Fills a closed polygon defined by three or more `(x, y)` points.
+    pub fn fill_polygon(&self, pts: &[(f32, f32)], color: Rgba) {
+        if pts.len() < 3 {
+            return;
+        }
+        unsafe {
+            let Ok(geom) = self.gfx.d2d.CreatePathGeometry() else {
+                return;
+            };
+            let Ok(sink) = geom.Open() else {
+                return;
+            };
+            sink.BeginFigure(
+                D2D_POINT_2F {
+                    x: pts[0].0,
+                    y: pts[0].1,
+                },
+                D2D1_FIGURE_BEGIN_FILLED,
+            );
+            let rest: Vec<D2D_POINT_2F> = pts[1..]
+                .iter()
+                .map(|&(x, y)| D2D_POINT_2F { x, y })
+                .collect();
+            sink.AddLines(&rest);
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            if sink.Close().is_err() {
+                return;
+            }
+            self.with_primary_brush(color, |b| {
+                self.rt.FillGeometry(&geom, b, None);
+            });
+        }
     }
 
     pub fn draw_text(

@@ -67,7 +67,7 @@ fn render_centered_inner(
     let drag_r = RectF::new(0.0, 0.0, dip_w - 160.0, header_h);
     st.push_hit(drag_r, UiCommand::DragWindowHeader, false);
 
-    // Unified Concept-A layered glass clipboard logo mark + title
+    // Unified Azure Fluent V layered glass clipboard logo mark + title
     let lx = 14.0;
     let ly = 13.0;
     let ls = 20.0;
@@ -80,7 +80,7 @@ fn render_centered_inner(
         RectF::new(lx + 0.5, ly + 0.5, ls - 1.0, ls - 1.0),
         5.0,
         0.9,
-        Rgba::new(0x7D, 0xD3, 0xFC, 145),
+        Rgba::new(0x7D, 0xD3, 0xFC, 155),
     );
     // Frosted back card peeking to the left
     c.fill_rounded(
@@ -88,32 +88,43 @@ fn render_centered_inner(
         2.0,
         Rgba::new(255, 255, 255, 115),
     );
-    // Crisp pure-white front clipboard card + top pill clip + 2 minimal lines
+    // Crisp pure-white front clipboard card + top pill clip + two-tone V vertex mark
     c.fill_rounded(
         RectF::new(lx + 6.4, ly + 4.8, 9.6, 11.4),
         2.2,
-        Rgba::new(255, 255, 255, 250),
+        Rgba::new(255, 255, 255, 252),
     );
     c.fill_rounded(
-        RectF::new(lx + 8.6, ly + 3.4, 5.2, 2.4),
+        RectF::new(lx + 8.6, ly + 3.3, 5.2, 2.5),
         1.2,
-        Rgba::new(0xBF, 0xDB, 0xFE, 255),
+        Rgba::new(0xBA, 0xE6, 0xFD, 255),
+    );
+    c.fill_circle(lx + 11.2, ly + 4.4, 0.75, Rgba::new(0x25, 0x63, 0xEB, 255));
+    c.fill_polygon(
+        &[
+            (lx + 8.1, ly + 7.5),
+            (lx + 9.75, ly + 7.5),
+            (lx + 11.2, ly + 11.0),
+            (lx + 11.2, ly + 13.6),
+        ],
+        Rgba::new(0x25, 0x63, 0xEB, 255),
+    );
+    c.fill_polygon(
+        &[
+            (lx + 14.3, ly + 7.5),
+            (lx + 12.65, ly + 7.5),
+            (lx + 11.2, ly + 11.0),
+            (lx + 11.2, ly + 13.6),
+        ],
+        Rgba::new(0x06, 0xB6, 0xD4, 255),
     );
     c.draw_line(
-        lx + 8.6,
-        ly + 9.4,
-        lx + 13.8,
-        ly + 9.4,
-        1.1,
-        Rgba::new(0x94, 0xA3, 0xB8, 175),
-    );
-    c.draw_line(
-        lx + 8.6,
-        ly + 12.2,
-        lx + 12.4,
-        ly + 12.2,
-        1.1,
-        Rgba::new(0x94, 0xA3, 0xB8, 150),
+        lx + 9.3,
+        ly + 14.7,
+        lx + 13.1,
+        ly + 14.7,
+        0.9,
+        Rgba::new(0x93, 0xC5, 0xFD, 185),
     );
     c.draw_text(
         tr(&lang, "AppTitle"),
