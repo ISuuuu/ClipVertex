@@ -55,8 +55,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SetFocus, MOD_ALT, MOD_CONTROL, VK_LBUTTON, VK_RBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetWindowLongPtrW, GetWindowRect, IsIconic, KillTimer, LoadCursorW, PostMessageW,
+    CreateWindowExW, DestroyWindow, DispatchMessageW, GetClientRect, GetForegroundWindow,
+    GetMessageW, GetWindowLongPtrW, GetWindowRect, IsIconic, KillTimer, LoadCursorW, PostMessageW,
     RegisterClassW, SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CS_DBLCLKS, CS_HREDRAW,
     CS_VREDRAW, GWLP_USERDATA, GWL_EXSTYLE, GWL_STYLE, HICON, HWND_NOTOPMOST, HWND_TOPMOST,
@@ -183,8 +183,23 @@ pub(crate) struct TargetGeometry {
 pub(crate) struct ShowPlan {
     pub hwnd: HWND,
     pub is_sidebar: bool,
+    pub is_pinned: bool,
     pub geometry: TargetGeometry,
     pub animate_in: bool,
+}
+
+/// Decides whether the global hotkey should hide the window or bring it to the front.
+pub(crate) fn should_hide_on_hotkey(
+    visible: bool,
+    iconic: bool,
+    is_pinned: bool,
+    is_foreground: bool,
+) -> bool {
+    if is_pinned {
+        visible && !iconic
+    } else {
+        visible && !iconic && is_foreground
+    }
 }
 
 impl HostState {
@@ -435,11 +450,18 @@ impl HostState {
             if want_centered {
                 let style = (WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU | WS_THICKFRAME).0 as isize;
                 SetWindowLongPtrW(self.hwnd, GWL_STYLE, style);
-                let ex = cleared_ex | ((WS_EX_APPWINDOW | WS_EX_LAYERED).0 as isize);
+                let mut ex = cleared_ex | ((WS_EX_APPWINDOW | WS_EX_LAYERED).0 as isize);
+                if self.is_pinned {
+                    ex |= WS_EX_TOPMOST.0 as isize;
+                }
                 SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex);
                 let _ = SetWindowPos(
                     self.hwnd,
-                    HWND_NOTOPMOST,
+                    if self.is_pinned {
+                        HWND_TOPMOST
+                    } else {
+                        HWND_NOTOPMOST
+                    },
                     geometry.target_x,
                     geometry.target_y,
                     geometry.target_w,
@@ -489,6 +511,37 @@ impl HostState {
             }
         }
         self.leave_modal();
+    }
+
+    /// Synchronizes Win32 topmost Z-order and `WS_EX_TOPMOST` with `self.is_pinned` in centered mode.
+    pub(crate) fn apply_centered_topmost(&self) {
+        if self.is_sidebar() || self.hwnd.0.is_null() {
+            return;
+        }
+        unsafe {
+            let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+            let new_ex = if self.is_pinned {
+                ex | (WS_EX_TOPMOST.0 as isize)
+            } else {
+                ex & !(WS_EX_TOPMOST.0 as isize)
+            };
+            if new_ex != ex {
+                SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, new_ex);
+            }
+            let _ = SetWindowPos(
+                self.hwnd,
+                if self.is_pinned {
+                    HWND_TOPMOST
+                } else {
+                    HWND_NOTOPMOST
+                },
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
     }
 
     /// Synchronizes view/overlay state with `settings.window_mode` and resets
@@ -647,6 +700,7 @@ impl HostState {
         Some(ShowPlan {
             hwnd: self.hwnd,
             is_sidebar: self.is_sidebar(),
+            is_pinned: self.is_pinned,
             geometry,
             animate_in,
         })
@@ -705,7 +759,11 @@ impl HostState {
             if !plan.is_sidebar {
                 let _ = SetWindowPos(
                     plan.hwnd,
-                    HWND_NOTOPMOST,
+                    if plan.is_pinned {
+                        HWND_TOPMOST
+                    } else {
+                        HWND_NOTOPMOST
+                    },
                     plan.geometry.target_x,
                     plan.geometry.target_y,
                     plan.geometry.target_w,
@@ -817,7 +875,8 @@ impl HostState {
 
     pub(crate) fn toggle_window(&mut self) {
         let iconic = !self.hwnd.0.is_null() && unsafe { IsIconic(self.hwnd).as_bool() };
-        if self.visible && !iconic {
+        let is_foreground = !self.hwnd.0.is_null() && unsafe { GetForegroundWindow() == self.hwnd };
+        if should_hide_on_hotkey(self.visible, iconic, self.is_pinned, is_foreground) {
             self.hide_window();
         } else {
             self.show_window(false);
@@ -1350,7 +1409,11 @@ pub(crate) fn show_window_host(host: &Rc<RefCell<HostState>>, open_settings: boo
         if !plan.is_sidebar {
             let _ = SetWindowPos(
                 plan.hwnd,
-                HWND_NOTOPMOST,
+                if plan.is_pinned {
+                    HWND_TOPMOST
+                } else {
+                    HWND_NOTOPMOST
+                },
                 plan.geometry.target_x,
                 plan.geometry.target_y,
                 plan.geometry.target_w,
@@ -1400,7 +1463,9 @@ pub(crate) fn toggle_window_host(host: &Rc<RefCell<HostState>>) {
             return;
         };
         let iconic = !guard.hwnd.0.is_null() && unsafe { IsIconic(guard.hwnd).as_bool() };
-        guard.visible && !iconic
+        let is_foreground =
+            !guard.hwnd.0.is_null() && unsafe { GetForegroundWindow() == guard.hwnd };
+        should_hide_on_hotkey(guard.visible, iconic, guard.is_pinned, is_foreground)
     };
     if should_hide {
         if let Ok(mut guard) = host.try_borrow_mut() {
@@ -1851,5 +1916,27 @@ mod tests {
         let min_clamped = resolve_centered_geometry(work, 1.0, Some((100, 100)), Some((200, 200)));
         assert_eq!(min_clamped.target_w, CENTERED_MIN_DIP_W as i32);
         assert_eq!(min_clamped.target_h, CENTERED_MIN_DIP_H as i32);
+    }
+
+    #[test]
+    fn should_hide_on_hotkey_covers_all_flag_combinations() {
+        for visible in [false, true] {
+            for iconic in [false, true] {
+                for is_pinned in [false, true] {
+                    for is_foreground in [false, true] {
+                        let expected = if is_pinned {
+                            visible && !iconic
+                        } else {
+                            visible && !iconic && is_foreground
+                        };
+                        assert_eq!(
+                            should_hide_on_hotkey(visible, iconic, is_pinned, is_foreground),
+                            expected,
+                            "mismatch for visible={visible}, iconic={iconic}, is_pinned={is_pinned}, is_foreground={is_foreground}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

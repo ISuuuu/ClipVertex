@@ -579,3 +579,95 @@ fn window_mode_switch_syncs_settings_view_and_clears_transient_state() {
         assert_eq!(state.overlay, ActiveOverlay::None);
     }
 }
+
+#[test]
+fn centered_toggle_pin_window_updates_flag_and_topmost_style() {
+    use windows::core::w;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, GetWindowLongPtrW, GWL_EXSTYLE, HMENU, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_POPUP,
+    };
+
+    struct DummyHwndGuard(HWND);
+    impl Drop for DummyHwndGuard {
+        fn drop(&mut self) {
+            if !self.0 .0.is_null() {
+                unsafe {
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
+    }
+
+    let hwnd = unsafe {
+        let instance = GetModuleHandleW(None).expect("module");
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("STATIC"),
+            w!("ClipVertexPinShellTest"),
+            WS_POPUP,
+            -32000,
+            0,
+            240,
+            180,
+            HWND::default(),
+            HMENU::default(),
+            instance,
+            None,
+        )
+        .expect("CreateWindowExW")
+    };
+    let _hwnd_guard = DummyHwndGuard(hwnd);
+
+    let root = temp_root("centered_pin");
+    let config = HostRuntimeConfig::new(root.clone(), root);
+    let state = HostState::try_new(config, hwnd).expect("host state");
+    let host = Rc::new(RefCell::new(state));
+
+    commands::dispatch(
+        &host,
+        UiCommand::UpdateSetting(SettingPatch::WindowMode(WindowMode::Centered)),
+    );
+    {
+        let state = host.borrow();
+        assert!(!state.is_sidebar());
+        assert!(!state.is_pinned, "is_pinned must default to false");
+        let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 };
+        assert_eq!(
+            ex_style & WS_EX_TOPMOST.0,
+            0,
+            "unpinned centered window must not have WS_EX_TOPMOST"
+        );
+    }
+
+    commands::dispatch(&host, UiCommand::TogglePinWindow);
+    {
+        let state = host.borrow();
+        assert!(state.is_pinned, "first toggle must pin centered window");
+        assert!(
+            state.render_model((0.0, 0.0)).is_pinned,
+            "render model reflects pinned state"
+        );
+        let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 };
+        assert_ne!(
+            ex_style & WS_EX_TOPMOST.0,
+            0,
+            "pinned centered window must synchronize WS_EX_TOPMOST"
+        );
+    }
+
+    commands::dispatch(&host, UiCommand::TogglePinWindow);
+    {
+        let state = host.borrow();
+        assert!(!state.is_pinned, "second toggle must unpin centered window");
+        let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 };
+        assert_eq!(
+            ex_style & WS_EX_TOPMOST.0,
+            0,
+            "unpinned centered window must clear WS_EX_TOPMOST"
+        );
+    }
+
+    drop(host);
+}

@@ -63,8 +63,23 @@ fn render_centered_inner(
     c.fill_rect(RectF::new(0.0, 0.0, dip_w, header_h), th.header_bg);
     c.draw_line(0.0, header_h - 0.5, dip_w, header_h - 0.5, 1.0, th.border);
 
+    // Right controls: Pin, LAN, Quick Theme, Settings, Minimize, Close
+    let by = 10.0;
+    let bs = 26.0;
+    let mut rx = dip_w - 12.0;
+    let close_r = RectF::new(rx - bs, by, bs, bs);
+    rx -= bs + 4.0;
+    let min_r = RectF::new(rx - bs, by, bs, bs);
+    rx -= bs + 4.0;
+    let set_r = RectF::new(rx - bs, by, bs, bs);
+    rx -= bs + 4.0;
+    let thm_r = RectF::new(rx - bs, by, bs, bs);
+    rx -= bs + 4.0;
+    let lan_r = RectF::new(rx - bs, by, bs, bs);
+    let pin_r = RectF::new(lan_r.x - bs - 4.0, by, bs, bs);
+
     // Draggable header area (excluding right icon buttons)
-    let drag_r = RectF::new(0.0, 0.0, dip_w - 160.0, header_h);
+    let drag_r = RectF::new(0.0, 0.0, (pin_r.x - 6.0).max(80.0), header_h);
     st.push_hit(drag_r, UiCommand::DragWindowHeader, false);
 
     // Unified Azure Fluent V layered glass clipboard logo mark + title
@@ -135,20 +150,17 @@ fn render_centered_inner(
         true,
     );
 
-    // Right controls: LAN, Quick Theme, Settings, Minimize, Close
-    let by = 10.0;
-    let bs = 26.0;
-    let mut rx = dip_w - 12.0;
-    let close_r = RectF::new(rx - bs, by, bs, bs);
-    rx -= bs + 4.0;
-    let min_r = RectF::new(rx - bs, by, bs, bs);
-    rx -= bs + 4.0;
-    let set_r = RectF::new(rx - bs, by, bs, bs);
-    rx -= bs + 4.0;
-    let thm_r = RectF::new(rx - bs, by, bs, bs);
-    rx -= bs + 4.0;
-    let lan_r = RectF::new(rx - bs, by, bs, bs);
-
+    draw_icon_btn(
+        c,
+        st,
+        &th,
+        pin_r,
+        IconKind::Pin,
+        st.is_pinned,
+        false,
+        hover_pt.map(|(x, y)| pin_r.contains(x, y)).unwrap_or(false),
+        UiCommand::TogglePinWindow,
+    );
     draw_icon_btn(
         c,
         st,
@@ -737,5 +749,41 @@ mod tests {
             "first four cards share row 0 in 4-col mode"
         );
         assert!(r4[4].y > r4[0].y, "fifth card wraps to row 1 in 4-col mode");
+    }
+
+    #[test]
+    fn centered_header_places_pin_left_of_lan_without_drag_overlap() {
+        let _com = win::com::ComGuard::sta();
+        let cards = test_cards(1);
+        for dip_w in [380.0_f32, 860.0_f32] {
+            let out = render_at(dip_w, 600.0, &cards);
+            let find_cmd = |cmd: UiCommand| -> RectF {
+                out.hit_zones
+                    .iter()
+                    .find(|z| z.command == cmd)
+                    .map(|z| z.rect)
+                    .expect("expected header hit zone")
+            };
+            let drag = find_cmd(UiCommand::DragWindowHeader);
+            let pin = find_cmd(UiCommand::TogglePinWindow);
+            let lan = find_cmd(UiCommand::ToggleLanOverlay);
+            let theme = find_cmd(UiCommand::QuickToggleTheme);
+            let settings = find_cmd(UiCommand::OpenSettings);
+            let minimize = find_cmd(UiCommand::MinimizeWindow);
+            let close = find_cmd(UiCommand::CloseWindow);
+
+            assert!(
+                pin.x + pin.w <= lan.x,
+                "pin button must sit to the left of LAN button at dip_w={dip_w}"
+            );
+            assert!(
+                drag.x + drag.w <= pin.x,
+                "drag header must not overlap pin button at dip_w={dip_w}"
+            );
+            assert!(lan.x < theme.x);
+            assert!(theme.x < settings.x);
+            assert!(settings.x < minimize.x);
+            assert!(minimize.x < close.x);
+        }
     }
 }

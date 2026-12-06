@@ -1255,6 +1255,7 @@ fn on_activate(host: &Rc<RefCell<HostState>>, wparam: WPARAM, lparam: LPARAM) {
             state.hide_window();
         }
     } else if state.settings_mgr.settings.hide_on_deactivate
+        && !state.is_pinned
         && !unsafe { IsIconic(state.hwnd).as_bool() }
         && !is_taskbar_window(other_hwnd)
     {
@@ -1281,7 +1282,7 @@ fn on_dpi_changed(host: &Rc<RefCell<HostState>>, wparam: WPARAM, lparam: LPARAM)
     unsafe {
         let _ = SetWindowPos(
             state.hwnd,
-            if state.is_sidebar() {
+            if state.is_sidebar() || state.is_pinned {
                 HWND_TOPMOST
             } else {
                 HWND_NOTOPMOST
