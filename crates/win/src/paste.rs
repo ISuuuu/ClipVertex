@@ -5,6 +5,7 @@
 //! check the `SendInput` return count instead of assuming success.
 
 use std::collections::HashMap;
+use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::Path;
 use std::time::Duration;
@@ -15,19 +16,32 @@ use domain::models::{AppSettings, ClipboardItem};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-    KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_LMENU, VK_LWIN, VK_MENU, VK_RMENU, VK_RWIN,
-    VK_SHIFT, VK_V,
+    KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU,
+    VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_V,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsWindow, SetForegroundWindow};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsWindow};
 
 use crate::clipboard::{
-    get_clipboard_text, set_clipboard_file_drop, set_clipboard_image_file, set_clipboard_text,
-    ClipboardGuard,
+    clipboard_sequence_number, get_clipboard_text, normalize_clipboard_text,
+    set_clipboard_file_drop, set_clipboard_image_file, set_clipboard_text, ClipboardGuard,
 };
 use crate::sound::play_paste_cue;
+use crate::window_fx::bring_window_to_front;
 
 /// Modifier keys that can hijack the synthetic `Ctrl+V` when left pressed.
-const STUCK_MODIFIERS: [VIRTUAL_KEY; 6] = [VK_MENU, VK_LMENU, VK_RMENU, VK_SHIFT, VK_LWIN, VK_RWIN];
+const STUCK_MODIFIERS: [VIRTUAL_KEY; 11] = [
+    VK_MENU,
+    VK_LMENU,
+    VK_RMENU,
+    VK_SHIFT,
+    VK_LSHIFT,
+    VK_RSHIFT,
+    VK_CONTROL,
+    VK_LCONTROL,
+    VK_RCONTROL,
+    VK_LWIN,
+    VK_RWIN,
+];
 
 pub fn record_foreground_window() -> HWND {
     unsafe { GetForegroundWindow() }
@@ -91,6 +105,7 @@ pub fn copy_item_to_clipboard(
     if item.is_image() {
         let path = Path::new(&item.full_image_path);
         if set_clipboard_image_file(path).is_some() {
+            guard.expect_self_write_sequence(clipboard_sequence_number());
             guard.expect_self_write(&item.sha256);
             return true;
         }
@@ -106,7 +121,8 @@ pub fn copy_item_to_clipboard(
             .collect();
         let ok = set_clipboard_file_drop(&files);
         if ok {
-            guard.expect_self_write(&item.sha256);
+            let content = files.join("\r\n");
+            guard.expect_self_write(&domain::models::sha256_hex(content.as_bytes()));
         }
         return ok;
     }
@@ -127,9 +143,27 @@ pub fn copy_item_to_clipboard(
     }
     let ok = set_clipboard_text(&final_text);
     if ok {
-        guard.expect_self_write(&domain::models::sha256_hex(final_text.as_bytes()));
+        let normalized = normalize_clipboard_text(&final_text);
+        guard.expect_self_write(&domain::models::sha256_hex(normalized.as_bytes()));
     }
     ok
+}
+
+fn schedule_paste_to_target(target_hwnd: HWND, settings: &AppSettings) {
+    let _ = bring_window_to_front(target_hwnd);
+
+    let target_raw = target_hwnd.0 as isize;
+    let settings_clone = settings.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(65));
+        let target = HWND(target_raw as *mut c_void);
+        if !unsafe { IsWindow(target).as_bool() } {
+            return;
+        }
+        if simulate_ctrl_v() {
+            play_paste_cue(&settings_clone);
+        }
+    });
 }
 
 /// Copies `item`, hides the window and pastes into `target_hwnd`.
@@ -150,17 +184,7 @@ pub fn paste_item_to_target(
     }
 
     on_hide();
-
-    unsafe {
-        let _ = SetForegroundWindow(target_hwnd);
-    }
-
-    let settings_clone = settings.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(65));
-        play_paste_cue(&settings_clone);
-        simulate_ctrl_v();
-    });
+    schedule_paste_to_target(target_hwnd, settings);
     true
 }
 
@@ -259,7 +283,8 @@ pub fn copy_multiple_items_to_clipboard(
     let merged = merge_items_text(items, settings);
     let ok = set_clipboard_text(&merged);
     if ok {
-        guard.expect_self_write(&domain::models::sha256_hex(merged.as_bytes()));
+        let normalized = normalize_clipboard_text(&merged);
+        guard.expect_self_write(&domain::models::sha256_hex(normalized.as_bytes()));
     }
     (ok, false)
 }
@@ -281,15 +306,7 @@ pub fn paste_multiple_items_to_target(
         return (false, as_files);
     }
     on_hide();
-    unsafe {
-        let _ = SetForegroundWindow(target_hwnd);
-    }
-    let settings_clone = settings.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(65));
-        play_paste_cue(&settings_clone);
-        simulate_ctrl_v();
-    });
+    schedule_paste_to_target(target_hwnd, settings);
     (true, as_files)
 }
 

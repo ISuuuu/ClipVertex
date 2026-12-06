@@ -51,24 +51,41 @@ pub fn clean_cjk_ocr_spaces(raw: &str) -> String {
     out.trim().to_string()
 }
 
+/// Recognises text in an encoded image (PNG/JPEG/BMP/GIF/TIFF), returning an
+/// error on empty input, decoder failure or WinRT failure.
+///
+/// This call blocks; run it on a worker thread, never on the UI thread.
+pub fn try_recognize_image_bytes(bytes: &[u8]) -> Result<String, String> {
+    if bytes.is_empty() {
+        return Err("image bytes are empty".to_string());
+    }
+    let data = bytes.to_vec();
+    match run_in_mta(move || {
+        recognize_in_mta(&data).map_err(|err| format!("winrt ocr failed: {err}"))
+    }) {
+        Some(result) => result,
+        None => Err("ocr worker thread panicked".to_string()),
+    }
+}
+
+/// Recognises text in an image file, returning an error on IO/decoder/WinRT failures.
+pub fn try_recognize_image_file(path: &Path) -> Result<String, String> {
+    let bytes = std::fs::read(path)
+        .map_err(|err| format!("failed to read image {}: {err}", path.display()))?;
+    try_recognize_image_bytes(&bytes)
+}
+
 /// Recognises text in an encoded image (PNG/JPEG/BMP/GIF/TIFF).
 ///
 /// Returns an empty string when OCR is unavailable or nothing was recognised.
 /// This call blocks; run it on a worker thread, never on the UI thread.
 pub fn recognize_image_bytes(bytes: &[u8]) -> String {
-    if bytes.is_empty() {
-        return String::new();
-    }
-    let data = bytes.to_vec();
-    run_in_mta(move || recognize_in_mta(&data).unwrap_or_default()).unwrap_or_default()
+    try_recognize_image_bytes(bytes).unwrap_or_default()
 }
 
 /// Recognises text in an image file.
 pub fn recognize_image_file(path: &Path) -> String {
-    match std::fs::read(path) {
-        Ok(bytes) => recognize_image_bytes(&bytes),
-        Err(_) => String::new(),
-    }
+    try_recognize_image_file(path).unwrap_or_default()
 }
 
 fn recognize_in_mta(bytes: &[u8]) -> windows::core::Result<String> {
@@ -166,5 +183,12 @@ mod tests {
             recognize_image_file(Path::new(r"Z:\definitely\missing\image.png")),
             ""
         );
+    }
+
+    #[test]
+    fn try_recognize_surfaces_io_and_decoder_errors() {
+        assert!(try_recognize_image_bytes(&[]).is_err());
+        assert!(try_recognize_image_bytes(b"not an image").is_err());
+        assert!(try_recognize_image_file(Path::new(r"Z:\definitely\missing\image.png")).is_err());
     }
 }

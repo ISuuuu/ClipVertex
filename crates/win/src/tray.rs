@@ -100,6 +100,7 @@ impl Drop for SingleInstanceGuard {
 pub struct TrayIcon {
     hwnd: HWND,
     id: u32,
+    icon: Option<HICON>,
     active: bool,
 }
 
@@ -109,25 +110,20 @@ impl TrayIcon {
     }
 
     pub fn add_with_icon(hwnd: HWND, icon: Option<HICON>, tooltip: &str) -> Self {
-        let icon = icon
-            .or_else(|| unsafe { LoadIconW(None, IDI_APPLICATION).ok() })
-            .unwrap_or_default();
-        let mut data = NOTIFYICONDATAW {
-            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: hwnd,
-            uID: 1,
-            uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
-            uCallbackMessage: WM_TRAY_ICON,
-            hIcon: icon,
-            ..Default::default()
-        };
-        write_tooltip(&mut data.szTip, tooltip);
-        let active = unsafe { Shell_NotifyIconW(NIM_ADD, &data).as_bool() };
-        Self {
+        let mut tray = Self {
             hwnd,
             id: 1,
-            active,
-        }
+            icon: icon.filter(|handle| !handle.0.is_null()),
+            active: false,
+        };
+        tray.recreate(tooltip);
+        tray
+    }
+
+    fn resolved_hicon(&self) -> HICON {
+        self.icon
+            .or_else(|| unsafe { LoadIconW(None, IDI_APPLICATION).ok() })
+            .unwrap_or_default()
     }
 
     pub fn is_active(&self) -> bool {
@@ -153,14 +149,13 @@ impl TrayIcon {
 
     /// Re-adds the icon after `TaskbarCreated`.
     pub fn recreate(&mut self, tooltip: &str) -> bool {
-        let icon = unsafe { LoadIconW(None, IDI_APPLICATION).unwrap_or_default() };
         let mut data = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: self.hwnd,
             uID: self.id,
             uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
             uCallbackMessage: WM_TRAY_ICON,
-            hIcon: icon,
+            hIcon: self.resolved_hicon(),
             ..Default::default()
         };
         write_tooltip(&mut data.szTip, tooltip);
@@ -231,8 +226,17 @@ impl Drop for TrayIcon {
 }
 
 fn write_tooltip(destination: &mut [u16; 128], text: &str) {
-    for (index, character) in text.encode_utf16().take(127).enumerate() {
-        destination[index] = character;
+    destination.fill(0);
+    let mut len = 0usize;
+    for ch in text.chars() {
+        let units = ch.len_utf16();
+        if len + units > 127 {
+            break;
+        }
+        let mut encoded = [0u16; 2];
+        let slice = ch.encode_utf16(&mut encoded);
+        destination[len..len + units].copy_from_slice(slice);
+        len += units;
     }
 }
 
@@ -247,6 +251,25 @@ mod tests {
         write_tooltip(&mut buffer, &long);
         assert_eq!(buffer[126], 'x' as u16);
         assert_eq!(buffer[127], 0);
+    }
+
+    #[test]
+    fn tooltip_never_splits_utf16_surrogate_pair() {
+        let mut buffer = [0u16; 128];
+        let boundary = format!("{}📋", "a".repeat(126));
+        write_tooltip(&mut buffer, &boundary);
+        assert_eq!(buffer[125], 'a' as u16);
+        assert_eq!(buffer[126], 0);
+        assert_eq!(buffer[127], 0);
+        assert!(String::from_utf16(&buffer[..126]).is_ok());
+
+        let exact = format!("{}📋", "a".repeat(125));
+        write_tooltip(&mut buffer, &exact);
+        assert_eq!(buffer[127], 0);
+        assert_eq!(
+            String::from_utf16(&buffer[..127]).expect("valid utf16"),
+            exact
+        );
     }
 
     #[test]
