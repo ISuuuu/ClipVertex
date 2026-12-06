@@ -874,10 +874,27 @@ impl<'a> Canvas<'a> {
         else {
             return false;
         };
-        if bw == 0 || bh == 0 {
+        self.draw_bitmap_fit(&bmp, bw, bh, dest, true);
+        true
+    }
+
+    /// Draws a small source application icon from the dedicated icon cache.
+    pub fn draw_app_icon(&mut self, path: &str, dest: RectF) -> bool {
+        let Some((bmp, bw, bh)) = self.thumbs.get_or_load_icon(self.gfx, self.rt, path, 48) else {
             return false;
+        };
+        self.draw_bitmap_fit(&bmp, bw, bh, dest, false);
+        true
+    }
+
+    fn draw_bitmap_fit(&self, bmp: &ID2D1Bitmap, bw: u32, bh: u32, dest: RectF, cap_at_1x: bool) {
+        if bw == 0 || bh == 0 {
+            return;
         }
-        let scale = (dest.w / bw as f32).min(dest.h / bh as f32).min(1.0);
+        let mut scale = (dest.w / bw as f32).min(dest.h / bh as f32);
+        if cap_at_1x {
+            scale = scale.min(1.0);
+        }
         let dw = bw as f32 * scale;
         let dh = bh as f32 * scale;
         let dx = dest.x + (dest.w - dw) * 0.5;
@@ -885,14 +902,13 @@ impl<'a> Canvas<'a> {
         let draw_rect = RectF::new(dx, dy, dw, dh).to_d2d();
         unsafe {
             self.rt.DrawBitmap(
-                &bmp,
+                bmp,
                 Some(&draw_rect),
                 1.0,
                 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                 None,
             );
         }
-        true
     }
 
     pub fn draw_image_cover(&mut self, path: &str, dest: RectF, max_decode_w: u32) -> bool {

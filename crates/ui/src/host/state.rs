@@ -1048,6 +1048,7 @@ pub fn card_to_clipboard_item(card: &CardViewItem) -> domain::models::ClipboardI
         summary: card.summary.clone(),
         source_app: card.source_app.clone(),
         source_process: String::new(),
+        source_icon: String::new(),
         created_at: card.created_at.clone(),
         is_pinned: card.is_pinned,
         char_count: card.char_count,
@@ -1056,6 +1057,7 @@ pub fn card_to_clipboard_item(card: &CardViewItem) -> domain::models::ClipboardI
         ocr_text: card.ocr_text.clone(),
         ocr_status: card.ocr_status,
         full_image_path: card.full_image_path.clone(),
+        full_source_icon_path: card.full_source_icon_path.clone(),
         is_ocr_keyword_matched: card.is_ocr_keyword_matched,
     }
 }
@@ -1088,6 +1090,7 @@ pub fn card_view_item(item: &domain::models::ClipboardItem) -> CardViewItem {
         custom_tag: item.custom_tag.clone(),
         ocr_text: item.ocr_text.clone(),
         full_image_path: item.full_image_path.clone(),
+        full_source_icon_path: item.full_source_icon_path.clone(),
         is_ocr_keyword_matched: item.is_ocr_keyword_matched,
         sensitive,
         sha256: item.sha256.clone(),

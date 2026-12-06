@@ -14,6 +14,7 @@
 //!   pulled on the UI thread by [`WorkerPool::drain_responses`].
 //! - [`WorkerPool::shutdown`] signals every worker and joins it; nothing leaks.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
@@ -22,8 +23,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use domain::database::{resolve_image_path, DatabaseService};
-use domain::models::{now_iso_string, ClipboardItem, ItemType, OcrStatus};
+use domain::database::{resolve_app_icon_path, resolve_image_path, DatabaseService};
+use domain::models::{now_iso_string, sha256_hex, ClipboardItem, ItemType, OcrStatus};
+use win::app_icon::extract_exe_icon_png;
 use win::clipboard::{decode_image_file_bgra, DibImage};
 use win::com::ComGuard;
 use win::media::query_current_media;
@@ -412,10 +414,18 @@ fn clipboard_loop(
     ocr_sender: Option<SyncSender<WorkerRequest>>,
     gc_sender: Option<SyncSender<WorkerRequest>>,
 ) {
+    let _com = ComGuard::sta();
+    let mut icon_cache: HashMap<String, Option<String>> = HashMap::new();
     while let Ok(request) = receiver.recv() {
         match request {
             WorkerRequest::PersistClipboard { payload } => {
-                persist_clipboard(&shared, ocr_sender.as_ref(), gc_sender.as_ref(), payload);
+                persist_clipboard(
+                    &shared,
+                    ocr_sender.as_ref(),
+                    gc_sender.as_ref(),
+                    &mut icon_cache,
+                    payload,
+                );
             }
             WorkerRequest::Shutdown => break,
             _ => {}
@@ -423,10 +433,55 @@ fn clipboard_loop(
     }
 }
 
+fn resolve_or_extract_source_icon(
+    cache: &mut HashMap<String, Option<String>>,
+    storage_dir: &Path,
+    exe_path: &str,
+) -> String {
+    let trimmed = exe_path.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let key = trimmed.to_ascii_lowercase();
+    if let Some(cached) = cache.get(&key) {
+        match cached {
+            Some(rel) => {
+                if resolve_app_icon_path(storage_dir, rel).is_some_and(|p| p.is_file()) {
+                    return rel.clone();
+                }
+            }
+            None => return String::new(),
+        }
+    }
+
+    let Some(png_bytes) = extract_exe_icon_png(trimmed) else {
+        cache.insert(key, None);
+        return String::new();
+    };
+    let hash = sha256_hex(&png_bytes);
+    let rel = format!("app-icons/{hash}.png");
+    let Some(dest) = resolve_app_icon_path(storage_dir, &rel) else {
+        return String::new();
+    };
+    if !dest.is_file() {
+        if let Some(parent) = dest.parent() {
+            if std::fs::create_dir_all(parent).is_err() {
+                return String::new();
+            }
+        }
+        if std::fs::write(&dest, &png_bytes).is_err() {
+            return String::new();
+        }
+    }
+    cache.insert(key, Some(rel.clone()));
+    rel
+}
+
 fn persist_clipboard(
     shared: &Shared,
     ocr_sender: Option<&SyncSender<WorkerRequest>>,
     gc_sender: Option<&SyncSender<WorkerRequest>>,
+    icon_cache: &mut HashMap<String, Option<String>>,
     payload: ClipboardCapturePayload,
 ) {
     // S-05: never persist payloads captured from an unknown/elevated or
@@ -443,14 +498,21 @@ fn persist_clipboard(
         return;
     };
 
+    let source_icon = resolve_or_extract_source_icon(
+        icon_cache,
+        &database.storage_dir(),
+        &payload.source_exe_path,
+    );
+
     let deduplicate = shared.deduplicate();
     let is_duplicate_of_latest =
         !deduplicate && database.get_latest_item_hash().as_deref() == Some(payload.sha256.as_str());
     if deduplicate || is_duplicate_of_latest {
-        match database.promote_duplicate_by_hash(
+        match database.promote_duplicate_with_icon(
             &payload.sha256,
             &payload.source_app,
             &payload.source_process,
+            &source_icon,
         ) {
             Ok(Some(existing)) => {
                 shared.publish(WorkerResponse::ClipboardStored {
@@ -502,6 +564,7 @@ fn persist_clipboard(
         summary: summarize_payload(&payload),
         source_app: payload.source_app.clone(),
         source_process: payload.source_process.clone(),
+        source_icon,
         created_at: if payload.captured_at.trim().is_empty() {
             now_iso_string()
         } else {
@@ -514,6 +577,7 @@ fn persist_clipboard(
         ocr_text: String::new(),
         ocr_status: OcrStatus::Pending,
         full_image_path: String::new(),
+        full_source_icon_path: String::new(),
         is_ocr_keyword_matched: false,
     };
 

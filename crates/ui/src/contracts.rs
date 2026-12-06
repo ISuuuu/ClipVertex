@@ -141,6 +141,7 @@ pub struct CardViewItem {
     pub custom_tag: String,
     pub ocr_text: String,
     pub full_image_path: String,
+    pub full_source_icon_path: String,
     pub is_ocr_keyword_matched: bool,
     pub sensitive: Option<SensitiveView>,
     pub sha256: String,

@@ -12,7 +12,7 @@ use std::path::Path;
 
 use domain::models::{BackdropMode, MonitorStrategy};
 use windows::core::PWSTR;
-use windows::Win32::Foundation::{CloseHandle, HWND, POINT, RECT};
+use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmSetWindowAttribute, DWMSBT_MAINWINDOW, DWMSBT_NONE,
     DWMSBT_TRANSIENTWINDOW, DWMWA_CLOAKED, DWMWA_SYSTEMBACKDROP_TYPE,
@@ -32,10 +32,10 @@ use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, BringWindowToTop, GetClassNameW, GetCursorPos, GetForegroundWindow,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow,
-    IsIconic, IsWindow, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, ASFW_ANY, GWL_EXSTYLE,
-    SW_RESTORE, SW_SHOW, WS_EX_NOACTIVATE,
+    AllowSetForegroundWindow, BringWindowToTop, EnumChildWindows, GetClassNameW, GetCursorPos,
+    GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
+    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, SetForegroundWindow,
+    SetWindowLongPtrW, ShowWindow, ASFW_ANY, GWL_EXSTYLE, SW_RESTORE, SW_SHOW, WS_EX_NOACTIVATE,
 };
 
 /// Monitor rectangle plus its effective DPI scaling.
@@ -53,6 +53,8 @@ pub struct ForegroundAppInfo {
     pub title: String,
     /// Executable stem, e.g. `"Code"`, or `"Unknown"` when unavailable.
     pub process_name: String,
+    /// Full executable path, e.g. `"C:\\...\\Code.exe"`, or empty when unavailable.
+    pub exe_path: String,
     /// `false` when `OpenProcess` failed (typically an elevated window).
     pub process_known: bool,
 }
@@ -250,7 +252,7 @@ pub fn set_no_activate(hwnd: HWND) {
     }
 }
 
-fn process_stem(pid: u32) -> Option<String> {
+fn process_image_path(pid: u32) -> Option<String> {
     if pid == 0 {
         return None;
     }
@@ -268,11 +270,59 @@ fn process_stem(pid: u32) -> Option<String> {
         if result.is_err() || len == 0 {
             return None;
         }
-        let full = String::from_utf16_lossy(&buffer[..len as usize]);
-        Path::new(&full)
-            .file_stem()
-            .map(|stem| stem.to_string_lossy().into_owned())
+        Some(String::from_utf16_lossy(&buffer[..len as usize]))
     }
+}
+
+fn exe_stem(path: &str) -> Option<String> {
+    Path::new(path)
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+}
+
+struct UwpChildSearch {
+    host_pid: u32,
+    core_pid: u32,
+    fallback_pid: u32,
+}
+
+unsafe extern "system" fn enum_uwp_child_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let state = &mut *(lparam.0 as *mut UwpChildSearch);
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid != 0 && pid != state.host_pid {
+        let mut class_buf = [0u16; 64];
+        let len = GetClassNameW(hwnd, &mut class_buf) as usize;
+        if len > 0 && String::from_utf16_lossy(&class_buf[..len]) == "Windows.UI.Core.CoreWindow" {
+            state.core_pid = pid;
+            return BOOL(0);
+        }
+        if state.fallback_pid == 0 {
+            state.fallback_pid = pid;
+        }
+    }
+    BOOL(1)
+}
+
+fn resolve_uwp_child_exe(foreground: HWND, host_pid: u32) -> Option<String> {
+    let mut state = UwpChildSearch {
+        host_pid,
+        core_pid: 0,
+        fallback_pid: 0,
+    };
+    unsafe {
+        let _ = EnumChildWindows(
+            foreground,
+            Some(enum_uwp_child_proc),
+            LPARAM(&mut state as *mut UwpChildSearch as isize),
+        );
+    }
+    let child_pid = if state.core_pid != 0 {
+        state.core_pid
+    } else {
+        state.fallback_pid
+    };
+    process_image_path(child_pid)
 }
 
 /// Title + process name of the foreground window.
@@ -283,13 +333,27 @@ pub fn get_foreground_app_info() -> ForegroundAppInfo {
             return ForegroundAppInfo {
                 title: "Unknown".to_string(),
                 process_name: "Unknown".to_string(),
+                exe_path: String::new(),
                 process_known: false,
             };
         }
 
         let mut pid = 0u32;
         GetWindowThreadProcessId(foreground, Some(&mut pid));
-        let stem = process_stem(pid);
+        let mut exe_path = process_image_path(pid).unwrap_or_default();
+        if exe_stem(&exe_path)
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("ApplicationFrameHost"))
+        {
+            if let Some(real_exe) = resolve_uwp_child_exe(foreground, pid) {
+                exe_path = real_exe;
+            }
+        }
+        let stem = if exe_path.is_empty() {
+            None
+        } else {
+            exe_stem(&exe_path)
+        };
         let process_known = stem.is_some();
         let process_name = stem.unwrap_or_else(|| "Unknown".to_string());
 
@@ -304,6 +368,7 @@ pub fn get_foreground_app_info() -> ForegroundAppInfo {
         ForegroundAppInfo {
             title,
             process_name,
+            exe_path,
             process_known,
         }
     }

@@ -141,6 +141,7 @@ fn text_payload(request_id: u64, text: &str, sha256: &str) -> ClipboardCapturePa
         image_path: None,
         source_app: "Wave2BTest".to_string(),
         source_process: "wave2b-test.exe".to_string(),
+        source_exe_path: String::new(),
         sha256: sha256.to_string(),
         char_count: text.chars().count() as i64,
         captured_at: domain::models::now_iso_string(),
@@ -282,6 +283,7 @@ fn clipboard_persist_rejects_unsafe_image_paths() {
         image_path: Some(PathBuf::from("C:\\Windows\\System32\\evil.png")),
         source_app: "Wave2BTest".to_string(),
         source_process: "wave2b-test.exe".to_string(),
+        source_exe_path: String::new(),
         sha256: "sha-evil-path".to_string(),
         char_count: 5,
         captured_at: domain::models::now_iso_string(),
@@ -648,6 +650,7 @@ fn summarize_payload_reports_image_byte_size_from_char_count() {
         image_path: None,
         source_app: "Snip".to_string(),
         source_process: "snip.exe".to_string(),
+        source_exe_path: String::new(),
         sha256: "sha-img-size".to_string(),
         char_count: 15_360,
         captured_at: domain::models::now_iso_string(),
@@ -920,4 +923,50 @@ fn lan_status_event_maps_to_status_text_and_preserves_pairing_url() {
     assert_eq!(flow.view_state().url, url);
     assert_eq!(flow.view_state().status, "sync status notice");
     flow.stop();
+}
+
+#[test]
+fn persist_clipboard_extracts_and_deduplicates_source_app_icon() {
+    let exe_path = [
+        r"C:\Windows\System32\notepad.exe",
+        r"C:\Windows\System32\cmd.exe",
+    ]
+    .into_iter()
+    .find(|p| std::path::Path::new(p).is_file())
+    .expect("expected Windows system exe")
+    .to_string();
+
+    let harness = Harness::new("source_icon_worker");
+    let mut p1 = text_payload(201, "first from notepad", "sha-src-icon-1");
+    p1.source_exe_path = exe_path.clone();
+    let mut p2 = text_payload(202, "second from notepad", "sha-src-icon-2");
+    p2.source_exe_path = exe_path;
+
+    assert!(harness
+        .pool()
+        .submit(WorkerRequest::PersistClipboard { payload: p1 }));
+    assert!(harness
+        .pool()
+        .submit(WorkerRequest::PersistClipboard { payload: p2 }));
+
+    let responses = harness.drain_until(Duration::from_secs(10), |collected| {
+        stored(collected).len() >= 2
+    });
+    let ids = stored(&responses);
+    assert_eq!(ids.len(), 2);
+
+    let item1 = harness
+        .db()
+        .get_item_by_id(ids[0].1)
+        .expect("query 1")
+        .expect("item 1");
+    let item2 = harness
+        .db()
+        .get_item_by_id(ids[1].1)
+        .expect("query 2")
+        .expect("item 2");
+
+    assert!(item1.source_icon.starts_with("app-icons/"));
+    assert_eq!(item1.source_icon, item2.source_icon);
+    assert!(std::path::Path::new(&item1.full_source_icon_path).is_file());
 }

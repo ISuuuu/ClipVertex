@@ -198,6 +198,7 @@ fn worker_pool_persists_and_updates_the_list() {
         image_path: None,
         source_app: "UnitTest".to_string(),
         source_process: "unit.exe".to_string(),
+        source_exe_path: String::new(),
         sha256: domain::lan_crypto::sha256_hex(content.as_bytes()),
         char_count: content.chars().count() as i64,
         captured_at: now_iso_string(),

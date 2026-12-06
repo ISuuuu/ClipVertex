@@ -182,6 +182,7 @@ impl ClipboardFlow {
             image_path,
             source_app: capture.source_app,
             source_process: capture.source_process,
+            source_exe_path: capture.source_exe_path,
             sha256,
             char_count,
             captured_at: domain::models::now_iso_string(),

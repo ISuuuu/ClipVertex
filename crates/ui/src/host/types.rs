@@ -90,6 +90,7 @@ pub struct ClipboardCapturePayload {
     pub image_path: Option<PathBuf>,
     pub source_app: String,
     pub source_process: String,
+    pub source_exe_path: String,
     pub sha256: String,
     pub char_count: i64,
     pub captured_at: String,

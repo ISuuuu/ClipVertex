@@ -368,6 +368,7 @@ pub struct ClipboardItem {
     pub summary: String,
     pub source_app: String,
     pub source_process: String,
+    pub source_icon: String,
     pub created_at: String,
     pub is_pinned: bool,
     pub char_count: i64,
@@ -378,6 +379,8 @@ pub struct ClipboardItem {
     pub ocr_status: OcrStatus,
     #[serde(skip)]
     pub full_image_path: String,
+    #[serde(skip)]
+    pub full_source_icon_path: String,
     #[serde(skip)]
     pub is_ocr_keyword_matched: bool,
 }
@@ -391,6 +394,7 @@ impl Default for ClipboardItem {
             summary: String::new(),
             source_app: String::new(),
             source_process: String::new(),
+            source_icon: String::new(),
             created_at: now_iso_string(),
             is_pinned: false,
             char_count: 0,
@@ -399,6 +403,7 @@ impl Default for ClipboardItem {
             ocr_text: String::new(),
             ocr_status: OcrStatus::Pending,
             full_image_path: String::new(),
+            full_source_icon_path: String::new(),
             is_ocr_keyword_matched: false,
         }
     }

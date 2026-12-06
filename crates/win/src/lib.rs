@@ -5,6 +5,7 @@
 //! `domain::models` are used. The Wave 2 host owns all persistence and
 //! background scheduling.
 
+pub mod app_icon;
 pub mod clipboard;
 pub mod com;
 pub mod dialogs;

@@ -534,6 +534,22 @@ pub fn draw_card(
     let top_y = rect.y + 7.0;
     let mut chip_x = rect.x + pad_x;
 
+    let hover_btn_count = 5usize
+        + if item.is_image() {
+            2
+        } else if meta.extracted_url.is_some() || sens.is_some() {
+            1
+        } else {
+            0
+        };
+    let right_limit_x = if is_hovered {
+        rect.x + rect.w - 8.0 - (hover_btn_count as f32) * 23.0 - 4.0
+    } else if !item.full_source_icon_path.is_empty() && idx >= 9 {
+        rect.x + rect.w - 64.0
+    } else {
+        rect.x + rect.w - 86.0
+    };
+
     // Multi-select numbered badge or checkbox
     if let Some(order) = multi_pos {
         let bw = if order >= 10 { 22.0 } else { 17.0 };
@@ -557,64 +573,85 @@ pub fn draw_card(
         chip_x += 20.0;
     }
 
+    // Source app icon anchored on the top-left so badges or hover buttons never push it out
+    let mut drew_source_icon = false;
+    if !item.full_source_icon_path.is_empty() && chip_x + 14.0 <= rect.x + rect.w - 10.0 {
+        let icon_rect = RectF::new(chip_x, top_y + 2.0, 14.0, 14.0);
+        if c.draw_app_icon(&item.full_source_icon_path, icon_rect) {
+            chip_x += 18.0;
+            drew_source_icon = true;
+        }
+    }
+
     // Pinned accent dot
-    if item.is_pinned {
+    if item.is_pinned && chip_x + 7.0 <= right_limit_x {
         c.fill_circle(chip_x + 3.5, top_y + 9.0, 3.0, th.accent);
         chip_x += 11.0;
     }
 
-    // Tag pill
+    // Tag pill (shrinks with ellipsis instead of colliding with right-side controls)
     if item.has_custom_tag() {
-        let tw = (c.gfx.measure_text_width(&item.custom_tag, FontRole::Ui10) + 12.0).min(86.0);
-        let tr_rect = RectF::new(chip_x, top_y + 1.0, tw, 16.0);
-        c.fill_rounded(tr_rect, 4.0, th.accent_soft);
-        c.draw_text(
-            &item.custom_tag,
-            RectF::new(tr_rect.x + 5.0, tr_rect.y, tr_rect.w - 10.0, tr_rect.h),
-            FontRole::Ui10,
-            th.accent,
-            TextAlign::Center,
-            true,
-        );
-        chip_x += tw + 5.0;
+        let avail_tag = (right_limit_x - chip_x).max(0.0);
+        let desired_tw =
+            (c.gfx.measure_text_width(&item.custom_tag, FontRole::Ui10) + 12.0).min(86.0);
+        let tw = desired_tw.min(avail_tag);
+        if tw >= 24.0 {
+            let tr_rect = RectF::new(chip_x, top_y + 1.0, tw, 16.0);
+            c.fill_rounded(tr_rect, 4.0, th.accent_soft);
+            c.draw_text(
+                &item.custom_tag,
+                RectF::new(tr_rect.x + 5.0, tr_rect.y, tr_rect.w - 10.0, tr_rect.h),
+                FontRole::Ui10,
+                th.accent,
+                TextAlign::Center,
+                true,
+            );
+            chip_x += tw + 5.0;
+        }
     }
 
     // OCR matched badge
     if item.is_ocr_keyword_matched {
         let badge = tr(&lang, "OcrMatchedBadge");
         let bw = 32.0;
-        let br = RectF::new(chip_x, top_y + 1.0, bw, 16.0);
-        c.fill_rounded(br, 4.0, Rgba::new(0x10, 0xB9, 0x81, 36));
-        c.draw_text(
-            badge,
-            br,
-            FontRole::Ui10,
-            Rgba::new(0x10, 0xB9, 0x81, 255),
-            TextAlign::Center,
-            true,
-        );
-        chip_x += bw + 5.0;
+        if chip_x + bw <= right_limit_x {
+            let br = RectF::new(chip_x, top_y + 1.0, bw, 16.0);
+            c.fill_rounded(br, 4.0, Rgba::new(0x10, 0xB9, 0x81, 36));
+            c.draw_text(
+                badge,
+                br,
+                FontRole::Ui10,
+                Rgba::new(0x10, 0xB9, 0x81, 255),
+                TextAlign::Center,
+                true,
+            );
+            chip_x += bw + 5.0;
+        }
     }
 
     // Sensitive badge
     if let Some(sk) = sens {
         let label = tr(&lang, &sk.badge_key);
-        let bw = (c.gfx.measure_text_width(label, FontRole::Ui10) + 12.0).min(68.0);
-        let br = RectF::new(chip_x, top_y + 1.0, bw, 16.0);
-        c.fill_rounded(br, 4.0, Rgba::new(0xF5, 0x9E, 0x0B, 34));
-        c.draw_text(
-            label,
-            br,
-            FontRole::Ui10,
-            Rgba::new(0xF5, 0x9E, 0x0B, 255),
-            TextAlign::Center,
-            true,
-        );
-        chip_x += bw + 5.0;
+        let avail_sens = (right_limit_x - chip_x).max(0.0);
+        let desired_bw = (c.gfx.measure_text_width(label, FontRole::Ui10) + 12.0).min(68.0);
+        let bw = desired_bw.min(avail_sens);
+        if bw >= 28.0 {
+            let br = RectF::new(chip_x, top_y + 1.0, bw, 16.0);
+            c.fill_rounded(br, 4.0, Rgba::new(0xF5, 0x9E, 0x0B, 34));
+            c.draw_text(
+                label,
+                br,
+                FontRole::Ui10,
+                Rgba::new(0xF5, 0x9E, 0x0B, 255),
+                TextAlign::Center,
+                true,
+            );
+            chip_x += bw + 5.0;
+        }
     }
 
     // Queue badge
-    if in_queue {
+    if in_queue && chip_x + 20.0 <= right_limit_x {
         let br = RectF::new(chip_x, top_y + 1.0, 20.0, 16.0);
         c.fill_rounded(br, 4.0, th.accent_soft);
         c.draw_text("Q", br, FontRole::Ui10, th.accent, TextAlign::Center, true);
@@ -623,8 +660,9 @@ pub fn draw_card(
 
     // Source app quiet label when room permits
     if !item.source_app.is_empty() && !is_hovered {
-        let avail = (rect.x + rect.w - 86.0 - chip_x).max(0.0);
-        if avail > 36.0 {
+        let avail = (right_limit_x - chip_x).max(0.0);
+        let min_label_w = if drew_source_icon { 20.0 } else { 36.0 };
+        if avail > min_label_w {
             c.draw_text(
                 &item.source_app,
                 RectF::new(chip_x, top_y, avail, 18.0),
@@ -1269,5 +1307,157 @@ pub trait RgbaAlphaExt {
 impl RgbaAlphaExt for Rgba {
     fn with_alpha_override(self, a: u8) -> Rgba {
         Rgba::new(self.r, self.g, self.b, a)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use domain::models::{AppSettings, DbStats, ItemType, OcrStatus};
+    use win::app_icon::extract_exe_icon_png;
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+
+    use super::*;
+    use crate::contracts::{
+        ActiveOverlay, FrameLayoutOutput, MediaView, SensitiveView, SidebarView, TextBufferView,
+        UiRenderModel,
+    };
+    use crate::gfx::GfxContext;
+
+    fn temp_png_icon() -> Option<PathBuf> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let exe = [
+            r"C:\Windows\System32\notepad.exe",
+            r"C:\Windows\System32\cmd.exe",
+        ]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).is_file())?;
+        let png = extract_exe_icon_png(exe)?;
+        let path = std::env::temp_dir().join(format!(
+            "clipvertex_widget_icon_{}_{}.png",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&path, png).ok()?;
+        Some(path)
+    }
+
+    #[test]
+    fn card_header_renders_source_icon_and_clamps_crowded_badges() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let icon_path = temp_png_icon().expect("icon png");
+        let gfx = GfxContext::new().expect("gfx");
+        let settings = AppSettings::default();
+        let stats = DbStats::default();
+        let cards = vec![CardViewItem {
+            id: 1,
+            item_type: ItemType::Text,
+            content: "OPENAI_API_KEY=sk-proj-1234567890abcdef".to_string(),
+            summary: "OPENAI_API_KEY=sk-proj-1234567890abcdef".to_string(),
+            source_app: "Very Long Application Window Title That Must Truncate".to_string(),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            is_pinned: true,
+            char_count: 39,
+            custom_tag: "非常长的自定义标签名称测试".to_string(),
+            ocr_text: String::new(),
+            full_image_path: String::new(),
+            full_source_icon_path: icon_path.to_string_lossy().into_owned(),
+            is_ocr_keyword_matched: true,
+            sensitive: Some(SensitiveView {
+                badge_key: "MaskTagApiKey".to_string(),
+                masked_text: "OPENAI_API_KEY=sk-••••••••cdef".to_string(),
+            }),
+            sha256: "h1".to_string(),
+            ocr_status: OcrStatus::Done,
+        }];
+        let model = UiRenderModel {
+            settings: &settings,
+            lang: "zh-CN",
+            cards: &cards,
+            custom_tags: &[],
+            stats: &stats,
+            paste_queue: &cards,
+            external_batch_items: &[],
+            revealed_masks: &[],
+            active_category: "all",
+            selected_index: 0,
+            hovered_card_idx: None,
+            hovered_card_rect: None,
+            multi_select_mode: true,
+            selected_card_ids: &[1],
+            external_batch_active: false,
+            sidebar_view: SidebarView::Clipboard,
+            overlay: ActiveOverlay::None,
+            focused: FocusedField::None,
+            is_pinned: false,
+            search_input: TextBufferView::default(),
+            scratchpad_input: TextBufferView::default(),
+            scratchpad_expanded: false,
+            blacklist_input: TextBufferView::default(),
+            add_tag_name: TextBufferView::default(),
+            add_tag_icon: TextBufferView::default(),
+            add_tag_template: TextBufferView::default(),
+            add_action_name: TextBufferView::default(),
+            add_action_cmd: TextBufferView::default(),
+            add_action_hotkey: TextBufferView::default(),
+            add_action_activate: false,
+            list_scroll_y: 0.0,
+            list_max_scroll: 0.0,
+            settings_scroll_y: 0.0,
+            settings_max_scroll: 0.0,
+            actions_scroll_y: 0.0,
+            actions_max_scroll: 0.0,
+            pills_scroll_x: 0.0,
+            pills_max_scroll_x: 0.0,
+            dragging_slider: None,
+            slider_track_rect: RectF::default(),
+            brightness: 50,
+            volume: 50,
+            vol_muted: false,
+            media: MediaView::default(),
+            memory_text: "",
+            toast: None,
+            lan: None,
+            ocr_backfill_progress: None,
+            caret_anchor_dip: (0.0, 0.0),
+        };
+
+        for hover in [None, Some((20.0, 20.0))] {
+            let mut out = FrameLayoutOutput::default();
+            let (w, h, rgba) = gfx
+                .render_offscreen_rgba(290, 90, 1.0, |c| {
+                    let mut st = ViewCtx::new(&model, &mut out);
+                    st.begin_frame();
+                    let th = ThemeRuntime::from_state(&st);
+                    draw_card(
+                        c,
+                        &mut st,
+                        &th,
+                        RectF::new(4.0, 4.0, 282.0, 80.0),
+                        0,
+                        hover,
+                        false,
+                    );
+                    st.finish();
+                })
+                .expect("offscreen render");
+            assert_eq!(w, 290);
+            assert_eq!(h, 90);
+            assert!(c_has_non_uniform_pixels(&rgba));
+        }
+
+        let _ = std::fs::remove_file(icon_path);
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    fn c_has_non_uniform_pixels(rgba: &[u8]) -> bool {
+        let first = &rgba[0..4];
+        rgba.as_chunks::<4>().0.iter().any(|px| px != first)
     }
 }

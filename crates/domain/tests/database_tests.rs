@@ -388,3 +388,60 @@ fn get_stats_and_switch_storage_directory_work_cleanly() {
     let items2 = db.get_recent_items("", "all", 20).expect("query dir2");
     assert!(items2.iter().any(|i| i.content == "after switch"));
 }
+
+#[test]
+fn source_icon_paths_are_sandboxed_and_ignored_by_image_gc() {
+    use domain::database::resolve_app_icon_path;
+
+    let dir = TempDir::new("source_icon");
+    let db = DatabaseService::open(&dir).expect("open db");
+
+    assert_eq!(
+        resolve_app_icon_path(&dir, "app-icons/abc.png"),
+        Some(dir.join("app-icons").join("abc.png"))
+    );
+    assert_eq!(resolve_app_icon_path(&dir, "images/abc.png"), None);
+    assert_eq!(resolve_app_icon_path(&dir, "../abc.png"), None);
+    assert_eq!(resolve_app_icon_path(&dir, r"C:\Windows\abc.png"), None);
+
+    std::fs::write(dir.join("app-icons").join("icon1.png"), b"png-icon").expect("write icon");
+
+    let mut item = text_item("hello from code", "hello from code");
+    item.sha256 = "sha-icon-1".to_string();
+    item.source_app = "Code".to_string();
+    item.source_process = "Code".to_string();
+    item.source_icon = "app-icons/icon1.png".to_string();
+    db.insert_item(&mut item).expect("insert");
+    assert_eq!(
+        item.full_source_icon_path,
+        dir.join("app-icons")
+            .join("icon1.png")
+            .to_string_lossy()
+            .as_ref()
+    );
+
+    let loaded = db.get_item_by_id(item.id).expect("query").expect("found");
+    assert_eq!(loaded.source_icon, "app-icons/icon1.png");
+    assert_eq!(loaded.full_source_icon_path, item.full_source_icon_path);
+
+    let promoted = db
+        .promote_duplicate_with_icon("sha-icon-1", "Edge", "msedge", "app-icons/icon2.png")
+        .expect("promote")
+        .expect("exists");
+    assert_eq!(promoted.source_icon, "app-icons/icon2.png");
+    assert_eq!(
+        promoted.full_source_icon_path,
+        dir.join("app-icons")
+            .join("icon2.png")
+            .to_string_lossy()
+            .as_ref()
+    );
+
+    let orphans = db.collect_orphan_image_paths().expect("collect orphans");
+    assert!(
+        !orphans
+            .iter()
+            .any(|p| p.to_string_lossy().contains("app-icons")),
+        "image GC must never touch app-icons"
+    );
+}

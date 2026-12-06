@@ -31,7 +31,7 @@ use crate::models::{
 
 const ITEM_COLUMNS: &str =
     "Id, ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, \
-     CharCount, Sha256, CustomTag, OcrText, OcrStatus";
+     CharCount, Sha256, CustomTag, OcrText, OcrStatus, SourceIcon";
 
 const ORPHAN_FILE_MIN_AGE: Duration = Duration::from_secs(15);
 
@@ -113,8 +113,8 @@ impl DatabaseService {
         }
         guard.conn.execute(
             "INSERT INTO ClipboardItems
-             (ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText, OcrStatus)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+             (ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText, OcrStatus, SourceIcon)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 item.item_type.as_str(),
                 item.content,
@@ -128,6 +128,7 @@ impl DatabaseService {
                 item.custom_tag,
                 item.ocr_text,
                 item.ocr_status.as_str(),
+                item.source_icon,
             ],
         )?;
         let id = guard.conn.last_insert_rowid();
@@ -137,6 +138,9 @@ impl DatabaseService {
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default();
         }
+        item.full_source_icon_path = resolve_app_icon_path(&guard.storage_dir, &item.source_icon)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
         Ok(id)
     }
 
@@ -297,6 +301,16 @@ impl DatabaseService {
         source_app: &str,
         source_process: &str,
     ) -> CoreResult<Option<ClipboardItem>> {
+        self.promote_duplicate_with_icon(sha256, source_app, source_process, "")
+    }
+
+    pub fn promote_duplicate_with_icon(
+        &self,
+        sha256: &str,
+        source_app: &str,
+        source_process: &str,
+        source_icon: &str,
+    ) -> CoreResult<Option<ClipboardItem>> {
         if sha256.trim().is_empty() {
             return Ok(None);
         }
@@ -329,15 +343,24 @@ impl DatabaseService {
         } else {
             source_process.to_string()
         };
+        let next_icon = if source_icon.is_empty() {
+            item.source_icon.clone()
+        } else {
+            source_icon.to_string()
+        };
 
         guard.conn.execute(
-            "UPDATE ClipboardItems SET CreatedAt = ?1, SourceApp = ?2, SourceProcess = ?3 WHERE Id = ?4",
-            params![now, next_app, next_proc, item.id],
+            "UPDATE ClipboardItems SET CreatedAt = ?1, SourceApp = ?2, SourceProcess = ?3, SourceIcon = ?4 WHERE Id = ?5",
+            params![now, next_app, next_proc, next_icon, item.id],
         )?;
 
         item.created_at = now;
         item.source_app = next_app;
         item.source_process = next_proc;
+        item.source_icon = next_icon;
+        item.full_source_icon_path = resolve_app_icon_path(&storage, &item.source_icon)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
         Ok(Some(item))
     }
 
@@ -434,6 +457,7 @@ impl DatabaseService {
         snippets: &[ClipboardItem],
     ) -> CoreResult<MergeResult> {
         let mut guard = self.lock();
+        let storage_dir = guard.storage_dir.clone();
         let tx = guard.conn.transaction()?;
         let mut result = MergeResult::default();
 
@@ -499,10 +523,15 @@ impl DatabaseService {
             } else {
                 OcrStatus::Done
             };
+            let safe_icon = if resolve_app_icon_path(&storage_dir, &s.source_icon).is_some() {
+                s.source_icon.as_str()
+            } else {
+                ""
+            };
             tx.execute(
                 "INSERT INTO ClipboardItems
-                 (ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText, OcrStatus)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                 (ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText, OcrStatus, SourceIcon)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 params![
                     s.item_type.as_str(),
                     s.content,
@@ -516,6 +545,7 @@ impl DatabaseService {
                     s.custom_tag,
                     s.ocr_text,
                     ocr_status.as_str(),
+                    safe_icon,
                 ],
             )?;
             result.items_added += 1;
@@ -744,6 +774,7 @@ fn resolve_db_path(storage_dir: &Path) -> PathBuf {
 fn open_inner(storage_dir: &Path) -> CoreResult<DbInner> {
     fs::create_dir_all(storage_dir)?;
     fs::create_dir_all(storage_dir.join("images"))?;
+    fs::create_dir_all(storage_dir.join("app-icons"))?;
     let db_path = resolve_db_path(storage_dir);
     let conn = Connection::open(&db_path)?;
     conn.execute_batch(
@@ -765,7 +796,8 @@ fn open_inner(storage_dir: &Path) -> CoreResult<DbInner> {
              Sha256 TEXT,
              CustomTag TEXT DEFAULT '',
              OcrText TEXT DEFAULT '',
-             OcrStatus TEXT DEFAULT 'Pending'
+             OcrStatus TEXT DEFAULT 'Pending',
+             SourceIcon TEXT DEFAULT ''
          );
 
          CREATE TABLE IF NOT EXISTS CustomTags (
@@ -800,6 +832,7 @@ fn ensure_v3_columns(conn: &Connection) -> CoreResult<()> {
     let mut has_tag = false;
     let mut has_ocr = false;
     let mut has_ocr_status = false;
+    let mut has_source_icon = false;
     {
         let mut stmt = conn.prepare("PRAGMA table_info(ClipboardItems)")?;
         let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
@@ -811,6 +844,8 @@ fn ensure_v3_columns(conn: &Connection) -> CoreResult<()> {
                 has_ocr = true;
             } else if col.eq_ignore_ascii_case("OcrStatus") {
                 has_ocr_status = true;
+            } else if col.eq_ignore_ascii_case("SourceIcon") {
+                has_source_icon = true;
             }
         }
     }
@@ -836,6 +871,12 @@ fn ensure_v3_columns(conn: &Connection) -> CoreResult<()> {
             "UPDATE ClipboardItems SET OcrStatus = CASE \
                  WHEN OcrText IS NOT NULL AND OcrText != '' THEN 'Done' \
                  ELSE 'Pending' END",
+            [],
+        )?;
+    }
+    if !has_source_icon {
+        conn.execute(
+            "ALTER TABLE ClipboardItems ADD COLUMN SourceIcon TEXT DEFAULT ''",
             [],
         )?;
     }
@@ -931,10 +972,7 @@ fn escape_like(input: &str) -> String {
     out
 }
 
-/// Restricts an image reference to exactly `images/<safe filename>`. Accepts
-/// both Windows and POSIX separators for backward compatibility but rejects
-/// absolute paths, `..`, drive prefixes and nested directories.
-pub fn resolve_image_path(storage_dir: &Path, content: &str) -> Option<PathBuf> {
+fn resolve_storage_subfile(storage_dir: &Path, folder: &str, content: &str) -> Option<PathBuf> {
     let trimmed = content.trim();
     if trimmed.is_empty() {
         return None;
@@ -945,7 +983,7 @@ pub fn resolve_image_path(storage_dir: &Path, content: &str) -> Option<PathBuf> 
     let normalized = trimmed.replace('\\', "/");
     let mut parts = normalized.split('/');
     let first = parts.next()?;
-    if !first.eq_ignore_ascii_case("images") {
+    if !first.eq_ignore_ascii_case(folder) {
         return None;
     }
     let name = parts.next()?;
@@ -958,7 +996,19 @@ pub fn resolve_image_path(storage_dir: &Path, content: &str) -> Option<PathBuf> 
     if name.contains('\\') || name.contains('/') {
         return None;
     }
-    Some(storage_dir.join("images").join(name))
+    Some(storage_dir.join(folder).join(name))
+}
+
+/// Restricts an image reference to exactly `images/<safe filename>`. Accepts
+/// both Windows and POSIX separators for backward compatibility but rejects
+/// absolute paths, `..`, drive prefixes and nested directories.
+pub fn resolve_image_path(storage_dir: &Path, content: &str) -> Option<PathBuf> {
+    resolve_storage_subfile(storage_dir, "images", content)
+}
+
+/// Restricts a source app icon reference to exactly `app-icons/<safe filename>`.
+pub fn resolve_app_icon_path(storage_dir: &Path, content: &str) -> Option<PathBuf> {
+    resolve_storage_subfile(storage_dir, "app-icons", content)
 }
 
 fn parse_item_type(raw: &str) -> ItemType {
@@ -985,6 +1035,10 @@ fn read_item_row(r: &Row<'_>, storage_dir: &Path) -> rusqlite::Result<ClipboardI
         String::new()
     };
     let created_at: String = r.get(6)?;
+    let source_icon = r.get::<_, Option<String>>(13)?.unwrap_or_default();
+    let full_source_icon_path = resolve_app_icon_path(storage_dir, &source_icon)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
     Ok(ClipboardItem {
         id: r.get(0)?,
         item_type,
@@ -992,6 +1046,7 @@ fn read_item_row(r: &Row<'_>, storage_dir: &Path) -> rusqlite::Result<ClipboardI
         summary: r.get(3)?,
         source_app: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
         source_process: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+        source_icon,
         created_at,
         is_pinned: r.get::<_, Option<i64>>(7)?.unwrap_or(0) == 1,
         char_count: r.get::<_, Option<i64>>(8)?.unwrap_or(0),
@@ -1000,6 +1055,7 @@ fn read_item_row(r: &Row<'_>, storage_dir: &Path) -> rusqlite::Result<ClipboardI
         ocr_text: r.get::<_, Option<String>>(11)?.unwrap_or_default(),
         ocr_status: parse_ocr_status(&r.get::<_, Option<String>>(12)?.unwrap_or_default()),
         full_image_path,
+        full_source_icon_path,
         is_ocr_keyword_matched: false,
     })
 }

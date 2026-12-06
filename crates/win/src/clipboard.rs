@@ -181,6 +181,7 @@ pub struct ClipboardCapture {
     pub payload: ClipboardPayload,
     pub source_app: String,
     pub source_process: String,
+    pub source_exe_path: String,
     /// `false` when the foreground process could not be queried (e.g. elevated
     /// window); the caller must then treat the content as sensitive.
     pub source_process_known: bool,
@@ -1232,6 +1233,7 @@ pub fn capture_clipboard(
         payload,
         source_app: source.title,
         source_process: source.process_name,
+        source_exe_path: source.exe_path,
         source_process_known: process_known,
         force_mask: !process_known && settings.ignore_password_managers,
     })

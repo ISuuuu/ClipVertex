@@ -266,21 +266,29 @@ pub fn migrate_storage_directory(
         copy_if_missing("clipvault.db-wal")?;
     }
 
-    let old_images = old_path.join("images");
-    if old_images.is_dir() {
-        let new_images = new_path.join("images");
-        for entry in fs::read_dir(&old_images)?.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            let Some(name) = path.file_name() else {
-                continue;
-            };
-            let dest = new_images.join(name);
-            if !dest.exists() {
-                fs::copy(&path, &dest)?;
-            }
+    copy_subdir_if_missing(old_path, new_path, "images")?;
+    copy_subdir_if_missing(old_path, new_path, "app-icons")?;
+    Ok(())
+}
+
+fn copy_subdir_if_missing(old_root: &Path, new_root: &Path, sub: &str) -> CoreResult<()> {
+    let old_dir = old_root.join(sub);
+    if !old_dir.is_dir() {
+        return Ok(());
+    }
+    let new_dir = new_root.join(sub);
+    fs::create_dir_all(&new_dir)?;
+    for entry in fs::read_dir(&old_dir)?.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        let dest = new_dir.join(name);
+        if !dest.exists() {
+            fs::copy(&path, &dest)?;
         }
     }
     Ok(())
