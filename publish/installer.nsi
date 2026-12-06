@@ -2,13 +2,13 @@
 ;
 ; 由 GitHub Actions 将本脚本与 ClipVertex.exe / README.md / LICENSE 放在
 ; 同一目录后调用：
-;   makensis /DAPPVERSION=0.1.0 installer.nsi
+;   makensis /DAPPVERSION=0.2.0 installer.nsi
 ; 所有 /D 定义均有默认值，便于本地手工打包。
 
 Unicode true
 
 !ifndef APPVERSION
-  !define APPVERSION "0.1.0"
+  !define APPVERSION "0.2.0"
 !endif
 
 !define APPNAME     "ClipVertex"
