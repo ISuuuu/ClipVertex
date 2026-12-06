@@ -12,16 +12,20 @@
 //! - Installer and portable self-update executors.
 
 use std::cmp::Ordering;
+use std::collections::hash_map::RandomState;
+use std::collections::HashSet;
 use std::error::Error;
 use std::ffi::c_void;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::hash::{BuildHasher, Hasher};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::mem::size_of;
+use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -35,8 +39,9 @@ use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE,
     WINHTTP_FLAG_SECURE, WINHTTP_INTERNET_SCHEME_HTTP, WINHTTP_INTERNET_SCHEME_HTTPS,
     WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_REDIRECT_POLICY,
-    WINHTTP_OPTION_REDIRECT_POLICY_DEFAULT, WINHTTP_QUERY_CONTENT_LENGTH,
-    WINHTTP_QUERY_CONTENT_RANGE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_CONTENT_LENGTH,
+    WINHTTP_QUERY_CONTENT_RANGE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION,
+    WINHTTP_QUERY_STATUS_CODE,
 };
 use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING};
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
@@ -53,11 +58,29 @@ pub const DEFAULT_RETRY_DELAYS: [Duration; 5] = [
     Duration::from_secs(10),
 ];
 
+/// Maximum response body size accepted for metadata/checksum text endpoints (2 MiB).
+pub const MAX_HTTP_TEXT_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum update package download size (128 MiB).
+pub const MAX_UPDATE_PACKAGE_BYTES: u64 = 128 * 1024 * 1024;
+
 const READ_BUFFER_BYTES: usize = 64 * 1024;
 const PROGRESS_THROTTLE: Duration = Duration::from_millis(85);
 const DEFAULT_CONNECT_TIMEOUT_MS: u32 = 8_000;
 const DEFAULT_SEND_TIMEOUT_MS: u32 = 15_000;
 const DEFAULT_RECEIVE_TIMEOUT_MS: u32 = 15_000;
+const MAX_HTTP_REDIRECTS: usize = 5;
+const MAX_ZIP_ENTRIES: usize = 64;
+const MAX_ZIP_CENTRAL_DIR_BYTES: u64 = 1024 * 1024;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+/// URL security policy applied to updater HTTP requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateUrlPolicy {
+    /// Production: requires HTTPS and an official GitHub release host.
+    StrictGitHub,
+    /// Unit tests only: additionally permits plaintext HTTP on loopback hosts.
+    AllowLoopbackHttp,
+}
 
 /// Distribution format of the running application.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,6 +186,8 @@ pub struct DownloadOptions<'a> {
     pub connect_timeout_ms: u32,
     pub send_timeout_ms: u32,
     pub receive_timeout_ms: u32,
+    pub url_policy: UpdateUrlPolicy,
+    pub require_sha256: bool,
 }
 
 impl<'a> Default for DownloadOptions<'a> {
@@ -172,6 +197,8 @@ impl<'a> Default for DownloadOptions<'a> {
             connect_timeout_ms: DEFAULT_CONNECT_TIMEOUT_MS,
             send_timeout_ms: DEFAULT_SEND_TIMEOUT_MS,
             receive_timeout_ms: DEFAULT_RECEIVE_TIMEOUT_MS,
+            url_policy: UpdateUrlPolicy::StrictGitHub,
+            require_sha256: true,
         }
     }
 }
@@ -475,21 +502,88 @@ fn crack_url(url: &str) -> Result<ParsedUrl, UpdateError> {
     })
 }
 
+fn is_allowed_github_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    matches!(
+        h.as_str(),
+        "api.github.com"
+            | "github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+            | "github-releases.githubusercontent.com"
+    )
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    h == "127.0.0.1" || h == "localhost" || h == "[::1]" || h == "::1"
+}
+
+/// Validates an updater URL against `policy` (SEC-02).
+pub fn validate_update_url(url: &str, policy: UpdateUrlPolicy) -> Result<(), UpdateError> {
+    let parsed = crack_url(url)?;
+    match policy {
+        UpdateUrlPolicy::StrictGitHub => {
+            if !parsed.is_https {
+                return Err(UpdateError::new(format!("更新请求必须使用 HTTPS: {url}")));
+            }
+            if !is_allowed_github_host(&parsed.host) {
+                return Err(UpdateError::new(format!(
+                    "拒绝非 GitHub 官方域名的更新地址: {}",
+                    parsed.host
+                )));
+            }
+        }
+        UpdateUrlPolicy::AllowLoopbackHttp => {
+            if !parsed.is_https && !is_loopback_host(&parsed.host) {
+                return Err(UpdateError::new(format!(
+                    "非本地回环地址禁止使用明文 HTTP: {url}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Rejects path-traversal, directory-separator, drive-prefix, and control-char filenames (SEC-02).
+pub fn validate_safe_asset_name(file_name: &str) -> Result<&str, UpdateError> {
+    let trimmed = file_name.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains(['/', '\\', ':', '\0'])
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return Err(UpdateError::new(format!("非法的更新文件名: {file_name}")));
+    }
+    Ok(trimmed)
+}
+
+fn format_redirect_origin(parsed: &ParsedUrl) -> String {
+    let scheme = if parsed.is_https { "https" } else { "http" };
+    let is_default_port =
+        (parsed.is_https && parsed.port == 443) || (!parsed.is_https && parsed.port == 80);
+    if is_default_port {
+        format!("{scheme}://{}", parsed.host)
+    } else {
+        format!("{scheme}://{}:{}", parsed.host, parsed.port)
+    }
+}
+
 struct OpenedRequest {
     _session: HInternetGuard,
     _connect: HInternetGuard,
     request: HInternetGuard,
 }
 
-fn open_http_get_request(
-    url: &str,
+fn open_single_http_get_request(
+    parsed: &ParsedUrl,
     user_agent: &str,
     headers: &[&str],
     connect_timeout_ms: u32,
     send_timeout_ms: u32,
     receive_timeout_ms: u32,
 ) -> Result<OpenedRequest, UpdateError> {
-    let parsed = crack_url(url)?;
     let agent_w = to_wide_null(user_agent);
 
     let session_raw = unsafe {
@@ -540,14 +634,15 @@ fn open_http_get_request(
     let request = HInternetGuard::from_raw(request_raw)
         .ok_or_else(|| UpdateError::resumable("WinHttpOpenRequest 创建请求失败"))?;
 
-    // Follow redirects (allows HTTP->HTTP and HTTPS->HTTPS, blocks HTTPS->HTTP downgrade).
-    let redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_DEFAULT.to_ne_bytes();
+    // Never follow redirects automatically; validate every hop against UpdateUrlPolicy.
+    let redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes();
     unsafe {
-        let _ = WinHttpSetOption(
+        WinHttpSetOption(
             Some(request.as_raw().cast()),
             WINHTTP_OPTION_REDIRECT_POLICY,
             Some(&redirect_policy),
-        );
+        )
+        .map_err(|e| UpdateError::resumable(format!("设置 WinHTTP 重定向策略失败: {e}")))?;
     }
 
     for header in headers {
@@ -579,6 +674,45 @@ fn open_http_get_request(
         _connect: connect,
         request,
     })
+}
+
+fn open_http_get_request(
+    url: &str,
+    user_agent: &str,
+    headers: &[&str],
+    connect_timeout_ms: u32,
+    send_timeout_ms: u32,
+    receive_timeout_ms: u32,
+    policy: UpdateUrlPolicy,
+) -> Result<OpenedRequest, UpdateError> {
+    let mut current_url = url.to_string();
+    for _hop in 0..=MAX_HTTP_REDIRECTS {
+        validate_update_url(&current_url, policy)?;
+        let parsed = crack_url(&current_url)?;
+        let opened = open_single_http_get_request(
+            &parsed,
+            user_agent,
+            headers,
+            connect_timeout_ms,
+            send_timeout_ms,
+            receive_timeout_ms,
+        )?;
+        let status = query_status_code(&opened.request)?;
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            let location = query_header_string(&opened.request, WINHTTP_QUERY_LOCATION)
+                .ok_or_else(|| UpdateError::new("HTTP 重定向响应缺少 Location 头"))?;
+            let next_url = if location.starts_with('/') && !location.starts_with("//") {
+                format!("{}{}", format_redirect_origin(&parsed), location)
+            } else {
+                location
+            };
+            validate_update_url(&next_url, policy)?;
+            current_url = next_url;
+            continue;
+        }
+        return Ok(opened);
+    }
+    Err(UpdateError::new("更新请求重定向次数超过限制"))
 }
 
 fn query_status_code(request: &HInternetGuard) -> Result<u32, UpdateError> {
@@ -669,7 +803,12 @@ fn query_total_from_content_range(request: &HInternetGuard) -> Option<u64> {
     parse_content_range_total(&val)
 }
 
-fn http_get_text(url: &str, user_agent: &str, accept: Option<&str>) -> Result<String, UpdateError> {
+fn http_get_text(
+    url: &str,
+    user_agent: &str,
+    accept: Option<&str>,
+    policy: UpdateUrlPolicy,
+) -> Result<String, UpdateError> {
     let accept_header = accept.map(|a| format!("Accept: {a}"));
     let headers: Vec<&str> = accept_header.iter().map(String::as_str).collect();
 
@@ -680,6 +819,7 @@ fn http_get_text(url: &str, user_agent: &str, accept: Option<&str>) -> Result<St
         DEFAULT_CONNECT_TIMEOUT_MS,
         DEFAULT_SEND_TIMEOUT_MS,
         DEFAULT_RECEIVE_TIMEOUT_MS,
+        policy,
     )?;
 
     let status = query_status_code(&opened.request)?;
@@ -691,6 +831,14 @@ fn http_get_text(url: &str, user_agent: &str, accept: Option<&str>) -> Result<St
     }
     if !(200..300).contains(&status) {
         return Err(UpdateError::new(format!("HTTP 请求失败，状态码: {status}")));
+    }
+
+    if let Some(content_len) = query_content_length(&opened.request) {
+        if content_len > MAX_HTTP_TEXT_BYTES as u64 {
+            return Err(UpdateError::new(format!(
+                "响应正文过大 ({content_len} 字节)，超过上限 {MAX_HTTP_TEXT_BYTES} 字节"
+            )));
+        }
     }
 
     let mut body = Vec::new();
@@ -708,6 +856,15 @@ fn http_get_text(url: &str, user_agent: &str, accept: Option<&str>) -> Result<St
         }
         if bytes_read == 0 {
             break;
+        }
+        let next_len = body
+            .len()
+            .checked_add(bytes_read as usize)
+            .ok_or_else(|| UpdateError::new("响应正文长度溢出"))?;
+        if next_len > MAX_HTTP_TEXT_BYTES {
+            return Err(UpdateError::new(format!(
+                "响应正文超过最大限制 ({MAX_HTTP_TEXT_BYTES} 字节)"
+            )));
         }
         body.extend_from_slice(&buf[..bytes_read as usize]);
     }
@@ -738,23 +895,50 @@ struct GitHubAsset {
 }
 
 /// Checks GitHub Releases (`ISuuuu/ClipVertex`) for a version newer than
-/// `current_version`.
+/// `current_version` using [`UpdateUrlPolicy::StrictGitHub`].
 pub fn check_latest_release(
     current_version: &str,
     install_kind: InstallKind,
 ) -> Result<Option<UpdateReleaseInfo>, UpdateError> {
     let api_url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
-    check_latest_release_from_url(&api_url, current_version, install_kind)
+    check_latest_release_with_policy(
+        &api_url,
+        current_version,
+        install_kind,
+        UpdateUrlPolicy::StrictGitHub,
+    )
 }
 
-/// Checks a specified GitHub-compatible Release API endpoint for a newer version.
+/// Checks a specified GitHub-compatible Release API endpoint for a newer version
+/// (loopback HTTP allowed for mock server tests).
 pub fn check_latest_release_from_url(
     api_url: &str,
     current_version: &str,
     install_kind: InstallKind,
 ) -> Result<Option<UpdateReleaseInfo>, UpdateError> {
+    check_latest_release_with_policy(
+        api_url,
+        current_version,
+        install_kind,
+        UpdateUrlPolicy::AllowLoopbackHttp,
+    )
+}
+
+/// Checks a release API endpoint under an explicit [`UpdateUrlPolicy`].
+pub fn check_latest_release_with_policy(
+    api_url: &str,
+    current_version: &str,
+    install_kind: InstallKind,
+    policy: UpdateUrlPolicy,
+) -> Result<Option<UpdateReleaseInfo>, UpdateError> {
+    validate_update_url(api_url, policy)?;
     let user_agent = format!("ClipVertex/{current_version}");
-    let json_text = http_get_text(api_url, &user_agent, Some("application/vnd.github+json"))?;
+    let json_text = http_get_text(
+        api_url,
+        &user_agent,
+        Some("application/vnd.github+json"),
+        policy,
+    )?;
     let release: GitHubRelease = serde_json::from_str(&json_text)
         .map_err(|e| UpdateError::new(format!("解析更新元数据 JSON 失败: {e}")))?;
 
@@ -777,19 +961,32 @@ pub fn check_latest_release_from_url(
                 release.tag_name
             ))
         })?;
+    let safe_asset_name = validate_safe_asset_name(&matched_asset.name)?.to_string();
+
+    validate_update_url(&release.html_url, policy)?;
+    if policy == UpdateUrlPolicy::StrictGitHub {
+        let html_parsed = crack_url(&release.html_url)?;
+        if !html_parsed.host.eq_ignore_ascii_case("github.com") {
+            return Err(UpdateError::new(format!(
+                "拒绝非 github.com 域名发布页地址: {}",
+                release.html_url
+            )));
+        }
+    }
+    validate_update_url(&matched_asset.browser_download_url, policy)?;
 
     let sha_asset = release
         .assets
         .iter()
-        .find(|asset| asset.name.eq_ignore_ascii_case("SHA256SUMS.txt"));
-
-    let expected_sha256 = match sha_asset {
-        Some(asset) => {
-            let sums_text = http_get_text(&asset.browser_download_url, &user_agent, None)?;
-            parse_sha256sums(&sums_text, &matched_asset.name)
-        }
-        None => None,
-    };
+        .find(|asset| asset.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
+        .ok_or_else(|| UpdateError::new("发布缺少 SHA256SUMS.txt 校验文件，已拒绝更新"))?;
+    validate_update_url(&sha_asset.browser_download_url, policy)?;
+    let sums_text = http_get_text(&sha_asset.browser_download_url, &user_agent, None, policy)?;
+    let expected_sha256 = parse_sha256sums(&sums_text, &safe_asset_name).ok_or_else(|| {
+        UpdateError::new(format!(
+            "SHA256SUMS.txt 中未找到 {safe_asset_name} 的有效摘要"
+        ))
+    })?;
 
     let normalized_version = release
         .tag_name
@@ -802,10 +999,10 @@ pub fn check_latest_release_from_url(
         tag_name: release.tag_name,
         html_url: release.html_url,
         notes: release.body.unwrap_or_default(),
-        asset_name: matched_asset.name.clone(),
+        asset_name: safe_asset_name,
         download_url: matched_asset.browser_download_url.clone(),
         asset_size: matched_asset.size,
-        expected_sha256,
+        expected_sha256: Some(expected_sha256),
         install_kind,
     }))
 }
@@ -860,21 +1057,43 @@ pub fn download_update_resumable_with_options(
     options: &DownloadOptions<'_>,
     mut on_event: impl FnMut(DownloadEvent),
 ) -> Result<PathBuf, UpdateError> {
+    let safe_file_name = validate_safe_asset_name(file_name)?;
+    validate_update_url(url, options.url_policy)?;
+
+    let normalized_expected = expected_sha256.map(str::trim).filter(|s| !s.is_empty());
+    if options.require_sha256 {
+        let Some(expected) = normalized_expected else {
+            return Err(UpdateError::new(
+                "缺少预期 SHA-256 摘要，已拒绝下载并禁用未校验缓存文件",
+            ));
+        };
+        if !is_valid_sha256_hex(expected) {
+            return Err(UpdateError::new(format!(
+                "无效的预期 SHA-256 摘要格式: {expected}"
+            )));
+        }
+    }
+
     fs::create_dir_all(dest_dir).map_err(|e| UpdateError::new(format!("创建下载目录失败: {e}")))?;
 
-    let final_path = dest_dir.join(file_name);
-    let part_path = dest_dir.join(format!("{file_name}.part"));
+    let final_path = dest_dir.join(safe_file_name);
+    let part_path = dest_dir.join(format!("{safe_file_name}.part"));
 
-    // Fast path: complete file already exists and matches expected digest (if any).
+    // Fast path: complete file already exists and matches expected digest.
     if final_path.is_file() {
-        match expected_sha256 {
+        match normalized_expected {
             Some(expected) => match verify_file_sha256(&final_path, expected) {
                 Ok(true) => return Ok(final_path),
                 Ok(false) | Err(_) => {
                     let _ = fs::remove_file(&final_path);
                 }
             },
-            None => return Ok(final_path),
+            None => {
+                if !options.require_sha256 {
+                    return Ok(final_path);
+                }
+                let _ = fs::remove_file(&final_path);
+            }
         }
     }
 
@@ -896,7 +1115,7 @@ pub fn download_update_resumable_with_options(
             url,
             &part_path,
             offset,
-            expected_sha256,
+            normalized_expected,
             cancel,
             options,
             &mut on_event,
@@ -947,7 +1166,7 @@ pub fn download_update_resumable_with_options(
 
     on_event(DownloadEvent::Verifying);
 
-    if let Some(expected) = expected_sha256 {
+    if let Some(expected) = normalized_expected {
         match verify_file_sha256(&part_path, expected) {
             Ok(true) => {}
             Ok(false) => {
@@ -960,6 +1179,8 @@ pub fn download_update_resumable_with_options(
                 return Err(UpdateError::resumable(format!("SHA-256 校验失败: {e}")));
             }
         }
+    } else if options.require_sha256 {
+        return Err(UpdateError::new("缺少预期 SHA-256 摘要，已拒绝安装更新"));
     }
 
     replace_file_atomic(&part_path, &final_path)
@@ -977,6 +1198,13 @@ fn run_download_attempt(
     options: &DownloadOptions<'_>,
     on_event: &mut impl FnMut(DownloadEvent),
 ) -> AttemptOutcome {
+    if offset > MAX_UPDATE_PACKAGE_BYTES {
+        let _ = fs::remove_file(part_path);
+        return AttemptOutcome::Fatal(UpdateError::new(format!(
+            "本地分片文件体积 ({offset} 字节) 超过上限 {MAX_UPDATE_PACKAGE_BYTES} 字节"
+        )));
+    }
+
     let range_header = (offset > 0).then(|| format!("Range: bytes={offset}-"));
     let mut headers = Vec::new();
     if let Some(ref rh) = range_header {
@@ -990,9 +1218,13 @@ fn run_download_attempt(
         options.connect_timeout_ms,
         options.send_timeout_ms,
         options.receive_timeout_ms,
+        options.url_policy,
     ) {
         Ok(req) => req,
         Err(err) => {
+            if !err.can_resume {
+                return AttemptOutcome::Fatal(err);
+            }
             return AttemptOutcome::TransientFailure {
                 message: err.message,
                 downloaded: offset,
@@ -1036,6 +1268,11 @@ fn run_download_attempt(
         let content_len = query_content_length(&opened.request);
         let total = query_total_from_content_range(&opened.request)
             .or_else(|| content_len.and_then(|cl| offset.checked_add(cl)));
+        if total.is_some_and(|t| t > MAX_UPDATE_PACKAGE_BYTES) {
+            return AttemptOutcome::Fatal(UpdateError::new(format!(
+                "更新包大小超过最大限制 ({MAX_UPDATE_PACKAGE_BYTES} 字节)"
+            )));
+        }
         let file = match OpenOptions::new().create(true).append(true).open(part_path) {
             Ok(f) => f,
             Err(e) => {
@@ -1047,6 +1284,11 @@ fn run_download_attempt(
         (file, offset, total)
     } else if status == 200 {
         let total = query_content_length(&opened.request);
+        if total.is_some_and(|t| t > MAX_UPDATE_PACKAGE_BYTES) {
+            return AttemptOutcome::Fatal(UpdateError::new(format!(
+                "更新包大小超过最大限制 ({MAX_UPDATE_PACKAGE_BYTES} 字节)"
+            )));
+        }
         let file = match OpenOptions::new()
             .create(true)
             .write(true)
@@ -1133,6 +1375,12 @@ fn run_download_attempt(
         }
 
         let n = bytes_read as usize;
+        if downloaded.saturating_add(n as u64) > MAX_UPDATE_PACKAGE_BYTES {
+            let _ = file.flush();
+            return AttemptOutcome::Fatal(UpdateError::new(format!(
+                "下载更新包体积超过最大限制 ({MAX_UPDATE_PACKAGE_BYTES} 字节)"
+            )));
+        }
         if let Err(e) = file.write_all(&buf[..n]) {
             let _ = file.flush();
             return AttemptOutcome::Fatal(UpdateError::resumable(format!(
@@ -1199,6 +1447,210 @@ fn replace_file_atomic(src: &Path, dst: &Path) -> Result<(), String> {
 // Install executors
 // ---------------------------------------------------------------------------
 
+/// Returns the per-user private update root directory (`%LOCALAPPDATA%\ClipVertex\Update`),
+/// falling back to a subfolder under `%TEMP%` only if `LOCALAPPDATA` is unavailable.
+pub fn private_update_root() -> PathBuf {
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        PathBuf::from(local_app_data)
+            .join("ClipVertex")
+            .join("Update")
+    } else {
+        std::env::temp_dir().join("ClipVertex-update")
+    }
+}
+
+fn random_hex_token() -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+
+    let mut hasher = Sha256::new();
+    for salt in 0..4u64 {
+        let mut s = RandomState::new().build_hasher();
+        s.write_u64(salt);
+        s.write_u64(seq);
+        s.write_u128(nanos);
+        s.write_u32(pid);
+        hasher.update(s.finish().to_le_bytes());
+    }
+    let digest = hasher.finalize();
+    hex::encode(&digest[..16])
+}
+
+fn system32_binary(rel_from_system32: &str) -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32").join(rel_from_system32)
+}
+
+/// Validates a single ZIP entry name against Zip Slip and invalid Windows path patterns (SEC-03).
+pub fn validate_zip_entry_name(entry_name: &str) -> Result<(), String> {
+    if entry_name.is_empty()
+        || entry_name.contains(['\0', ':'])
+        || entry_name.chars().any(|c| c.is_control())
+    {
+        return Err(format!("ZIP 条目包含非法字符: {entry_name}"));
+    }
+    let trimmed = entry_name.trim();
+    if trimmed.is_empty() {
+        return Err(format!("ZIP 条目包含非法字符: {entry_name}"));
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return Err(format!("ZIP 条目禁止绝对路径: {entry_name}"));
+    }
+    for seg in trimmed.split(['/', '\\']) {
+        if seg == ".." {
+            return Err(format!("ZIP 条目包含路径穿越 '..': {entry_name}"));
+        }
+    }
+    Ok(())
+}
+
+fn read_u16_le(buf: &[u8], offset: usize) -> Result<u16, String> {
+    let bytes: [u8; 2] = buf
+        .get(offset..offset + 2)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| "ZIP 文件结构截断".to_string())?;
+    Ok(u16::from_le_bytes(bytes))
+}
+
+fn read_u32_le(buf: &[u8], offset: usize) -> Result<u32, String> {
+    let bytes: [u8; 4] = buf
+        .get(offset..offset + 4)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| "ZIP 文件结构截断".to_string())?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
+/// Inspects a ZIP archive's Central Directory in pure Rust before extraction to
+/// prevent Zip Slip, symlinks, duplicate entries, and archive bombs (SEC-03).
+pub fn validate_zip_archive_entries(zip_path: &Path) -> Result<(), String> {
+    let mut file = File::open(zip_path).map_err(|e| format!("打开更新压缩包失败: {e}"))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("读取压缩包大小失败: {e}"))?
+        .len();
+    if file_len < 22 {
+        return Err("ZIP 文件过小，缺少 End of Central Directory".to_string());
+    }
+
+    let tail_len = file_len.min(22 + 65_535) as usize;
+    let tail_start = file_len - tail_len as u64;
+    file.seek(SeekFrom::Start(tail_start))
+        .map_err(|e| format!("定位 ZIP EOCD 失败: {e}"))?;
+    let mut tail = vec![0u8; tail_len];
+    file.read_exact(&mut tail)
+        .map_err(|e| format!("读取 ZIP EOCD 失败: {e}"))?;
+
+    let mut eocd_pos = None;
+    for pos in (0..=tail_len - 22).rev() {
+        if tail[pos..pos + 4] == [0x50, 0x4b, 0x05, 0x06] {
+            let comment_len = read_u16_le(&tail, pos + 20)? as usize;
+            if pos + 22 + comment_len == tail_len {
+                eocd_pos = Some(pos);
+                break;
+            }
+        }
+    }
+    let pos = eocd_pos.ok_or_else(|| "无效的 ZIP 文件：未找到 EOCD 记录".to_string())?;
+
+    let disk_num = read_u16_le(&tail, pos + 4)?;
+    let cd_disk = read_u16_le(&tail, pos + 6)?;
+    let entries_on_disk = read_u16_le(&tail, pos + 8)?;
+    let total_entries = read_u16_le(&tail, pos + 10)?;
+    let cd_size = read_u32_le(&tail, pos + 12)?;
+    let cd_offset = read_u32_le(&tail, pos + 16)?;
+
+    if disk_num != 0
+        || cd_disk != 0
+        || entries_on_disk != total_entries
+        || cd_size == u32::MAX
+        || cd_offset == u32::MAX
+    {
+        return Err("不支持分卷或 Zip64 格式的更新压缩包".to_string());
+    }
+    if total_entries == 0 || (total_entries as usize) > MAX_ZIP_ENTRIES {
+        return Err(format!(
+            "ZIP 条目数量异常 ({total_entries})，允许范围 1..={MAX_ZIP_ENTRIES}"
+        ));
+    }
+    if (cd_size as u64) > MAX_ZIP_CENTRAL_DIR_BYTES {
+        return Err("ZIP Central Directory 体积超出限制".to_string());
+    }
+    let cd_end = (cd_offset as u64)
+        .checked_add(cd_size as u64)
+        .ok_or_else(|| "ZIP Central Directory 偏移溢出".to_string())?;
+    if cd_end > tail_start + pos as u64 {
+        return Err("ZIP Central Directory 越出文件边界".to_string());
+    }
+
+    file.seek(SeekFrom::Start(cd_offset as u64))
+        .map_err(|e| format!("定位 ZIP Central Directory 失败: {e}"))?;
+    let mut cd_buf = vec![0u8; cd_size as usize];
+    file.read_exact(&mut cd_buf)
+        .map_err(|e| format!("读取 ZIP Central Directory 失败: {e}"))?;
+
+    let mut cursor = 0usize;
+    let mut seen_names = HashSet::new();
+    let mut has_file_entry = false;
+
+    for _ in 0..total_entries {
+        if cursor + 46 > cd_buf.len() {
+            return Err("ZIP Central Directory 条目头截断".to_string());
+        }
+        if cd_buf[cursor..cursor + 4] != [0x50, 0x4b, 0x01, 0x02] {
+            return Err("无效的 ZIP Central Directory 条目签名".to_string());
+        }
+        let version_made_by = read_u16_le(&cd_buf, cursor + 4)?;
+        let name_len = read_u16_le(&cd_buf, cursor + 28)? as usize;
+        let extra_len = read_u16_le(&cd_buf, cursor + 30)? as usize;
+        let comment_len = read_u16_le(&cd_buf, cursor + 32)? as usize;
+        let external_attr = read_u32_le(&cd_buf, cursor + 38)?;
+
+        // Reject Unix symlinks recorded in Central Directory.
+        if (version_made_by >> 8) == 3 && ((external_attr >> 16) & 0o170000) == 0o120000 {
+            return Err("ZIP 包含禁止的符号链接条目".to_string());
+        }
+
+        let entry_end = cursor + 46 + name_len + extra_len + comment_len;
+        if entry_end > cd_buf.len() {
+            return Err("ZIP Central Directory 条目数据越界".to_string());
+        }
+        let name_bytes = &cd_buf[cursor + 46..cursor + 46 + name_len];
+        let name = std::str::from_utf8(name_bytes)
+            .map_err(|_| "ZIP 条目名称不是有效 UTF-8".to_string())?;
+        validate_zip_entry_name(name)?;
+
+        let is_dir = name.ends_with('/') || name.ends_with('\\');
+        let normalized = name
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        if normalized.is_empty() {
+            return Err(format!("ZIP 条目路径无效: {name}"));
+        }
+        if !seen_names.insert(normalized) {
+            return Err(format!("ZIP 包含重复条目: {name}"));
+        }
+        if !is_dir {
+            has_file_entry = true;
+        }
+        cursor = entry_end;
+    }
+
+    if !has_file_entry {
+        return Err("ZIP 压缩包中不包含有效文件条目".to_string());
+    }
+
+    Ok(())
+}
+
 /// Launches the downloaded NSIS installer executable.
 pub fn launch_installer_update(installer_path: &Path) -> Result<(), String> {
     if !installer_path.is_file() {
@@ -1228,27 +1680,31 @@ pub fn launch_portable_self_update(
         .ok_or_else(|| "无法确定当前程序所在目录".to_string())?;
     verify_dir_writable(target_dir, current_pid)?;
 
-    let update_root = std::env::temp_dir().join("ClipVertex-update");
-    let extract_dir = update_root.join(format!("extract-{current_pid}"));
-    if extract_dir.exists() {
-        let _ = fs::remove_dir_all(&extract_dir);
-    }
+    let work_dir = private_update_root().join(format!("self-update-{}", random_hex_token()));
+    let extract_dir = work_dir.join("extract");
     fs::create_dir_all(&extract_dir).map_err(|e| format!("创建临时解压目录失败: {e}"))?;
 
     extract_zip_with_fallback(zip_path, &extract_dir)?;
 
     let new_exe = find_exe_in_dir(&extract_dir, "ClipVertex.exe")
         .ok_or_else(|| "更新包中未找到 ClipVertex.exe".to_string())?;
+    let canon_extract =
+        fs::canonicalize(&extract_dir).map_err(|e| format!("规范化解压目录失败: {e}"))?;
+    let canon_exe =
+        fs::canonicalize(&new_exe).map_err(|e| format!("规范化新版可执行文件失败: {e}"))?;
+    if !canon_exe.starts_with(&canon_extract) {
+        return Err("更新包可执行文件路径越出解压目录边界".to_string());
+    }
     let exe_meta =
         fs::metadata(&new_exe).map_err(|e| format!("读取新版可执行文件属性失败: {e}"))?;
     if exe_meta.len() == 0 {
         return Err("更新包中的 ClipVertex.exe 大小为 0".to_string());
     }
 
-    let script_path = update_root.join(format!("apply-update-{current_pid}.ps1"));
+    let script_path = work_dir.join("apply-update.ps1");
     write_self_update_script(&script_path)?;
 
-    Command::new("powershell.exe")
+    Command::new(system32_binary(r"WindowsPowerShell\v1.0\powershell.exe"))
         .arg("-NoProfile")
         .arg("-ExecutionPolicy")
         .arg("Bypass")
@@ -1293,7 +1749,9 @@ fn verify_dir_writable(dir: &Path, pid: u32) -> Result<(), String> {
 }
 
 fn extract_zip_with_fallback(zip_path: &Path, extract_dir: &Path) -> Result<(), String> {
-    let tar_ok = Command::new("tar.exe")
+    validate_zip_archive_entries(zip_path)?;
+
+    let tar_ok = Command::new(system32_binary("tar.exe"))
         .arg("-xf")
         .arg(zip_path)
         .arg("-C")
@@ -1306,7 +1764,7 @@ fn extract_zip_with_fallback(zip_path: &Path, extract_dir: &Path) -> Result<(), 
         return Ok(());
     }
 
-    let ps_out = Command::new("powershell.exe")
+    let ps_out = Command::new(system32_binary(r"WindowsPowerShell\v1.0\powershell.exe"))
         .arg("-NoProfile")
         .arg("-Command")
         .arg("Expand-Archive -LiteralPath $env:CLIPVERTEX_ZIP -DestinationPath $env:CLIPVERTEX_DEST -Force")
@@ -1324,21 +1782,33 @@ fn extract_zip_with_fallback(zip_path: &Path, extract_dir: &Path) -> Result<(), 
     Ok(())
 }
 
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
 fn find_exe_in_dir(dir: &Path, target_name: &str) -> Option<PathBuf> {
     let direct = dir.join(target_name);
-    if direct.is_file() {
-        return Some(direct);
+    if let Ok(meta) = fs::symlink_metadata(&direct) {
+        if !is_reparse_or_symlink(&meta) && meta.is_file() {
+            return Some(direct);
+        }
     }
     let entries = fs::read_dir(dir).ok()?;
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_file() {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_reparse_or_symlink(&meta) {
+            continue;
+        }
+        if meta.is_file() {
             if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                 if name.eq_ignore_ascii_case(target_name) {
                     return Some(path);
                 }
             }
-        } else if path.is_dir() {
+        } else if meta.is_dir() {
             if let Some(found) = find_exe_in_dir(&path, target_name) {
                 return Some(found);
             }
@@ -1347,7 +1817,8 @@ fn find_exe_in_dir(dir: &Path, target_name: &str) -> Option<PathBuf> {
     None
 }
 
-fn write_self_update_script(script_path: &Path) -> Result<(), String> {
+/// Writes the one-shot self-update PowerShell script without overwriting existing files (SEC-03).
+pub fn write_self_update_script(script_path: &Path) -> Result<(), String> {
     let script = r#"param(
     [int]$TargetPid,
     [string]$NewExe,
@@ -1394,9 +1865,15 @@ Start-Process -FilePath $CurrentExe -WorkingDirectory (Split-Path -Parent $Curre
 Remove-Item -LiteralPath $ExtractDir -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath $ZipPath -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath $SelfScript -Force -ErrorAction SilentlyContinue
+$WorkDir = Split-Path -Parent $SelfScript
+Remove-Item -LiteralPath $WorkDir -Force -ErrorAction SilentlyContinue
 "#;
 
-    let mut file = File::create(script_path).map_err(|e| format!("写入自更新脚本失败: {e}"))?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(script_path)
+        .map_err(|e| format!("写入自更新脚本失败: {e}"))?;
     file.write_all(script.as_bytes())
         .map_err(|e| format!("写入自更新脚本内容失败: {e}"))?;
     Ok(())

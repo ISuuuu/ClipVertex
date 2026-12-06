@@ -158,6 +158,10 @@ impl ClipboardFlow {
                 (item_type, text, None, sha256, char_count)
             }
             ClipboardPayload::Image { png, sha256, .. } => {
+                // S-05 / SEC-01: 未知或提权来源截图严禁提前明文落盘（防止图片在 worker 丢弃前写入 images/）
+                if from_private_source {
+                    return None;
+                }
                 let (relative, full) = self.persist_png(&png, &sha256)?;
                 (
                     ItemType::Image,
@@ -309,5 +313,47 @@ mod tests {
         assert!(!capture_allowed(true, clean, false, false));
         assert!(!capture_allowed(false, clean, true, false));
         assert!(!capture_allowed(false, clean, false, true));
+    }
+
+    #[test]
+    fn private_source_image_is_dropped_without_writing_png_to_disk() {
+        let unique = format!(
+            "clipvertex_sec01_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let image_root = std::env::temp_dir().join(unique);
+        let mut flow = ClipboardFlow::new();
+        flow.set_image_root(&image_root);
+
+        let sha = "ab".repeat(32);
+        let capture = ClipboardCapture {
+            payload: ClipboardPayload::Image {
+                width: 1,
+                height: 1,
+                png: vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A],
+                sha256: sha.clone(),
+            },
+            source_app: "Unknown".to_string(),
+            source_process: "Unknown".to_string(),
+            source_exe_path: String::new(),
+            source_process_known: false,
+            force_mask: true,
+        };
+
+        assert!(flow.build_payload(capture).is_none());
+        let file_count = if image_root.exists() {
+            std::fs::read_dir(&image_root)
+                .expect("read image_root")
+                .count()
+        } else {
+            0
+        };
+        assert_eq!(file_count, 0);
+
+        let _ = std::fs::remove_dir_all(&image_root);
     }
 }

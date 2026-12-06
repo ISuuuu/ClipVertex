@@ -1305,6 +1305,20 @@ impl HostState {
         let Some(rel) = self.update.release.clone() else {
             return;
         };
+        let Some(expected_sha256) = rel
+            .expected_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            self.update.phase = UpdateUiPhase::Failed;
+            self.update.can_resume = false;
+            self.update.status_message =
+                domain::i18n::tr(&self.lang, "UpdateErrChecksum").to_string();
+            self.invalidate();
+            return;
+        };
         let safe_tag: String = rel
             .tag_name
             .chars()
@@ -1316,9 +1330,12 @@ impl HostState {
                 }
             })
             .collect();
-        let dest_dir = std::env::temp_dir()
-            .join("ClipVertex-update")
-            .join(safe_tag);
+        let safe_tag = if safe_tag.is_empty() || safe_tag == "." || safe_tag == ".." {
+            "release".to_string()
+        } else {
+            safe_tag
+        };
+        let dest_dir = win::updater::private_update_root().join(safe_tag);
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.update.cancel_flag = Some(cancel.clone());
         self.update.download_in_flight = true;
@@ -1352,7 +1369,7 @@ impl HostState {
                 &rel.download_url,
                 &dest_dir,
                 &rel.asset_name,
-                rel.expected_sha256.as_deref(),
+                Some(expected_sha256.as_str()),
                 &cancel,
                 |ev| {
                     crate::host::state::UpdateRuntimeState::push_event(

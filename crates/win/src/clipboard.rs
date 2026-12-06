@@ -31,17 +31,20 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
-    GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
+    GetClipboardOwner, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
     RegisterClipboardFormatW, RemoveClipboardFormatListener, SetClipboardData,
 };
 use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::UI::Shell::{DragQueryFileW, DROPFILES, HDROP};
 
 use crate::com::{ComGuard, HGlobalGuard};
-use crate::window_fx::get_foreground_app_info;
+use crate::window_fx::{get_foreground_app_info, get_window_app_info};
 
 /// Maximum width/height accepted from a clipboard DIB.
 pub const MAX_DIB_DIMENSION: i32 = 16_384;
+
+/// Maximum UTF-16 byte size accepted when reading `CF_UNICODETEXT` (8 MiB).
+pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 8 * 1024 * 1024;
 
 /// `BI_RGB` compression tag.
 const BI_RGB: u32 = 0;
@@ -457,12 +460,17 @@ pub fn clear_system_clipboard() -> bool {
 // Text
 // ---------------------------------------------------------------------------
 
+/// Pure bounds check for `CF_UNICODETEXT` HGLOBAL byte size (SEC-09).
+pub fn is_valid_clipboard_text_byte_len(byte_len: usize) -> bool {
+    (2..=MAX_CLIPBOARD_TEXT_BYTES).contains(&byte_len)
+}
+
 /// Reads `CF_UNICODETEXT`. The clipboard must already be open.
 unsafe fn read_unicode_text_locked() -> Option<String> {
     let handle = GetClipboardData(CF_UNICODETEXT.0 as u32).ok()?;
     let hmem = HGLOBAL(handle.0);
     let size = windows::Win32::System::Memory::GlobalSize(hmem);
-    if size < 2 {
+    if !is_valid_clipboard_text_byte_len(size) {
         return None;
     }
     let ptr = windows::Win32::System::Memory::GlobalLock(hmem) as *const u16;
@@ -1087,21 +1095,27 @@ pub fn set_clipboard_image_bytes(bytes: &[u8]) -> Option<(i32, i32)> {
 
 const PASSWORD_MANAGERS: &[&str] = &[
     "1password",
+    "1password-browser",
     "bitwarden",
     "keepass",
+    "keepass2",
     "keepassxc",
     "lastpass",
     "dashlane",
     "enpass",
     "roboform",
     "nordpass",
+    "protonpass",
     "proton pass",
 ];
 
 /// Matches a process name against the built-in password-manager list and the
 /// user configured blacklist (`AppSettings::custom_privacy_blacklist`).
 pub fn is_process_blacklisted(process_name: &str, settings: &AppSettings) -> bool {
-    let lower = process_name.trim().to_ascii_lowercase();
+    let mut lower = process_name.trim().to_ascii_lowercase();
+    if let Some(stripped) = lower.strip_suffix(".exe") {
+        lower = stripped.to_string();
+    }
     if lower.is_empty() {
         return false;
     }
@@ -1121,6 +1135,17 @@ pub fn is_process_blacklisted(process_name: &str, settings: &AppSettings) -> boo
         }
     }
     false
+}
+
+/// Pure gate deciding whether clipboard capture must be blocked given
+/// foreground and clipboard-owner blacklist results (SEC-07).
+pub fn should_block_capture_by_processes(fg_blacklisted: bool, owner_blacklisted: bool) -> bool {
+    fg_blacklisted || owner_blacklisted
+}
+
+/// Pure helper combining foreground and clipboard-owner process-known flags (SEC-07).
+pub fn effective_process_known(fg_known: bool, owner_known: Option<bool>) -> bool {
+    fg_known && owner_known.unwrap_or(true)
 }
 
 /// Normalises vertical-tab line breaks (`\u{000B}`) emitted by rich editors
@@ -1190,7 +1215,21 @@ pub fn capture_clipboard(
     }
 
     let source = get_foreground_app_info();
-    if is_process_blacklisted(&source.process_name, settings) {
+    let fg_blacklisted = is_process_blacklisted(&source.process_name, settings);
+    if should_block_capture_by_processes(fg_blacklisted, false) {
+        return None;
+    }
+
+    let owner_hwnd = unsafe { GetClipboardOwner().unwrap_or_default() };
+    let owner_info = if !owner_hwnd.0.is_null() {
+        Some(get_window_app_info(owner_hwnd))
+    } else {
+        None
+    };
+    let owner_blacklisted = owner_info
+        .as_ref()
+        .is_some_and(|owner| is_process_blacklisted(&owner.process_name, settings));
+    if should_block_capture_by_processes(fg_blacklisted, owner_blacklisted) {
         return None;
     }
 
@@ -1228,7 +1267,10 @@ pub fn capture_clipboard(
         return None;
     }
 
-    let process_known = source.process_known;
+    let process_known = effective_process_known(
+        source.process_known,
+        owner_info.as_ref().map(|owner| owner.process_known),
+    );
     Some(ClipboardCapture {
         payload,
         source_app: source.title,
@@ -1564,5 +1606,65 @@ mod tests {
         assert_eq!(wide[wide.len() - 1], 0);
         assert_eq!(wide[wide.len() - 2], 0);
         assert!(bytes.len() > size_of::<DROPFILES>());
+    }
+
+    #[test]
+    fn blacklist_matches_expanded_password_managers_and_strips_exe() {
+        let mut settings = AppSettings {
+            ignore_password_managers: true,
+            custom_privacy_blacklist: "MyVault.exe, secret-cli".to_string(),
+            ..Default::default()
+        };
+
+        for name in [
+            "1password",
+            "1Password-Browser.exe",
+            "keepass2",
+            "KeePass2.exe",
+            "protonpass",
+            "ProtonPass.exe",
+            "Proton Pass",
+            "MyVault.exe",
+            "myvault",
+            "secret-cli.exe",
+        ] {
+            assert!(
+                is_process_blacklisted(name, &settings),
+                "expected {name} to be blacklisted"
+            );
+        }
+
+        assert!(!is_process_blacklisted("notepad.exe", &settings));
+        assert!(!is_process_blacklisted("   ", &settings));
+
+        settings.ignore_password_managers = false;
+        assert!(!is_process_blacklisted("protonpass", &settings));
+        assert!(is_process_blacklisted("myvault", &settings));
+    }
+
+    #[test]
+    fn dual_process_gate_and_effective_known_matrix() {
+        assert!(!should_block_capture_by_processes(false, false));
+        assert!(should_block_capture_by_processes(true, false));
+        assert!(should_block_capture_by_processes(false, true));
+        assert!(should_block_capture_by_processes(true, true));
+
+        assert!(effective_process_known(true, None));
+        assert!(effective_process_known(true, Some(true)));
+        assert!(!effective_process_known(true, Some(false)));
+        assert!(!effective_process_known(false, None));
+        assert!(!effective_process_known(false, Some(true)));
+        assert!(!effective_process_known(false, Some(false)));
+    }
+
+    #[test]
+    fn clipboard_text_byte_limit_bounds() {
+        assert!(!is_valid_clipboard_text_byte_len(0));
+        assert!(!is_valid_clipboard_text_byte_len(1));
+        assert!(is_valid_clipboard_text_byte_len(2));
+        assert!(is_valid_clipboard_text_byte_len(MAX_CLIPBOARD_TEXT_BYTES));
+        assert!(!is_valid_clipboard_text_byte_len(
+            MAX_CLIPBOARD_TEXT_BYTES + 2
+        ));
     }
 }
