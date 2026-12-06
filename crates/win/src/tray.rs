@@ -77,8 +77,12 @@ pub struct SingleInstanceGuard {
 impl SingleInstanceGuard {
     pub fn try_acquire() -> Option<Self> {
         unsafe {
-            let handle =
-                CreateMutexW(None, true, w!("ClipVertex_SingleInstance_Mutex_98765")).ok()?;
+            let handle = CreateMutexW(
+                None,
+                true,
+                w!("Local\\ClipVertex_SingleInstance_Mutex_98765"),
+            )
+            .ok()?;
             if GetLastError().0 == ERROR_ALREADY_EXISTS {
                 let _ = CloseHandle(handle);
                 return None;

@@ -325,11 +325,10 @@ fn resolve_uwp_child_exe(foreground: HWND, host_pid: u32) -> Option<String> {
     process_image_path(child_pid)
 }
 
-/// Title + process name of the foreground window.
-pub fn get_foreground_app_info() -> ForegroundAppInfo {
+/// Title + process name of a specific window handle.
+pub fn get_window_app_info(hwnd: HWND) -> ForegroundAppInfo {
     unsafe {
-        let foreground = GetForegroundWindow();
-        if foreground.0.is_null() {
+        if hwnd.0.is_null() {
             return ForegroundAppInfo {
                 title: "Unknown".to_string(),
                 process_name: "Unknown".to_string(),
@@ -339,13 +338,13 @@ pub fn get_foreground_app_info() -> ForegroundAppInfo {
         }
 
         let mut pid = 0u32;
-        GetWindowThreadProcessId(foreground, Some(&mut pid));
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
         let mut exe_path = process_image_path(pid).unwrap_or_default();
         if exe_stem(&exe_path)
             .as_deref()
             .is_some_and(|s| s.eq_ignore_ascii_case("ApplicationFrameHost"))
         {
-            if let Some(real_exe) = resolve_uwp_child_exe(foreground, pid) {
+            if let Some(real_exe) = resolve_uwp_child_exe(hwnd, pid) {
                 exe_path = real_exe;
             }
         }
@@ -358,7 +357,7 @@ pub fn get_foreground_app_info() -> ForegroundAppInfo {
         let process_name = stem.unwrap_or_else(|| "Unknown".to_string());
 
         let mut title_buffer = [0u16; 256];
-        let title_len = GetWindowTextW(foreground, &mut title_buffer) as usize;
+        let title_len = GetWindowTextW(hwnd, &mut title_buffer) as usize;
         let title = if title_len > 0 {
             String::from_utf16_lossy(&title_buffer[..title_len])
         } else {
@@ -372,6 +371,12 @@ pub fn get_foreground_app_info() -> ForegroundAppInfo {
             process_known,
         }
     }
+}
+
+/// Title + process name of the foreground window.
+pub fn get_foreground_app_info() -> ForegroundAppInfo {
+    let foreground = unsafe { GetForegroundWindow() };
+    get_window_app_info(foreground)
 }
 
 /// Title + process name tuple kept for parity with the legacy host code.

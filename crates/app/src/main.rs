@@ -23,16 +23,38 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MB_OK,
 };
 
+const MAX_CRASH_LOG_BYTES: u64 = 1024 * 1024;
+const MAX_CRASH_ENTRY_BYTES: usize = 8192;
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 fn append_crash_log(path: &std::path::Path, entry: &str) {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.len() >= MAX_CRASH_LOG_BYTES {
+            let old_path = path.with_extension("log.old");
+            let _ = std::fs::remove_file(&old_path);
+            let _ = std::fs::rename(path, &old_path);
+        }
     }
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
         .unwrap_or_default();
+    let bounded_entry = truncate_utf8_bytes(entry, MAX_CRASH_ENTRY_BYTES);
     let line = format!(
-        "[ClipVertex v{} panic ts={stamp}]\n{entry}\n----\n",
+        "[ClipVertex v{} panic ts={stamp}]\n{bounded_entry}\n----\n",
         domain::APP_VERSION
     );
     let _ = std::fs::OpenOptions::new()
@@ -154,7 +176,7 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::append_crash_log;
+    use super::{append_crash_log, MAX_CRASH_ENTRY_BYTES, MAX_CRASH_LOG_BYTES};
 
     #[test]
     fn append_crash_log_creates_missing_parent_and_appends() {
@@ -175,6 +197,44 @@ mod tests {
         let content = std::fs::read_to_string(&log_path).expect("crash.log created");
         assert!(content.contains("first error"));
         assert!(content.contains("second error"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn append_crash_log_rotates_when_exceeding_1mib_and_truncates_entry() {
+        let unique = format!(
+            "clipvertex_crash_log_rotate_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let root = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&root).expect("create root");
+        let log_path = root.join("crash.log");
+        let old_path = root.join("crash.log.old");
+
+        // Pre-populate crash.log above 1 MiB.
+        let oversized = vec![b'x'; (MAX_CRASH_LOG_BYTES as usize) + 128];
+        std::fs::write(&log_path, &oversized).expect("write oversized log");
+
+        // Entry with multi-byte UTF-8 characters exceeding MAX_CRASH_ENTRY_BYTES.
+        let long_entry = "测".repeat(4000);
+        assert!(long_entry.len() > MAX_CRASH_ENTRY_BYTES);
+
+        append_crash_log(&log_path, &long_entry);
+
+        assert!(old_path.is_file(), "crash.log.old should be created");
+        assert_eq!(
+            std::fs::metadata(&old_path).unwrap().len(),
+            oversized.len() as u64
+        );
+
+        let rotated = std::fs::read_to_string(&log_path).expect("new crash.log readable UTF-8");
+        assert!(rotated.len() < 9000);
+        assert!(rotated.contains("测"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -11,7 +11,9 @@ use sha2::{Digest, Sha256};
 use win::updater::{
     check_latest_release_from_url, detect_install_kind, download_update_resumable_with_options,
     is_newer_version, launch_installer_update, launch_portable_self_update, parse_semver,
-    parse_sha256sums, verify_file_sha256, DownloadEvent, DownloadOptions, InstallKind,
+    parse_sha256sums, validate_safe_asset_name, validate_update_url, validate_zip_archive_entries,
+    validate_zip_entry_name, verify_file_sha256, write_self_update_script, DownloadEvent,
+    DownloadOptions, InstallKind, UpdateUrlPolicy,
 };
 
 struct TempDirGuard {
@@ -135,6 +137,8 @@ fn short_retry_options() -> DownloadOptions<'static> {
         connect_timeout_ms: 3_000,
         send_timeout_ms: 3_000,
         receive_timeout_ms: 3_000,
+        url_policy: UpdateUrlPolicy::AllowLoopbackHttp,
+        require_sha256: true,
     }
 }
 
@@ -530,13 +534,17 @@ fn winhttp_cancel_preserves_part_file_and_marks_cancelled() {
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_cb = Arc::clone(&cancel);
 
+    let no_sha_opts = DownloadOptions {
+        require_sha256: false,
+        ..short_retry_options()
+    };
     let err = download_update_resumable_with_options(
         &format!("{base_url}/large.exe"),
         dir.path(),
         "large.exe",
         None,
         &cancel,
-        &short_retry_options(),
+        &no_sha_opts,
         move |ev| {
             if matches!(ev, DownloadEvent::Progress(_)) {
                 cancel_cb.store(true, Ordering::Relaxed);
@@ -726,13 +734,17 @@ fn winhttp_reconnect_exhaustion_preserves_part_and_marks_resumable() {
     let dir = TempDirGuard::new("exhausted");
     let cancel = AtomicBool::new(false);
     let mut reconnect_attempts = Vec::new();
+    let no_sha_opts = DownloadOptions {
+        require_sha256: false,
+        ..short_retry_options()
+    };
     let err = download_update_resumable_with_options(
         &format!("{base_url}/drop.zip"),
         dir.path(),
         "drop.zip",
         None,
         &cancel,
-        &short_retry_options(),
+        &no_sha_opts,
         |ev| {
             if let DownloadEvent::Reconnecting { attempt, .. } = ev {
                 reconnect_attempts.push(attempt);
@@ -758,4 +770,393 @@ fn launch_executors_validate_missing_files() {
     let missing_zip = dir.path().join("nonexistent.zip");
     let fake_exe = dir.path().join("ClipVertex.exe");
     assert!(launch_portable_self_update(&missing_zip, &fake_exe, std::process::id()).is_err());
+}
+
+fn build_synthetic_zip(entries: &[(&str, bool)]) -> Vec<u8> {
+    let mut archive = Vec::new();
+    let mut central_dir = Vec::new();
+
+    for &(name, is_unix_symlink) in entries {
+        let name_bytes = name.as_bytes();
+        let local_offset = archive.len() as u32;
+
+        // Local file header (30 bytes + name)
+        archive.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        archive.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        archive.extend_from_slice(&0u16.to_le_bytes()); // flags
+        archive.extend_from_slice(&0u16.to_le_bytes()); // compression (stored)
+        archive.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        archive.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        archive.extend_from_slice(&0u32.to_le_bytes()); // crc32
+        archive.extend_from_slice(&0u32.to_le_bytes()); // compressed size
+        archive.extend_from_slice(&0u32.to_le_bytes()); // uncompressed size
+        archive.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        archive.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        archive.extend_from_slice(name_bytes);
+
+        // Central directory file header (46 bytes + name)
+        central_dir.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        let version_made_by: u16 = if is_unix_symlink { (3 << 8) | 20 } else { 20 };
+        central_dir.extend_from_slice(&version_made_by.to_le_bytes());
+        central_dir.extend_from_slice(&20u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u32.to_le_bytes());
+        central_dir.extend_from_slice(&0u32.to_le_bytes());
+        central_dir.extend_from_slice(&0u32.to_le_bytes());
+        central_dir.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes()); // disk number
+        central_dir.extend_from_slice(&0u16.to_le_bytes()); // internal attr
+        let external_attr: u32 = if is_unix_symlink { 0o120_777 << 16 } else { 0 };
+        central_dir.extend_from_slice(&external_attr.to_le_bytes());
+        central_dir.extend_from_slice(&local_offset.to_le_bytes());
+        central_dir.extend_from_slice(name_bytes);
+    }
+
+    let cd_offset = archive.len() as u32;
+    let cd_size = central_dir.len() as u32;
+    archive.extend_from_slice(&central_dir);
+
+    // End of central directory (22 bytes)
+    archive.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    archive.extend_from_slice(&0u16.to_le_bytes());
+    archive.extend_from_slice(&0u16.to_le_bytes());
+    archive.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    archive.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    archive.extend_from_slice(&cd_size.to_le_bytes());
+    archive.extend_from_slice(&cd_offset.to_le_bytes());
+    archive.extend_from_slice(&0u16.to_le_bytes());
+
+    archive
+}
+
+#[test]
+fn strict_policy_rejects_http_and_non_github_hosts() {
+    assert!(validate_update_url(
+        "https://api.github.com/repos/ISuuuu/ClipVertex/releases/latest",
+        UpdateUrlPolicy::StrictGitHub
+    )
+    .is_ok());
+    assert!(validate_update_url(
+        "https://github.com/ISuuuu/ClipVertex/releases/download/v0.2.0/app.zip",
+        UpdateUrlPolicy::StrictGitHub
+    )
+    .is_ok());
+    assert!(validate_update_url(
+        "https://objects.githubusercontent.com/github-production-release-asset-1/app.zip",
+        UpdateUrlPolicy::StrictGitHub
+    )
+    .is_ok());
+    assert!(validate_update_url(
+        "https://release-assets.githubusercontent.com/app.zip",
+        UpdateUrlPolicy::StrictGitHub
+    )
+    .is_ok());
+
+    // Plaintext HTTP and non-GitHub hosts must be rejected under StrictGitHub.
+    assert!(validate_update_url(
+        "http://api.github.com/repos/ISuuuu/ClipVertex/releases/latest",
+        UpdateUrlPolicy::StrictGitHub
+    )
+    .is_err());
+    assert!(validate_update_url(
+        "http://127.0.0.1:8080/releases/latest",
+        UpdateUrlPolicy::StrictGitHub
+    )
+    .is_err());
+    assert!(validate_update_url(
+        "https://evil.example.com/ClipVertex-setup.exe",
+        UpdateUrlPolicy::StrictGitHub
+    )
+    .is_err());
+    assert!(validate_update_url(
+        "https://github.com.attacker.tld/ClipVertex-setup.exe",
+        UpdateUrlPolicy::StrictGitHub
+    )
+    .is_err());
+
+    // Loopback policy allows loopback HTTP only, still rejects remote HTTP.
+    assert!(validate_update_url(
+        "http://127.0.0.1:8080/releases/latest",
+        UpdateUrlPolicy::AllowLoopbackHttp
+    )
+    .is_ok());
+    assert!(validate_update_url(
+        "http://evil.example.com/releases/latest",
+        UpdateUrlPolicy::AllowLoopbackHttp
+    )
+    .is_err());
+}
+
+#[test]
+fn rejects_path_traversal_asset_name() {
+    assert!(validate_safe_asset_name("ClipVertex-v0.2.0-setup-x86_64.exe").is_ok());
+    assert!(validate_safe_asset_name("../evil.exe").is_err());
+    assert!(validate_safe_asset_name("a/b.exe").is_err());
+    assert!(validate_safe_asset_name("a\\b.exe").is_err());
+    assert!(validate_safe_asset_name("C:evil.exe").is_err());
+    assert!(validate_safe_asset_name("").is_err());
+    assert!(validate_safe_asset_name(".").is_err());
+    assert!(validate_safe_asset_name("..").is_err());
+    assert!(validate_safe_asset_name("evil\0.exe").is_err());
+}
+
+#[test]
+fn check_release_fails_when_sha256sums_missing_or_entry_missing() {
+    // Case 1: SHA256SUMS.txt asset is missing from release.
+    {
+        let base_url_slot: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+        let base_url_for_handler = Arc::clone(&base_url_slot);
+        let (base_url, handle) = spawn_mock_server(1, move |mut stream, _, _| {
+            let base = base_url_for_handler.lock().unwrap().clone();
+            let json = format!(
+                r#"{{
+                    "tag_name": "v0.2.0",
+                    "html_url": "https://github.com/ISuuuu/ClipVertex/releases/tag/v0.2.0",
+                    "assets": [
+                        {{
+                            "name": "ClipVertex-v0.2.0-portable-x86_64.zip",
+                            "browser_download_url": "{base}/dl/portable.zip",
+                            "size": 100
+                        }}
+                    ]
+                }}"#
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                json.len(),
+                json
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+        *base_url_slot.lock().unwrap() = base_url.clone();
+
+        let err = check_latest_release_from_url(
+            &format!("{base_url}/releases/latest"),
+            "0.1.0",
+            InstallKind::Portable,
+        )
+        .expect_err("missing SHA256SUMS.txt must fail");
+        assert!(err.message.contains("SHA256SUMS.txt"));
+        handle.join().unwrap();
+    }
+
+    // Case 2: SHA256SUMS.txt exists, but has no digest for the matched asset.
+    {
+        let base_url_slot: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+        let base_url_for_handler = Arc::clone(&base_url_slot);
+        let (base_url, handle) = spawn_mock_server(2, move |mut stream, req, _| {
+            let path = parse_request_path(&req);
+            let base = base_url_for_handler.lock().unwrap().clone();
+            if path == "/releases/latest" {
+                let json = format!(
+                    r#"{{
+                        "tag_name": "v0.2.0",
+                        "html_url": "https://github.com/ISuuuu/ClipVertex/releases/tag/v0.2.0",
+                        "assets": [
+                            {{
+                                "name": "ClipVertex-v0.2.0-portable-x86_64.zip",
+                                "browser_download_url": "{base}/dl/portable.zip",
+                                "size": 100
+                            }},
+                            {{
+                                "name": "SHA256SUMS.txt",
+                                "browser_download_url": "{base}/dl/SHA256SUMS.txt",
+                                "size": 90
+                            }}
+                        ]
+                    }}"#
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    json.len(),
+                    json
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            } else {
+                let sums = format!("{}  other-file.zip\n", "aa".repeat(32));
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sums.len(),
+                    sums
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        *base_url_slot.lock().unwrap() = base_url.clone();
+
+        let err = check_latest_release_from_url(
+            &format!("{base_url}/releases/latest"),
+            "0.1.0",
+            InstallKind::Portable,
+        )
+        .expect_err("missing entry in SHA256SUMS.txt must fail");
+        assert!(err.message.contains("SHA256SUMS.txt"));
+        handle.join().unwrap();
+    }
+}
+
+#[test]
+fn download_rejects_missing_sha256_when_required_and_does_not_reuse_unverified_file() {
+    let dir = TempDirGuard::new("require_sha_no_reuse");
+    let unverified_file = dir.path().join("cached.exe");
+    fs::write(&unverified_file, b"unverified-preexisting-binary").unwrap();
+
+    let cancel = AtomicBool::new(false);
+    let err = download_update_resumable_with_options(
+        "http://127.0.0.1:9/unreachable",
+        dir.path(),
+        "cached.exe",
+        None,
+        &cancel,
+        &short_retry_options(),
+        |_| {},
+    )
+    .expect_err("missing SHA-256 must fail even if cached file exists");
+    assert!(err.message.contains("SHA-256"));
+}
+
+#[test]
+fn winhttp_follows_loopback_redirect_and_rejects_disallowed_redirect_target() {
+    // Allowed relative redirect on loopback succeeds.
+    {
+        let payload = b"redirected-update-payload".to_vec();
+        let expected = sha256_hex(&payload);
+        let payload_srv = payload.clone();
+
+        let (base_url, handle) = spawn_mock_server(2, move |mut stream, req, _| {
+            let path = parse_request_path(&req);
+            if path == "/start" {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: /final/pkg.zip\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            } else {
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload_srv.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&payload_srv);
+            }
+        });
+
+        let dir = TempDirGuard::new("redirect_ok");
+        let cancel = AtomicBool::new(false);
+        let final_path = download_update_resumable_with_options(
+            &format!("{base_url}/start"),
+            dir.path(),
+            "pkg.zip",
+            Some(&expected),
+            &cancel,
+            &short_retry_options(),
+            |_| {},
+        )
+        .expect("loopback redirect should succeed");
+        assert_eq!(fs::read(&final_path).unwrap(), payload);
+        handle.join().unwrap();
+    }
+
+    // Disallowed non-loopback HTTP redirect target is rejected before connecting.
+    {
+        let (base_url, handle) = spawn_mock_server(1, move |mut stream, _, _| {
+            let _ = stream.write_all(
+                b"HTTP/1.1 302 Found\r\nLocation: http://evil.example.com/evil.exe\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        });
+
+        let dir = TempDirGuard::new("redirect_reject");
+        let cancel = AtomicBool::new(false);
+        let dummy_sha = "aa".repeat(32);
+        let err = download_update_resumable_with_options(
+            &format!("{base_url}/start"),
+            dir.path(),
+            "pkg.exe",
+            Some(&dummy_sha),
+            &cancel,
+            &short_retry_options(),
+            |_| {},
+        )
+        .expect_err("redirect to non-loopback HTTP must be rejected");
+        assert!(!err.can_resume);
+        handle.join().unwrap();
+    }
+}
+
+#[test]
+fn validate_zip_entry_name_rejects_traversal_and_absolute_paths() {
+    assert!(validate_zip_entry_name("ClipVertex.exe").is_ok());
+    assert!(validate_zip_entry_name("sub/LICENSE").is_ok());
+
+    for bad in [
+        "",
+        "   ",
+        "../evil.exe",
+        "a\\..\\..\\b",
+        "/etc/passwd",
+        "\\Windows\\System32\\evil.exe",
+        "C:\\evil.exe",
+        "\\\\srv\\share\\evil.exe",
+        "bad\0name.exe",
+        "bad\nname.exe",
+    ] {
+        assert!(
+            validate_zip_entry_name(bad).is_err(),
+            "expected '{bad}' to be rejected"
+        );
+    }
+}
+
+#[test]
+fn validate_zip_archive_entries_accepts_valid_and_rejects_malicious_central_dir() {
+    let dir = TempDirGuard::new("zip_cd_check");
+
+    let valid_zip = dir.path().join("valid.zip");
+    fs::write(
+        &valid_zip,
+        build_synthetic_zip(&[("ClipVertex.exe", false), ("LICENSE", false)]),
+    )
+    .unwrap();
+    assert!(validate_zip_archive_entries(&valid_zip).is_ok());
+
+    let traversal_zip = dir.path().join("traversal.zip");
+    fs::write(
+        &traversal_zip,
+        build_synthetic_zip(&[("../../evil.exe", false)]),
+    )
+    .unwrap();
+    assert!(validate_zip_archive_entries(&traversal_zip).is_err());
+
+    let abs_zip = dir.path().join("abs.zip");
+    fs::write(&abs_zip, build_synthetic_zip(&[("C:\\evil.exe", false)])).unwrap();
+    assert!(validate_zip_archive_entries(&abs_zip).is_err());
+
+    let dup_zip = dir.path().join("dup.zip");
+    fs::write(
+        &dup_zip,
+        build_synthetic_zip(&[("ClipVertex.exe", false), ("clipvertex.exe", false)]),
+    )
+    .unwrap();
+    assert!(validate_zip_archive_entries(&dup_zip).is_err());
+
+    let symlink_zip = dir.path().join("symlink.zip");
+    fs::write(
+        &symlink_zip,
+        build_synthetic_zip(&[("ClipVertex.exe", true)]),
+    )
+    .unwrap();
+    assert!(validate_zip_archive_entries(&symlink_zip).is_err());
+}
+
+#[test]
+fn write_self_update_script_refuses_to_overwrite_existing_file() {
+    let dir = TempDirGuard::new("script_create_new");
+    let script_path = dir.path().join("apply-update.ps1");
+    fs::write(&script_path, b"preexisting-sentinel").unwrap();
+
+    assert!(write_self_update_script(&script_path).is_err());
+    assert_eq!(fs::read(&script_path).unwrap(), b"preexisting-sentinel");
 }
