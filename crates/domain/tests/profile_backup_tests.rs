@@ -2,9 +2,10 @@ mod common;
 
 use std::fs;
 
+use common::TempDir;
 use domain::database::DatabaseService;
-use domain::models::{ClipboardItem, CustomActionItem, ItemType};
-use domain::profile_backup::{export_package_with_options, import_package};
+use domain::models::{sha256_hex, ClipboardItem, CustomActionItem, ItemType};
+use domain::profile_backup::{export_package_with_options, import_package, ProfileBackupPackage};
 use domain::settings::SettingsManager;
 
 fn text_item(content: &str, pinned: bool, tag: &str) -> ClipboardItem {
@@ -20,17 +21,18 @@ fn text_item(content: &str, pinned: bool, tag: &str) -> ClipboardItem {
 
 #[test]
 fn export_import_roundtrip_counts_accurately() {
-    let dir1 = common::temp_dir("backup_src");
+    let dir1 = TempDir::new("backup_src");
     let db1 = DatabaseService::open(&dir1).expect("db1");
     db1.add_custom_tag("导出标签", "").expect("tag");
 
     let mut pinned = text_item("pinned secret payload", true, "");
     pinned.content = "password=SuperSecret123".to_string();
+    pinned.sha256 = sha256_hex(pinned.content.as_bytes());
     db1.insert_item(&mut pinned).expect("pinned");
     let mut tagged = text_item("tagged snippet", false, "导出标签");
     db1.insert_item(&mut tagged).expect("tagged");
 
-    let mut manager1 = SettingsManager::load_with_root(dir1.clone());
+    let mut manager1 = SettingsManager::load_with_root(dir1.to_path_buf());
     manager1.settings.custom_actions.push(CustomActionItem {
         id: "custom-tool".to_string(),
         name: "自定义工具".to_string(),
@@ -54,15 +56,32 @@ fn export_import_roundtrip_counts_accurately() {
     );
     assert!(raw.contains("••"));
 
+    // Recomputed sha256 and char_count must match the masked content, not the raw secret.
+    let pkg: ProfileBackupPackage = serde_json::from_str(&raw).expect("parse backup");
+    let masked_pinned = pkg
+        .pinned_and_tagged_snippets
+        .iter()
+        .find(|s| s.is_pinned)
+        .expect("masked pinned snippet");
+    assert_eq!(
+        masked_pinned.sha256,
+        sha256_hex(masked_pinned.content.as_bytes())
+    );
+    assert_ne!(masked_pinned.sha256, pinned.sha256);
+    assert_eq!(
+        masked_pinned.char_count,
+        masked_pinned.content.chars().count() as i64
+    );
+
     for entry in fs::read_dir(&dir1).expect("read dir").flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         assert!(!name.contains(".tmp."), "left temp file {name}");
     }
 
     // Import without granting custom actions.
-    let dir2 = common::temp_dir("backup_dst");
+    let dir2 = TempDir::new("backup_dst");
     let db2 = DatabaseService::open(&dir2).expect("db2");
-    let mut manager2 = SettingsManager::load_with_root(dir2.clone());
+    let mut manager2 = SettingsManager::load_with_root(dir2.to_path_buf());
     let imported = import_package(&backup_path, &mut manager2, &db2, false).expect("import false");
     assert_eq!(imported.tags_added, 1);
     assert_eq!(imported.snippets_added, 2);
@@ -75,9 +94,9 @@ fn export_import_roundtrip_counts_accurately() {
         .any(|action| action.id == "custom-tool"));
 
     // Import with custom actions allowed.
-    let dir3 = common::temp_dir("backup_dst_actions");
+    let dir3 = TempDir::new("backup_dst_actions");
     let db3 = DatabaseService::open(&dir3).expect("db3");
-    let mut manager3 = SettingsManager::load_with_root(dir3.clone());
+    let mut manager3 = SettingsManager::load_with_root(dir3.to_path_buf());
     let imported = import_package(&backup_path, &mut manager3, &db3, true).expect("import true");
     assert_eq!(imported.tags_added, 1);
     assert_eq!(imported.snippets_added, 2);
@@ -88,8 +107,52 @@ fn export_import_roundtrip_counts_accurately() {
         .custom_actions
         .iter()
         .any(|action| action.id == "custom-tool"));
+}
 
-    common::cleanup(&dir3);
-    common::cleanup(&dir2);
-    common::cleanup(&dir1);
+#[test]
+fn lenient_import_skips_invalid_item_type_and_null_fields() {
+    let dir = TempDir::new("backup_lenient");
+    let db = DatabaseService::open(&dir).expect("db");
+    let mut manager = SettingsManager::load_with_root(dir.to_path_buf());
+
+    let raw = r#"{
+        "Version": "0.1.0",
+        "CustomPrivacyBlacklist": null,
+        "CustomTags": [
+            { "TagName": "工作", "TagIcon": null }
+        ],
+        "PinnedAndTaggedSnippets": [
+            { "ItemType": "", "Content": "empty type skipped", "Summary": "bad" },
+            { "ItemType": "UnknownType", "Content": "unknown type skipped", "Summary": "bad" },
+            { "ItemType": "Text", "Content": "valid snippet", "Summary": "valid", "IsPinned": true, "OcrText": null }
+        ],
+        "CustomActions": null
+    }"#;
+    let path = dir.join("legacy.json");
+    fs::write(&path, raw).expect("write legacy backup");
+
+    let counts = import_package(&path, &mut manager, &db, false).expect("lenient import");
+    assert_eq!(counts.tags_added, 1);
+    assert_eq!(counts.snippets_added, 1);
+    let items = db.get_recent_items("", "all", 50).expect("query");
+    assert!(items.iter().any(|i| i.content == "valid snippet"));
+    assert!(!items.iter().any(|i| i.content.contains("skipped")));
+}
+
+#[test]
+fn export_to_directory_target_fails_without_removing_target_or_leaving_temp() {
+    let dir = TempDir::new("backup_fail");
+    let db = DatabaseService::open(&dir).expect("db");
+    let manager = SettingsManager::load_with_root(dir.to_path_buf());
+
+    let target_dir = dir.join("not_a_file");
+    fs::create_dir_all(&target_dir).expect("create dir target");
+
+    let res = export_package_with_options(&target_dir, &manager, &db, false);
+    assert!(res.is_err());
+    assert!(target_dir.is_dir(), "target must never be removed");
+    for entry in fs::read_dir(&dir).expect("read dir").flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        assert!(!name.contains(".tmp."), "temp file leaked: {name}");
+    }
 }

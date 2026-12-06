@@ -12,13 +12,17 @@
 use std::fs;
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::database::{DatabaseService, MergeResult};
 use crate::error::{CoreError, CoreResult};
 use crate::models::{
-    now_iso_string, BackdropMode, ClipboardItem, CustomActionItem, CustomTagItem, ThemeKind,
+    now_iso_string, sha256_hex, BackdropMode, ClipboardItem, CustomActionItem, CustomTagItem,
+    ThemeKind,
 };
 use crate::sensitive::inspect_and_mask;
 use crate::settings::SettingsManager;
@@ -97,6 +101,8 @@ fn backdrop_from_str(raw: &str) -> Option<BackdropMode> {
     }
 }
 
+static BACKUP_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 fn atomic_write(path: &Path, bytes: &[u8]) -> CoreResult<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -105,17 +111,61 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> CoreResult<()> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "backup.json".to_string());
-    let tmp = path.with_file_name(format!("{name}.tmp.{}", std::process::id()));
-    {
+    let seq = BACKUP_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!("{name}.tmp.{}.{seq}", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
         let mut file = fs::File::create(&tmp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(CoreError::Io(err));
     }
     if let Err(err) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(path);
-        fs::rename(&tmp, path).map_err(|_| CoreError::Io(err))?;
+        let _ = fs::remove_file(&tmp);
+        return Err(CoreError::Io(err));
     }
     Ok(())
+}
+
+fn strip_null_fields(value: &mut Value) {
+    if let Some(obj) = value.as_object_mut() {
+        obj.retain(|_, v| !v.is_null());
+    }
+}
+
+fn deserialize_lenient_vec<T: DeserializeOwned>(value: Option<Value>) -> Vec<T> {
+    let Some(Value::Array(items)) = value else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for mut item in items {
+        strip_null_fields(&mut item);
+        if let Ok(parsed) = serde_json::from_value::<T>(item) {
+            out.push(parsed);
+        }
+    }
+    out
+}
+
+fn parse_backup_package_lenient(trimmed: &str) -> CoreResult<ProfileBackupPackage> {
+    let mut root: Value = serde_json::from_str(trimmed)?;
+    let Some(obj) = root.as_object_mut() else {
+        return Ok(serde_json::from_value::<ProfileBackupPackage>(root)?);
+    };
+
+    let tags_val = obj.remove("CustomTags");
+    let snippets_val = obj.remove("PinnedAndTaggedSnippets");
+    let actions_val = obj.remove("CustomActions");
+    obj.retain(|_, v| !v.is_null());
+
+    let mut package: ProfileBackupPackage = serde_json::from_value(root)?;
+    package.custom_tags = deserialize_lenient_vec(tags_val);
+    package.pinned_and_tagged_snippets = deserialize_lenient_vec(snippets_val);
+    package.custom_actions = deserialize_lenient_vec(actions_val);
+    Ok(package)
 }
 
 /// Exports a profile backup without masking.
@@ -143,6 +193,8 @@ pub fn export_package_with_options(
             snippet.content = inspect_and_mask(&snippet.content).masked_text;
             snippet.summary = inspect_and_mask(&snippet.summary).masked_text;
             snippet.ocr_text = inspect_and_mask(&snippet.ocr_text).masked_text;
+            snippet.sha256 = sha256_hex(snippet.content.as_bytes());
+            snippet.char_count = snippet.content.chars().count() as i64;
         }
     }
 
@@ -184,7 +236,7 @@ pub fn import_package(
     let raw = fs::read(file_path)?;
     let text = String::from_utf8_lossy(&raw);
     let trimmed = text.trim_start_matches('\u{feff}');
-    let package: ProfileBackupPackage = serde_json::from_str(trimmed)?;
+    let package = parse_backup_package_lenient(trimmed)?;
 
     let MergeResult {
         tags_added,

@@ -7,15 +7,15 @@
 //! ```
 //!
 //! * Key = PBKDF2-HMAC-SHA256(pin, salt, 50_000 rounds, 32 bytes).
-//! * AAD binds the protocol magic, timestamp and sender id so a packet cannot
-//!   be replayed under a different identity or time.
+//! * AAD binds the protocol magic, salt, timestamp and sender id so a packet
+//!   cannot be replayed under a different identity, salt, or time.
 //! * Decryption enforces a ±60s window and a bounded `(sender, nonce)` replay
-//!   cache.
+//!   cache (entries are recorded only after AEAD authentication succeeds).
 //! * The shared peer PIN must be non-empty and at least 6 characters; there is
 //!   deliberately **no** `"0000"` fallback.
 
 use std::collections::{HashSet, VecDeque};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aes_gcm::aead::{AeadInPlace, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce, Tag};
@@ -53,11 +53,12 @@ struct ReplayKey {
     nonce: [u8; NONCE_LEN],
 }
 
-/// Bounded LRU-style replay cache keyed by `(sender, nonce)`.
+/// Bounded TTL + LRU-style replay cache keyed by `(sender, nonce)`.
 pub struct ReplayGuard {
     seen: HashSet<ReplayKey>,
-    order: VecDeque<ReplayKey>,
+    order: VecDeque<(ReplayKey, Instant)>,
     capacity: usize,
+    ttl: Duration,
 }
 
 impl Default for ReplayGuard {
@@ -68,36 +69,63 @@ impl Default for ReplayGuard {
 
 impl ReplayGuard {
     pub fn new(capacity: usize) -> Self {
+        Self::with_ttl(capacity, Duration::from_secs(MAX_CLOCK_SKEW_SECS * 2))
+    }
+
+    pub fn with_ttl(capacity: usize, ttl: Duration) -> Self {
         Self {
             seen: HashSet::new(),
             order: VecDeque::new(),
             capacity: capacity.max(1),
+            ttl,
         }
     }
 
-    /// Records a nonce. Returns `true` when it is fresh, `false` on replay.
-    pub fn check_and_record(&mut self, sender: &str, nonce: &[u8; NONCE_LEN]) -> bool {
+    fn evict_expired(&mut self) {
+        let now = Instant::now();
+        while let Some((_, recorded_at)) = self.order.front() {
+            if now.duration_since(*recorded_at) <= self.ttl {
+                break;
+            }
+            if let Some((evicted, _)) = self.order.pop_front() {
+                self.seen.remove(&evicted);
+            }
+        }
+    }
+
+    /// Evicts expired entries and checks whether `(sender, nonce)` was already
+    /// seen, without inserting it.
+    pub fn contains(&mut self, sender: &str, nonce: &[u8; NONCE_LEN]) -> bool {
+        self.evict_expired();
         let key = ReplayKey {
             sender: sender.to_string(),
             nonce: *nonce,
         };
-        if !self.seen.insert(key.clone()) {
-            return false;
-        }
-        self.order.push_back(key);
-        while self.order.len() > self.capacity {
-            if let Some(evicted) = self.order.pop_front() {
-                self.seen.remove(&evicted);
+        self.seen.contains(&key)
+    }
+
+    /// Records a `(sender, nonce)` pair after AEAD authentication succeeds.
+    pub fn record(&mut self, sender: &str, nonce: [u8; NONCE_LEN]) {
+        self.evict_expired();
+        let key = ReplayKey {
+            sender: sender.to_string(),
+            nonce,
+        };
+        if self.seen.insert(key.clone()) {
+            self.order.push_back((key, Instant::now()));
+            while self.order.len() > self.capacity {
+                if let Some((evicted, _)) = self.order.pop_front() {
+                    self.seen.remove(&evicted);
+                }
             }
         }
-        true
     }
 }
 
 /// Trims and validates a peer PIN, returning the trimmed value.
 pub fn validate_peer_pin(pin: &str) -> CoreResult<&str> {
     let trimmed = pin.trim();
-    if trimmed.len() < MIN_PEER_PIN_LEN {
+    if trimmed.chars().count() < MIN_PEER_PIN_LEN {
         return Err(CoreError::InvalidInput(format!(
             "peer PIN must be at least {MIN_PEER_PIN_LEN} characters"
         )));
@@ -141,9 +169,12 @@ fn derive_key(pin: &str, salt: &[u8]) -> [u8; 32] {
     pbkdf2::pbkdf2_hmac_array::<Sha256, 32>(pin.as_bytes(), salt, PBKDF2_ROUNDS)
 }
 
-fn build_aad(timestamp: u64, sender: &[u8]) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(MAGIC.len() + TIMESTAMP_LEN + SENDER_LEN_LEN + sender.len());
+fn build_aad(salt: &[u8], timestamp: u64, sender: &[u8]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(
+        MAGIC.len() + salt.len() + TIMESTAMP_LEN + SENDER_LEN_LEN + sender.len(),
+    );
     aad.extend_from_slice(MAGIC);
+    aad.extend_from_slice(salt);
     aad.extend_from_slice(&timestamp.to_be_bytes());
     aad.push(sender.len() as u8);
     aad.extend_from_slice(sender);
@@ -174,7 +205,7 @@ pub fn encrypt_peer_packet_at(
         .map_err(|e| CoreError::Crypto(format!("invalid key: {e}")))?;
 
     let mut buffer = text.as_bytes().to_vec();
-    let aad = build_aad(timestamp, sender_id.as_bytes());
+    let aad = build_aad(&salt, timestamp, sender_id.as_bytes());
     let tag = cipher
         .encrypt_in_place_detached(Nonce::from_slice(&nonce_bytes), &aad, &mut buffer)
         .map_err(|e| CoreError::Crypto(format!("encrypt failed: {e}")))?;
@@ -239,7 +270,7 @@ pub fn decrypt_peer_packet_at(
 
     let mut nonce_array = [0u8; NONCE_LEN];
     nonce_array.copy_from_slice(nonce_bytes);
-    if !replay.check_and_record(&sender_id, &nonce_array) {
+    if replay.contains(&sender_id, &nonce_array) {
         return Err(CoreError::Crypto("replayed packet rejected".to_string()));
     }
 
@@ -250,13 +281,15 @@ pub fn decrypt_peer_packet_at(
     let key = derive_key(pin, salt);
     let cipher = Aes256Gcm::new_from_slice(&key)
         .map_err(|e| CoreError::Crypto(format!("invalid key: {e}")))?;
-    let aad = build_aad(timestamp, sender_bytes);
+    let aad = build_aad(salt, timestamp, sender_bytes);
     cipher
         .decrypt_in_place_detached(Nonce::from_slice(nonce_bytes), &aad, &mut buffer, tag)
         .map_err(|_| CoreError::Crypto("decrypt/authentication failed".to_string()))?;
 
     let text = String::from_utf8(buffer)
         .map_err(|_| CoreError::Crypto("plaintext is not UTF-8".to_string()))?;
+
+    replay.record(&sender_id, nonce_array);
 
     Ok(DecryptedPeerPacket {
         sender_id,

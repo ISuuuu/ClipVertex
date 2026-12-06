@@ -15,6 +15,7 @@
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::Local;
 use serde_json::Value;
@@ -52,12 +53,16 @@ pub fn get_local_app_data_dir() -> PathBuf {
 /// Prefer the portable directory next to the executable when it is writable,
 /// otherwise fall back to `%LOCALAPPDATA%\\ClipVertex\\Data`.
 pub fn get_default_storage_path_for(app_root: &Path) -> PathBuf {
+    default_storage_path_for(app_root, &get_local_app_data_dir())
+}
+
+fn default_storage_path_for(app_root: &Path, local_app_data: &Path) -> PathBuf {
     let probe = app_root.join(".write_test.tmp");
     if fs::write(&probe, b"ok").is_ok() {
         let _ = fs::remove_file(&probe);
         return app_root.to_path_buf();
     }
-    get_local_app_data_dir().join("ClipVertex").join("Data")
+    local_app_data.join("ClipVertex").join("Data")
 }
 
 fn normalize_path_str(path: &str) -> String {
@@ -76,15 +81,28 @@ impl SettingsManager {
     }
 
     pub fn load_with_root(app_root: PathBuf) -> Self {
-        let (settings, report) = load_settings_from_root(&app_root);
+        Self::load_with_local_data(app_root, get_local_app_data_dir(), true)
+    }
+
+    /// Loads settings and ensures storage directories exist without overwriting
+    /// `settings.json` on disk (useful during pre-UI startup checks).
+    pub fn load_with_root_no_save(app_root: PathBuf) -> Self {
+        Self::load_with_local_data(app_root, get_local_app_data_dir(), false)
+    }
+
+    pub fn load_with_local_data(app_root: PathBuf, local_app_data: PathBuf, persist: bool) -> Self {
+        let (settings, report, should_save) =
+            load_settings_from_root_with_local_data(&app_root, &local_app_data);
         let mut manager = Self {
             app_root,
             settings,
             report,
         };
-        manager.ensure_storage_directory_ready();
-        // Persist the normalized config so the next launch is deterministic.
-        let _ = manager.save();
+        manager.ensure_storage_directory_ready_with_local_data(&local_app_data);
+        if persist && should_save {
+            // Persist the normalized config so the next launch is deterministic.
+            let _ = manager.save_with_local_data(&local_app_data);
+        }
         manager
     }
 
@@ -101,8 +119,12 @@ impl SettingsManager {
     }
 
     pub fn ensure_storage_directory_ready(&mut self) {
+        self.ensure_storage_directory_ready_with_local_data(&get_local_app_data_dir());
+    }
+
+    fn ensure_storage_directory_ready_with_local_data(&mut self, local_app_data: &Path) {
         if self.settings.follow_app_directory || self.settings.storage_directory.trim().is_empty() {
-            let default = get_default_storage_path_for(&self.app_root);
+            let default = default_storage_path_for(&self.app_root, local_app_data);
             self.settings.storage_directory = default.to_string_lossy().into_owned();
         }
         let dir = PathBuf::from(&self.settings.storage_directory);
@@ -111,7 +133,24 @@ impl SettingsManager {
     }
 
     pub fn save(&self) -> CoreResult<()> {
-        self.save_to(&self.portable_config_path())
+        self.save_with_local_data(&get_local_app_data_dir())
+    }
+
+    pub fn save_with_local_data(&self, local_app_data: &Path) -> CoreResult<()> {
+        let portable = self.portable_config_path();
+        match self.save_to(&portable) {
+            Ok(()) => Ok(()),
+            Err(CoreError::Io(err)) if err.kind() == ErrorKind::PermissionDenied => {
+                let fallback = local_app_data.join("ClipVertex").join("settings.json");
+                if normalize_path_str(&portable.to_string_lossy())
+                    == normalize_path_str(&fallback.to_string_lossy())
+                {
+                    return Err(CoreError::Io(err));
+                }
+                self.save_to(&fallback)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub fn save_to(&self, target: &Path) -> CoreResult<()> {
@@ -122,6 +161,16 @@ impl SettingsManager {
     }
 
     pub fn set_follow_app_directory(&mut self, follow: bool, migrate: bool) -> bool {
+        self.set_follow_app_directory_with_db(follow, migrate, None)
+            .unwrap_or(false)
+    }
+
+    pub fn set_follow_app_directory_with_db(
+        &mut self,
+        follow: bool,
+        migrate: bool,
+        db: Option<&DatabaseService>,
+    ) -> CoreResult<bool> {
         self.settings.follow_app_directory = follow;
         if follow {
             let app_storage = get_default_storage_path_for(&self.app_root);
@@ -129,13 +178,11 @@ impl SettingsManager {
             if normalize_path_str(&app_storage_str)
                 != normalize_path_str(&self.settings.storage_directory)
             {
-                return self
-                    .update_storage_directory_with_db(&app_storage_str, migrate, None)
-                    .unwrap_or(false);
+                return self.update_storage_directory_with_db(&app_storage_str, migrate, db);
             }
         }
-        let _ = self.save();
-        false
+        self.save()?;
+        Ok(false)
     }
 
     pub fn update_storage_directory(&mut self, new_path: &str, migrate: bool) -> bool {
@@ -201,20 +248,22 @@ pub fn migrate_storage_directory(
         db.checkpoint_truncate()?;
     }
 
-    for name in [
-        "clipboard.db",
-        "clipvault.db",
-        "clipboard.db-wal",
-        "clipboard.db-shm",
-    ] {
+    let copy_if_missing = |name: &str| -> CoreResult<()> {
         let src = old_path.join(name);
-        if !src.is_file() {
-            continue;
+        if src.is_file() {
+            let dest = new_path.join(name);
+            if !dest.exists() {
+                fs::copy(&src, &dest)?;
+            }
         }
-        let dest = new_path.join(name);
-        if !dest.exists() {
-            fs::copy(&src, &dest)?;
-        }
+        Ok(())
+    };
+
+    copy_if_missing("clipboard.db")?;
+    copy_if_missing("clipboard.db-wal")?;
+    if !new_path.join("clipboard.db").exists() {
+        copy_if_missing("clipvault.db")?;
+        copy_if_missing("clipvault.db-wal")?;
     }
 
     let old_images = old_path.join("images");
@@ -237,31 +286,29 @@ pub fn migrate_storage_directory(
     Ok(())
 }
 
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+static BACKUP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
 fn write_atomic(target: &Path, bytes: &[u8]) -> CoreResult<()> {
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
     let tmp = temp_path_for(target);
-    {
+    let write_res = (|| -> std::io::Result<()> {
         let mut file = fs::File::create(&tmp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(CoreError::Io(err));
     }
-    match fs::rename(&tmp, target) {
-        Ok(()) => Ok(()),
-        Err(err) => {
-            // Some platforms refuse to replace an existing target. Fall back to
-            // remove-then-rename, still leaving a valid file behind.
-            if err.kind() == ErrorKind::AlreadyExists || target.exists() {
-                let _ = fs::remove_file(target);
-                fs::rename(&tmp, target)?;
-                Ok(())
-            } else {
-                let _ = fs::remove_file(&tmp);
-                Err(CoreError::Io(err))
-            }
-        }
+    if let Err(err) = fs::rename(&tmp, target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(CoreError::Io(err));
     }
+    Ok(())
 }
 
 fn temp_path_for(target: &Path) -> PathBuf {
@@ -269,16 +316,18 @@ fn temp_path_for(target: &Path) -> PathBuf {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "settings.json".to_string());
-    target.with_file_name(format!("{name}.tmp.{}", std::process::id()))
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    target.with_file_name(format!("{name}.tmp.{}.{seq}", std::process::id()))
 }
 
 fn backup_corrupt(path: &Path) -> Option<PathBuf> {
-    let stamp = Local::now().format("%Y%m%d_%H%M%S");
+    let stamp = Local::now().format("%Y%m%d_%H%M%S_%3f");
+    let seq = BACKUP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "settings.json".to_string());
-    let backup = path.with_file_name(format!("{name}.corrupt.{stamp}.bak"));
+    let backup = path.with_file_name(format!("{name}.corrupt.{stamp}.{seq}.bak"));
     fs::copy(path, &backup).ok()?;
     Some(backup)
 }
@@ -313,33 +362,73 @@ fn sanitize_settings_value(value: &mut Value) {
     let Some(obj) = value.as_object_mut() else {
         return;
     };
+    obj.retain(|_, v| !v.is_null());
+    if let Some(Value::Array(actions)) = obj.get_mut("CustomActions") {
+        for item in actions.iter_mut() {
+            if let Some(item_obj) = item.as_object_mut() {
+                item_obj.retain(|_, v| !v.is_null());
+            }
+        }
+    }
     coerce_enum_field(obj, "ThemeMode", THEME_VALUES, "Dark");
     coerce_enum_field(obj, "WindowMode", WINDOW_VALUES, "Sidebar");
     coerce_enum_field(obj, "BackdropMaterial", BACKDROP_VALUES, "Default");
     coerce_enum_field(obj, "MonitorStrategy", MONITOR_VALUES, "FollowCursor");
 }
 
-fn parse_settings_bytes(bytes: &[u8]) -> Option<AppSettings> {
+fn parse_settings_bytes_with_meta(bytes: &[u8]) -> Option<(AppSettings, bool)> {
     let text = String::from_utf8_lossy(bytes);
     let trimmed = text.trim_start_matches('\u{feff}');
     let mut value: Value = serde_json::from_str(trimmed).ok()?;
     sanitize_settings_value(&mut value);
-    serde_json::from_value::<AppSettings>(value).ok()
+    let had_follow_prop = value
+        .as_object()
+        .is_some_and(|obj| obj.contains_key("FollowAppDirectory"));
+    let settings = serde_json::from_value::<AppSettings>(value).ok()?;
+    Some((settings, had_follow_prop))
 }
 
-fn load_settings_from_root(app_root: &Path) -> (AppSettings, SettingsLoadReport) {
+fn dir_has_db(dir: &Path) -> bool {
+    dir.join("clipboard.db").is_file() || dir.join("clipvault.db").is_file()
+}
+
+fn dir_has_legacy_data(dir: &Path) -> bool {
+    if dir_has_db(dir) {
+        return true;
+    }
+    let images = dir.join("images");
+    images.is_dir()
+        && fs::read_dir(images)
+            .ok()
+            .is_some_and(|mut entries| entries.any(|e| e.ok().is_some_and(|f| f.path().is_file())))
+}
+
+fn try_migrate_first_legacy_data(candidates: &[&Path], dest: &Path) -> bool {
+    for src in candidates {
+        if dir_has_legacy_data(src) && migrate_storage_directory(src, dest, None).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+fn load_settings_from_root_with_local_data(
+    app_root: &Path,
+    local_app_data: &Path,
+) -> (AppSettings, SettingsLoadReport, bool) {
     let local = app_root.join("settings.json");
-    let legacy_clipvertex = get_local_app_data_dir()
-        .join("ClipVertex")
-        .join("settings.json");
-    let legacy_clipvault = get_local_app_data_dir()
-        .join("ClipVault")
-        .join("settings.json");
+    let local_clipvertex = local_app_data.join("ClipVertex").join("settings.json");
+    let legacy_copybox = local_app_data.join("CopyBox").join("settings.json");
+    let legacy_clipvault = local_app_data.join("ClipVault").join("settings.json");
+    let legacy_data_copybox = local_app_data.join("CopyBox").join("Data");
+    let legacy_data_clipvault = local_app_data.join("ClipVault").join("Data");
 
     let (target, loaded_from_legacy) = if local.exists() {
         (local.clone(), false)
-    } else if legacy_clipvertex.exists() {
-        (legacy_clipvertex, true)
+    } else if local_clipvertex.exists() {
+        (local_clipvertex, true)
+    } else if legacy_copybox.exists() {
+        (legacy_copybox, true)
     } else if legacy_clipvault.exists() {
         (legacy_clipvault, true)
     } else {
@@ -351,14 +440,18 @@ fn load_settings_from_root(app_root: &Path) -> (AppSettings, SettingsLoadReport)
         ..Default::default()
     };
 
+    let mut had_follow_prop = false;
+    let mut parsed_ok = false;
+    let mut should_save = true;
+
     let mut settings = if target.exists() {
-        let raw = fs::read(&target);
-        match raw {
-            Ok(bytes) => match parse_settings_bytes(&bytes) {
-                Some(parsed) => {
-                    let mut parsed = parsed;
+        match fs::read(&target) {
+            Ok(bytes) => match parse_settings_bytes_with_meta(&bytes) {
+                Some((mut parsed, has_follow)) => {
                     parsed.window_opacity = normalize_window_opacity(parsed.window_opacity);
                     parsed.portable_mode = true;
+                    had_follow_prop = has_follow;
+                    parsed_ok = true;
                     parsed
                 }
                 None => {
@@ -370,6 +463,8 @@ fn load_settings_from_root(app_root: &Path) -> (AppSettings, SettingsLoadReport)
             Err(_) => {
                 report.recovered_from_corrupt = true;
                 report.corrupt_backup = backup_corrupt(&target);
+                // Do not clobber the user's file on a transient OS read failure.
+                should_save = false;
                 AppSettings::default()
             }
         }
@@ -377,36 +472,75 @@ fn load_settings_from_root(app_root: &Path) -> (AppSettings, SettingsLoadReport)
         AppSettings::default()
     };
 
-    let default_root = get_default_storage_path_for(app_root);
+    let default_root = default_storage_path_for(app_root, local_app_data);
     let default_root_str = default_root.to_string_lossy().into_owned();
-    let had_follow_prop = target.exists() && file_has_key(&target, "FollowAppDirectory");
 
-    if !had_follow_prop {
-        let storage = settings.storage_directory.trim();
-        settings.follow_app_directory = storage.is_empty()
-            || normalize_path_str(storage) == normalize_path_str(&default_root_str);
+    if parsed_ok {
+        let original_dir = settings.storage_directory.clone();
+        let norm_orig = normalize_path_str(&original_dir);
+        let is_legacy_default = !original_dir.trim().is_empty()
+            && (norm_orig == normalize_path_str(&legacy_data_copybox.to_string_lossy())
+                || norm_orig == normalize_path_str(&legacy_data_clipvault.to_string_lossy()));
+
+        if !had_follow_prop {
+            let is_same_root = original_dir.trim().is_empty()
+                || norm_orig == normalize_path_str(&default_root_str);
+            let orig_has_db =
+                !original_dir.trim().is_empty() && dir_has_db(Path::new(&original_dir));
+            let root_has_db = dir_has_db(app_root);
+            let moved_portable = !original_dir.trim().is_empty()
+                && !is_legacy_default
+                && !orig_has_db
+                && root_has_db;
+            settings.follow_app_directory = is_same_root || is_legacy_default || moved_portable;
+        }
+
+        if settings.follow_app_directory {
+            if !local.exists() && !dir_has_db(app_root) && !dir_has_db(&default_root) {
+                if loaded_from_legacy && is_legacy_default {
+                    if try_migrate_first_legacy_data(&[Path::new(&original_dir)], &default_root) {
+                        report.migrated_storage = true;
+                    }
+                } else if loaded_from_legacy
+                    && try_migrate_first_legacy_data(
+                        &[&legacy_data_copybox, &legacy_data_clipvault],
+                        &default_root,
+                    )
+                {
+                    report.migrated_storage = true;
+                }
+            }
+            settings.storage_directory = default_root_str;
+
+            if !settings.custom_background_image_path.trim().is_empty()
+                && !Path::new(&settings.custom_background_image_path).exists()
+            {
+                if let Some(fname) = Path::new(&settings.custom_background_image_path).file_name() {
+                    let candidate = default_root.join("Wallpapers").join(fname);
+                    if candidate.exists() {
+                        settings.custom_background_image_path =
+                            candidate.to_string_lossy().into_owned();
+                    }
+                }
+            }
+        } else if settings.storage_directory.trim().is_empty() {
+            settings.follow_app_directory = true;
+            settings.storage_directory = default_root_str;
+        }
+    } else {
+        settings.storage_directory = default_root_str;
+        if !target.exists()
+            && !local.exists()
+            && !dir_has_db(app_root)
+            && !dir_has_db(&default_root)
+            && try_migrate_first_legacy_data(
+                &[&legacy_data_copybox, &legacy_data_clipvault],
+                &default_root,
+            )
+        {
+            report.migrated_storage = true;
+        }
     }
 
-    if settings.follow_app_directory {
-        settings.storage_directory = default_root_str;
-    } else if settings.storage_directory.trim().is_empty() {
-        settings.follow_app_directory = true;
-        settings.storage_directory = default_root_str;
-    }
-
-    (settings, report)
-}
-
-fn file_has_key(path: &Path, key: &str) -> bool {
-    fs::read(path)
-        .ok()
-        .map(|bytes| {
-            let text = String::from_utf8_lossy(&bytes);
-            let trimmed = text.trim_start_matches('\u{feff}');
-            serde_json::from_str::<Value>(trimmed)
-                .ok()
-                .and_then(|v| v.as_object().map(|o| o.contains_key(key)))
-                .unwrap_or(false)
-        })
-        .unwrap_or(false)
+    (settings, report, should_save)
 }

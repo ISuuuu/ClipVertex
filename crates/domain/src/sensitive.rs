@@ -11,6 +11,8 @@
 //! credentials, GB 11643/18-digit ID cards (mod-11 check) and bank cards
 //! (Luhn check).
 
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -63,7 +65,7 @@ fn re_private_key() -> &'static Regex {
 fn re_jwt() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b")
+        Regex::new(r"\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}")
             .expect("jwt regex")
     })
 }
@@ -72,7 +74,7 @@ fn re_api_key() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)\b(?:sk-[a-z0-9_\-]{12,}|gh[pousr]_[a-z0-9_]{16,}|github_pat_[a-z0-9_]{16,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z\-_]{25,}|xox[baprs]-[0-9a-zA-Z\-]{10,})\b",
+            r"(?i)\b(?:sk-[a-z0-9_\-]{12,}|gh[pousr]_[a-z0-9_]{16,}|github_pat_[a-z0-9_]{16,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z\-_]{25,}|xox[baprs]-[0-9a-zA-Z\-]{10,})",
         )
         .expect("api key regex")
     })
@@ -89,7 +91,7 @@ fn re_password_kv() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?:["']?\b(?:password|passwd|pwd|secret|api_key|apikey|access_key|secret_key|private_key|auth_token|access_token|client_secret)\b["']?\s*[:=]\s*["']?|(?:密码|口令|密钥)\s*[：:=]\s*["']?)([^\s"',;}\]\r\n]{4,})"#,
+            r#"(?i)(?:["']?\b(?:password|passwd|pwd|secret|api_key|apikey|access_key|secret_key|private_key|auth_token|access_token|client_secret)\b["']?\s*[:=]\s*|(?:密码|口令|密钥)\s*[：:=]\s*)(?:"([^"\r\n]{4,})"|'([^'\r\n]{4,})'|([^\s"',;}\]\r\n]{4,}))"#,
         )
         .expect("password kv regex")
     })
@@ -98,7 +100,7 @@ fn re_password_kv() -> &'static Regex {
 fn re_url_cred() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)\b([a-z][a-z0-9+.\-]*://)([^/:@\s]+):([^@/\s]+)@")
+        Regex::new(r"(?i)\b([a-z][a-z0-9+.\-]*://)([^/:@\s]*):([^/:@\s]{3,})@")
             .expect("url credential regex")
     })
 }
@@ -116,7 +118,7 @@ fn re_id_card() -> &'static Regex {
 fn re_bank_card() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?:[3-6]\d{3}(?:[\s\-]?\d{4}){2,3}(?:[\s\-]?\d{1,3})?|[3-6]\d{12,18})")
+        Regex::new(r"(?:[3-6]\d{3}(?:[ \t\-]?\d{4}){2,3}(?:[ \t\-]?\d{1,3})?|[3-6]\d{12,18})")
             .expect("bank card regex")
     })
 }
@@ -136,6 +138,25 @@ fn has_digit_boundary(haystack: &str, start: usize, end: usize) -> bool {
         .next()
         .is_some_and(|c| c.is_ascii_digit());
     !prev_is_digit && !next_is_digit
+}
+
+fn has_alnum_boundary(haystack: &str, start: usize, end: usize) -> bool {
+    let prev_ok = haystack[..start]
+        .bytes()
+        .next_back()
+        .is_none_or(|b| !b.is_ascii_alphanumeric());
+    let next_ok = haystack[end..]
+        .bytes()
+        .next()
+        .is_none_or(|b| !b.is_ascii_alphanumeric());
+    prev_ok && next_ok
+}
+
+fn has_token_end_boundary(haystack: &str, end: usize) -> bool {
+    haystack[end..]
+        .bytes()
+        .next()
+        .is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'_' && b != b'-')
 }
 
 fn mask_token_middle(token: &str, keep_start: usize, keep_end: usize) -> String {
@@ -236,24 +257,30 @@ fn collect_candidates(input: &str) -> Vec<Candidate> {
     );
 
     // JWT tokens.
-    add_simple_matches(
-        input,
-        re_jwt(),
-        PRIO_JWT,
-        "MaskTagApiKey",
-        |v| mask_token_middle(v, 6, 4),
-        &mut out,
-    );
+    for m in re_jwt().find_iter(input) {
+        if has_token_end_boundary(input, m.end()) {
+            out.push(Candidate {
+                start: m.start(),
+                end: m.end(),
+                priority: PRIO_JWT,
+                badge: "MaskTagApiKey",
+                replacement: mask_token_middle(m.as_str(), 6, 4),
+            });
+        }
+    }
 
     // Well-known API key shapes.
-    add_simple_matches(
-        input,
-        re_api_key(),
-        PRIO_API_KEY,
-        "MaskTagApiKey",
-        |v| mask_token_middle(v, 5, 4),
-        &mut out,
-    );
+    for m in re_api_key().find_iter(input) {
+        if has_token_end_boundary(input, m.end()) {
+            out.push(Candidate {
+                start: m.start(),
+                end: m.end(),
+                priority: PRIO_API_KEY,
+                badge: "MaskTagApiKey",
+                replacement: mask_token_middle(m.as_str(), 5, 4),
+            });
+        }
+    }
 
     // `Authorization: Bearer <token>` — mask only the token capture.
     for cap in re_bearer().captures_iter(input) {
@@ -283,7 +310,7 @@ fn collect_candidates(input: &str) -> Vec<Candidate> {
 
     // `password = "..."` style pairs — mask only the value capture.
     for cap in re_password_kv().captures_iter(input) {
-        if let Some(val) = cap.get(1) {
+        if let Some(val) = cap.get(1).or_else(|| cap.get(2)).or_else(|| cap.get(3)) {
             out.push(Candidate {
                 start: val.start(),
                 end: val.end(),
@@ -339,7 +366,7 @@ fn collect_candidates(input: &str) -> Vec<Candidate> {
 
     // Mainland mobile numbers.
     for m in re_phone().find_iter(input) {
-        if !has_digit_boundary(input, m.start(), m.end()) {
+        if !has_alnum_boundary(input, m.start(), m.end()) {
             continue;
         }
         let chars: Vec<char> = m.as_str().chars().collect();
@@ -360,33 +387,78 @@ fn collect_candidates(input: &str) -> Vec<Candidate> {
     out
 }
 
-fn merge_candidates(mut candidates: Vec<Candidate>) -> Vec<Candidate> {
-    candidates.sort_by(|a, b| {
-        a.start
-            .cmp(&b.start)
-            .then(b.priority.cmp(&a.priority))
-            .then(b.end.cmp(&a.end))
-    });
+struct OrderedCandidate(Candidate);
 
+impl PartialEq for OrderedCandidate {
+    fn eq(&self, other: &Self) -> bool {
+        (self.0.start, self.0.priority, self.0.end)
+            == (other.0.start, other.0.priority, other.0.end)
+    }
+}
+
+impl Eq for OrderedCandidate {}
+
+impl PartialOrd for OrderedCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for OrderedCandidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .0
+            .start
+            .cmp(&self.0.start)
+            .then(self.0.priority.cmp(&other.0.priority))
+            .then(self.0.end.cmp(&other.0.end))
+    }
+}
+
+fn merge_candidates(candidates: Vec<Candidate>) -> Vec<Candidate> {
+    let mut heap: BinaryHeap<OrderedCandidate> =
+        candidates.into_iter().map(OrderedCandidate).collect();
     let mut merged: Vec<Candidate> = Vec::new();
-    for cand in candidates {
-        if let Some(last) = merged.last_mut() {
-            if cand.start < last.end {
-                // Overlap: keep the higher-priority replacement, union bounds so
-                // the lower-priority region is not left partially exposed.
-                let prev_end = last.end;
-                last.end = prev_end.max(cand.end);
-                if cand.priority > last.priority
-                    || (cand.priority == last.priority && cand.end > prev_end)
-                {
-                    last.priority = cand.priority;
-                    last.badge = cand.badge;
-                    last.replacement = cand.replacement;
-                }
-                continue;
-            }
+
+    while let Some(OrderedCandidate(cand)) = heap.pop() {
+        let Some(last) = merged.last_mut() else {
+            merged.push(cand);
+            continue;
+        };
+        if cand.start >= last.end {
+            merged.push(cand);
+            continue;
         }
-        merged.push(cand);
+
+        // Overlapping span: higher priority wins on the shared region while
+        // any uncovered prefix/suffix of the lower-priority secret remains
+        // masked rather than silently dropped or exposed.
+        if cand.priority > last.priority {
+            if last.end > cand.end {
+                heap.push(OrderedCandidate(Candidate {
+                    start: cand.end,
+                    end: last.end,
+                    priority: last.priority,
+                    badge: last.badge,
+                    replacement: "••••••".to_string(),
+                }));
+            }
+            if cand.start > last.start {
+                last.end = cand.start;
+                last.replacement = "••••••".to_string();
+                merged.push(cand);
+            } else {
+                *last = cand;
+            }
+        } else if cand.end > last.end {
+            heap.push(OrderedCandidate(Candidate {
+                start: last.end,
+                end: cand.end,
+                priority: cand.priority,
+                badge: cand.badge,
+                replacement: "••••••".to_string(),
+            }));
+        }
     }
     merged
 }

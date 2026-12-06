@@ -23,7 +23,7 @@
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -36,6 +36,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::lan_crypto::{self, ReplayGuard};
 use crate::models::{now_iso_string, ClipboardItem, ItemType};
 use crate::sensitive::inspect_and_mask;
+use crate::APP_VERSION;
 
 pub const DEFAULT_HTTP_PORT: u16 = 28560;
 pub const DEFAULT_UDP_PORT: u16 = 28569;
@@ -46,7 +47,12 @@ const DEFAULT_MAX_CONNECTIONS: usize = 16;
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const AUTH_FAIL_WINDOW: Duration = Duration::from_secs(60);
 const AUTH_FAIL_LIMIT: u32 = 20;
+const UDP_RATE_WINDOW: Duration = Duration::from_secs(10);
+const UDP_RATE_LIMIT: u32 = 20;
+const LIMITER_MAX_ENTRIES: usize = 4096;
 const UDP_READ_TIMEOUT: Duration = Duration::from_millis(250);
+const DRAIN_BUDGET_WORKER: Duration = Duration::from_millis(50);
+const DRAIN_BUDGET_ACCEPT_503: Duration = Duration::from_millis(15);
 
 #[derive(Debug, Clone)]
 pub enum LanEvent {
@@ -96,6 +102,7 @@ struct Shared {
     token: String,
     auto_mask: bool,
     request_timeout: Duration,
+    running: Arc<AtomicBool>,
     limiter: AuthLimiter,
     on_event: Arc<dyn Fn(LanEvent) + Send + Sync>,
 }
@@ -105,8 +112,13 @@ struct FailWindow {
     started: Instant,
 }
 
+struct LimiterState {
+    entries: HashMap<String, FailWindow>,
+    ops: u64,
+}
+
 struct AuthLimiter {
-    inner: Mutex<HashMap<String, FailWindow>>,
+    inner: Mutex<LimiterState>,
     limit: u32,
     window: Duration,
 }
@@ -114,41 +126,85 @@ struct AuthLimiter {
 impl AuthLimiter {
     fn new(limit: u32, window: Duration) -> Self {
         Self {
-            inner: Mutex::new(HashMap::new()),
+            inner: Mutex::new(LimiterState {
+                entries: HashMap::new(),
+                ops: 0,
+            }),
             limit,
             window,
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, FailWindow>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, LimiterState> {
         match self.inner.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         }
     }
 
+    fn prune_locked(&self, state: &mut LimiterState, peer: &str) {
+        state.ops = state.ops.wrapping_add(1);
+        if state.ops.is_multiple_of(64) || state.entries.len() >= LIMITER_MAX_ENTRIES {
+            let window = self.window;
+            state
+                .entries
+                .retain(|_, entry| entry.started.elapsed() < window);
+        }
+        if state.entries.len() >= LIMITER_MAX_ENTRIES && !state.entries.contains_key(peer) {
+            if let Some(oldest_key) = state
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.started)
+                .map(|(k, _)| k.clone())
+            {
+                state.entries.remove(&oldest_key);
+            }
+        }
+    }
+
+    fn reset_if_expired<'a>(
+        entries: &'a mut HashMap<String, FailWindow>,
+        peer: &str,
+        window: Duration,
+    ) -> &'a mut FailWindow {
+        let entry = entries.entry(peer.to_string()).or_insert(FailWindow {
+            count: 0,
+            started: Instant::now(),
+        });
+        if entry.started.elapsed() >= window {
+            entry.count = 0;
+            entry.started = Instant::now();
+        }
+        entry
+    }
+
     fn is_blocked(&self, peer: &str) -> bool {
-        let map = self.lock();
-        map.get(peer).is_some_and(|window| {
+        let state = self.lock();
+        state.entries.get(peer).is_some_and(|window| {
             window.count >= self.limit && window.started.elapsed() < self.window
         })
     }
 
-    fn record_failure(&self, peer: &str) {
-        let mut map = self.lock();
-        let entry = map.entry(peer.to_string()).or_insert(FailWindow {
-            count: 0,
-            started: Instant::now(),
-        });
-        if entry.started.elapsed() >= self.window {
-            entry.count = 0;
-            entry.started = Instant::now();
+    fn check_and_note(&self, peer: &str) -> bool {
+        let mut state = self.lock();
+        self.prune_locked(&mut state, peer);
+        let entry = Self::reset_if_expired(&mut state.entries, peer, self.window);
+        if entry.count >= self.limit {
+            return false;
         }
+        entry.count = entry.count.saturating_add(1);
+        true
+    }
+
+    fn record_failure(&self, peer: &str) {
+        let mut state = self.lock();
+        self.prune_locked(&mut state, peer);
+        let entry = Self::reset_if_expired(&mut state.entries, peer, self.window);
         entry.count = entry.count.saturating_add(1);
     }
 
     fn record_success(&self, peer: &str) {
-        self.lock().remove(peer);
+        self.lock().entries.remove(peer);
     }
 }
 
@@ -201,6 +257,7 @@ impl LanSyncServer {
         };
 
         let listener = bind_listener(&options.bind_ip, options.preferred_port)?;
+        let _ = listener.set_nonblocking(true);
         let local_addr = listener.local_addr()?;
         let active_port = local_addr.port();
 
@@ -223,6 +280,7 @@ impl LanSyncServer {
             token: session_token.clone(),
             auto_mask: options.auto_mask,
             request_timeout: options.request_timeout,
+            running: running.clone(),
             limiter: AuthLimiter::new(AUTH_FAIL_LIMIT, AUTH_FAIL_WINDOW),
             on_event: on_event.clone(),
         });
@@ -318,13 +376,18 @@ impl LanSyncServer {
 
     pub fn stop(&mut self) {
         self.running.store(false, Ordering::SeqCst);
-        // Wake the blocking `accept()` so the HTTP thread can observe the flag.
-        let _ = TcpStream::connect_timeout(&self.wake_addr, Duration::from_millis(200));
+        // Best-effort wake; the listener is also nonblocking so join never hangs.
+        let _ = TcpStream::connect_timeout(&self.wake_addr, Duration::from_millis(50));
         if let Some(handle) = self.http_thread.take() {
             let _ = handle.join();
         }
         if let Some(handle) = self.udp_thread.take() {
             let _ = handle.join();
+        }
+        let drain_deadline = Instant::now() + Duration::from_millis(500);
+        while self.active_connections.load(Ordering::SeqCst) > 0 && Instant::now() < drain_deadline
+        {
+            thread::sleep(Duration::from_millis(10));
         }
     }
 }
@@ -364,7 +427,13 @@ fn start_udp(
     };
     let socket = match UdpSocket::bind((options.udp_bind_ip.as_str(), options.udp_port)) {
         Ok(socket) => socket,
-        Err(_) => return (false, None, None),
+        Err(err) => {
+            on_event(LanEvent::Status(format!(
+                "⚠ 局域网 UDP 监听端口 {} 启动失败: {err}",
+                options.udp_port
+            )));
+            return (false, None, None);
+        }
     };
     let _ = socket.set_broadcast(true);
     let _ = socket.set_read_timeout(Some(UDP_READ_TIMEOUT));
@@ -373,10 +442,15 @@ fn start_udp(
     let pin = pin.to_string();
     let handle = thread::spawn(move || {
         let mut replay = ReplayGuard::default();
+        let udp_limiter = AuthLimiter::new(UDP_RATE_LIMIT, UDP_RATE_WINDOW);
         let mut buf = vec![0u8; 65536];
         while running.load(Ordering::Relaxed) {
             match socket.recv_from(&mut buf) {
-                Ok((n, _peer)) => {
+                Ok((n, peer)) => {
+                    let peer_ip = peer.ip().to_string();
+                    if !udp_limiter.check_and_note(&peer_ip) {
+                        continue;
+                    }
                     let now = lan_crypto::unix_now_secs();
                     match lan_crypto::decrypt_peer_packet_at(&buf[..n], &pin, &mut replay, now) {
                         Ok(packet) => {
@@ -418,6 +492,7 @@ fn run_accept_loop(
                         stream,
                         "503 Service Unavailable",
                         b"503 Too Many Connections",
+                        DRAIN_BUDGET_ACCEPT_503,
                     );
                     continue;
                 }
@@ -427,6 +502,9 @@ fn run_accept_loop(
                     handle_client(stream, peer, &shared);
                     active.fetch_sub(1, Ordering::SeqCst);
                 });
+            }
+            Err(ref err) if err.kind() == ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(20));
             }
             Err(_) => {
                 if !running.load(Ordering::Relaxed) {
@@ -449,18 +527,24 @@ struct RequestHead {
 
 fn handle_client(mut stream: TcpStream, peer: SocketAddr, shared: &Shared) {
     let _ = stream.set_nonblocking(false);
+    let _ = stream.set_write_timeout(Some(shared.request_timeout));
     let deadline = Instant::now() + shared.request_timeout;
     let peer_key = peer.ip().to_string();
 
     if shared.limiter.is_blocked(&peer_key) {
-        reject_connection(stream, "429 Too Many Requests", b"429 Rate Limited");
+        reject_connection(
+            stream,
+            "429 Too Many Requests",
+            b"429 Rate Limited",
+            DRAIN_BUDGET_WORKER,
+        );
         return;
     }
 
-    let head = match read_request_head(&mut stream, deadline) {
+    let head = match read_request_head(&mut stream, deadline, &shared.running) {
         Ok(Some(head)) => head,
         Ok(None) => {
-            let _ = write_http(
+            send_response_and_drain(
                 &mut stream,
                 "400 Bad Request",
                 "text/plain; charset=utf-8",
@@ -475,12 +559,13 @@ fn handle_client(mut stream: TcpStream, peer: SocketAddr, shared: &Shared) {
     let provided = head
         .headers
         .get("x-clipvertex-token")
+        .or_else(|| head.headers.get("x-copybox-token"))
         .map(String::as_str)
         .or_else(|| head.query.get("t").map(String::as_str))
         .unwrap_or("");
     if !lan_crypto::constant_time_eq(provided.as_bytes(), shared.token.as_bytes()) {
         shared.limiter.record_failure(&peer_key);
-        let _ = write_http(
+        send_response_and_drain(
             &mut stream,
             "403 Forbidden",
             "text/plain; charset=utf-8",
@@ -492,7 +577,7 @@ fn handle_client(mut stream: TcpStream, peer: SocketAddr, shared: &Shared) {
 
     if let Some(encoding) = head.headers.get("transfer-encoding") {
         if encoding.to_ascii_lowercase().contains("chunked") {
-            let _ = write_http(
+            send_response_and_drain(
                 &mut stream,
                 "501 Not Implemented",
                 "text/plain; charset=utf-8",
@@ -506,7 +591,7 @@ fn handle_client(mut stream: TcpStream, peer: SocketAddr, shared: &Shared) {
         Some(raw) => match raw.trim().parse::<usize>() {
             Ok(len) => len,
             Err(_) => {
-                let _ = write_http(
+                send_response_and_drain(
                     &mut stream,
                     "400 Bad Request",
                     "text/plain; charset=utf-8",
@@ -518,7 +603,7 @@ fn handle_client(mut stream: TcpStream, peer: SocketAddr, shared: &Shared) {
         None => 0,
     };
     if content_length > MAX_BODY_BYTES {
-        let _ = write_http(
+        send_response_and_drain(
             &mut stream,
             "413 Payload Too Large",
             "text/plain; charset=utf-8",
@@ -533,10 +618,11 @@ fn handle_client(mut stream: TcpStream, peer: SocketAddr, shared: &Shared) {
         head.body_offset,
         content_length,
         deadline,
+        &shared.running,
     ) {
         Ok(Some(body)) => body,
         Ok(None) => {
-            let _ = write_http(
+            send_response_and_drain(
                 &mut stream,
                 "400 Bad Request",
                 "text/plain; charset=utf-8",
@@ -548,7 +634,7 @@ fn handle_client(mut stream: TcpStream, peer: SocketAddr, shared: &Shared) {
     };
 
     let response = route(&head, &body, shared);
-    let _ = write_http(
+    send_response_and_drain(
         &mut stream,
         response.status,
         response.content_type,
@@ -596,7 +682,9 @@ fn route(head: &RequestHead, body: &[u8], shared: &Shared) -> Response {
             if text.trim().is_empty() {
                 return Response::json("400 Bad Request", br#"{"ok":false}"#.to_vec());
             }
-            ingest_text(&shared.db, &text, "📱 手机扫码快传", &shared.on_event);
+            if !ingest_text(&shared.db, &text, "📱 手机扫码快传", &shared.on_event) {
+                return Response::json("500 Internal Server Error", br#"{"ok":false}"#.to_vec());
+            }
             Response::json("200 OK", br#"{"ok":true}"#.to_vec())
         }
         ("POST", "/api/image") => {
@@ -632,8 +720,14 @@ fn serve_image(head: &RequestHead, shared: &Shared) -> Response {
     if !path.starts_with(&images_dir) {
         return Response::text("404 Not Found", "Not Found");
     }
-    let Ok(bytes) = std::fs::read(&path) else {
-        return Response::text("500 Internal Server Error", "Internal Error");
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Response::text("404 Not Found", "Not Found");
+        }
+        Err(_) => {
+            return Response::text("500 Internal Server Error", "Internal Error");
+        }
     };
     let Some((_ext, mime)) = sniff_image(&bytes) else {
         return Response::text("415 Unsupported Media Type", "Unsupported Media Type");
@@ -707,6 +801,7 @@ struct MobileItemDto {
 fn read_request_head(
     stream: &mut TcpStream,
     deadline: Instant,
+    running: &AtomicBool,
 ) -> std::io::Result<Option<RequestHead>> {
     let mut raw = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
@@ -717,18 +812,21 @@ fn read_request_head(
         if raw.len() > MAX_HEADER_BYTES {
             return Ok(None);
         }
+        if !running.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Ok(None);
         }
-        stream.set_read_timeout(Some(remaining))?;
+        stream.set_read_timeout(Some(remaining.min(Duration::from_millis(250))))?;
         match stream.read(&mut chunk) {
             Ok(0) => return Ok(None),
             Ok(n) => raw.extend_from_slice(&chunk[..n]),
             Err(ref err)
                 if err.kind() == ErrorKind::WouldBlock || err.kind() == ErrorKind::TimedOut =>
             {
-                return Ok(None)
+                continue;
             }
             Err(err) => return Err(err),
         }
@@ -751,9 +849,12 @@ fn parse_head(raw: Vec<u8>, header_end: usize) -> Option<RequestHead> {
     let mut headers = HashMap::new();
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
-            headers
-                .entry(name.trim().to_ascii_lowercase())
-                .or_insert_with(|| value.trim().to_string());
+            let key = name.trim().to_ascii_lowercase();
+            let val = value.trim().to_string();
+            if key == "content-length" && headers.contains_key("content-length") {
+                return None;
+            }
+            headers.entry(key).or_insert(val);
         }
     }
 
@@ -773,6 +874,7 @@ fn read_body(
     body_offset: usize,
     content_length: usize,
     deadline: Instant,
+    running: &AtomicBool,
 ) -> std::io::Result<Option<Vec<u8>>> {
     let mut body = Vec::with_capacity(content_length.min(MAX_BODY_BYTES));
     if raw.len() > body_offset {
@@ -781,11 +883,14 @@ fn read_body(
     }
     let mut chunk = [0u8; 4096];
     while body.len() < content_length {
+        if !running.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Ok(None);
         }
-        stream.set_read_timeout(Some(remaining))?;
+        stream.set_read_timeout(Some(remaining.min(Duration::from_millis(250))))?;
         let want = (content_length - body.len()).min(chunk.len());
         match stream.read(&mut chunk[..want]) {
             Ok(0) => return Ok(None),
@@ -793,7 +898,7 @@ fn read_body(
             Err(ref err)
                 if err.kind() == ErrorKind::WouldBlock || err.kind() == ErrorKind::TimedOut =>
             {
-                return Ok(None)
+                continue;
             }
             Err(err) => return Err(err),
         }
@@ -863,22 +968,35 @@ fn write_http(
     stream.flush()
 }
 
-/// Writes an early rejection without leaving unread request bytes in the
-/// socket buffer. Closing a socket that still has unread data makes Windows
-/// send an RST, which can discard the response before the peer reads it.
-fn reject_connection(mut stream: TcpStream, status: &str, body: &[u8]) {
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-    let _ = write_http(&mut stream, status, "text/plain; charset=utf-8", body);
+/// Writes a response and briefly drains unread request bytes before closing.
+/// Closing a socket that still has unread data makes Windows send an RST,
+/// which can discard the HTTP status before the peer reads it.
+fn send_response_and_drain(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) {
+    let _ = write_http(stream, status, content_type, body);
+    drain_and_shutdown(stream, DRAIN_BUDGET_WORKER);
+}
+
+fn drain_and_shutdown(stream: &mut TcpStream, budget: Duration) {
     let _ = stream.shutdown(Shutdown::Write);
-    let deadline = Instant::now() + Duration::from_millis(200);
-    let mut sink = [0u8; 512];
-    while Instant::now() < deadline {
+    let _ = stream.set_read_timeout(Some(budget));
+    let deadline = Instant::now() + budget;
+    let mut sink = [0u8; 4096];
+    let mut drained = 0usize;
+    const MAX_DRAIN_BYTES: usize = 256 * 1024;
+    while Instant::now() < deadline && drained < MAX_DRAIN_BYTES {
         match stream.read(&mut sink) {
             Ok(0) => break,
-            Ok(_) => continue,
+            Ok(n) => drained += n,
             Err(_) => break,
         }
     }
+}
+
+fn reject_connection(mut stream: TcpStream, status: &str, body: &[u8], drain_budget: Duration) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(20)));
+    let _ = write_http(&mut stream, status, "text/plain; charset=utf-8", body);
+    drain_and_shutdown(&mut stream, drain_budget);
 }
 
 /// Identifies supported image formats by magic bytes only.
@@ -895,8 +1013,11 @@ pub fn sniff_image(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
     if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
         return Some(("webp", "image/webp"));
     }
-    if bytes.starts_with(b"BM") {
-        return Some(("bmp", "image/bmp"));
+    if bytes.len() >= 26 && &bytes[0..2] == b"BM" && bytes[6..10] == [0, 0, 0, 0] {
+        let dib_size = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]);
+        if matches!(dib_size, 12 | 40 | 52 | 56 | 108 | 124) {
+            return Some(("bmp", "image/bmp"));
+        }
     }
     None
 }
@@ -906,7 +1027,7 @@ fn ingest_text(
     text: &str,
     source_label: &str,
     on_event: &Arc<dyn Fn(LanEvent) + Send + Sync>,
-) {
+) -> bool {
     let hash = crate::models::sha256_hex(text.as_bytes());
     let mut summary = text.trim().replace(['\r', '\n'], " ");
     if summary.chars().count() > 80 {
@@ -939,6 +1060,7 @@ fn ingest_text(
             "✗ 无法保存来自【{source_label}】的文本"
         )));
     }
+    inserted
 }
 
 fn ingest_image(
@@ -956,8 +1078,22 @@ fn ingest_image(
     let file_name = format!("{hash}.{ext}");
     let rel_path = format!("images/{file_name}");
     let full_path = images_dir.join(&file_name);
-    if !full_path.exists() && std::fs::write(&full_path, bytes).is_err() {
-        return false;
+    if !full_path.exists() {
+        static IMAGE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = IMAGE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = images_dir.join(format!("{file_name}.tmp.{}.{seq}", std::process::id()));
+        let write_res = (|| -> std::io::Result<()> {
+            let mut file = std::fs::File::create(&tmp_path)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if write_res.is_err() || std::fs::rename(&tmp_path, &full_path).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            if !full_path.exists() {
+                return false;
+            }
+        }
     }
 
     let mut item = ClipboardItem {
@@ -987,13 +1123,14 @@ fn ingest_image(
 }
 
 fn build_mobile_web_app_html(token: &str) -> String {
+    let version = APP_VERSION;
     format!(
         r#"<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
-<title>ClipVertex v0.1 局域网双向快传</title>
+<title>ClipVertex v{version} 局域网双向快传</title>
 <style>
 *{{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent;}}
 body{{background:#111114;color:#f4f4f5;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;padding:16px;max-width:560px;margin:0 auto;}}
@@ -1018,7 +1155,7 @@ textarea:focus{{border-color:#3b82f6;}}
 </head>
 <body>
 <div class="hdr">
-  <div class="brand">ClipVertex 局域网快传 <span class="badge">v0.1 离线直连</span></div>
+  <div class="brand">ClipVertex 局域网快传 <span class="badge">v{version} 离线直连</span></div>
   <button class="copy-btn" id="refreshBtn">刷新</button>
 </div>
 <div class="card">
@@ -1039,24 +1176,37 @@ const TOKEN = "{token}";
 function makeEl(tag, cls){{const el=document.createElement(tag);if(cls)el.className=cls;return el;}}
 function toast(msg){{const t=document.getElementById('toast');t.textContent=msg;t.style.display='block';setTimeout(function(){{t.style.display='none';}},2200);}}
 async function sendText(){{
-  const el=document.getElementById('txtInput');const val=el.value.trim();if(!val)return;
-  const r=await fetch('/api/text?t='+encodeURIComponent(TOKEN),{{method:'POST',body:val}});
-  if(r.ok){{el.value='';toast('已秒传至电脑剪贴板');loadItems();}}
+  const el=document.getElementById('txtInput');const val=el.value;if(!val||!val.trim())return;
+  try{{
+    const r=await fetch('/api/text',{{method:'POST',headers:{{'X-ClipVertex-Token':TOKEN}},body:val}});
+    if(r.ok){{el.value='';toast('已秒传至电脑剪贴板');loadItems();}}
+    else{{toast('发送失败 ('+r.status+')');}}
+  }}catch(e){{toast('发送失败');}}
 }}
 async function sendImage(input){{
   const file=input.files[0];if(!file)return;
   toast('正在直传图片...');
-  const buf=await file.arrayBuffer();
-  const r=await fetch('/api/image?t='+encodeURIComponent(TOKEN),{{method:'POST',body:buf}});
-  if(r.ok){{input.value='';toast('图片已直传至电脑');loadItems();}}
+  try{{
+    const buf=await file.arrayBuffer();
+    const r=await fetch('/api/image',{{method:'POST',headers:{{'X-ClipVertex-Token':TOKEN}},body:buf}});
+    if(r.ok){{input.value='';toast('图片已直传至电脑');loadItems();}}
+    else{{input.value='';toast('图片发送失败 ('+r.status+')');}}
+  }}catch(e){{input.value='';toast('图片发送失败');}}
+}}
+function fallbackCopy(t){{
+  const ta=document.createElement('textarea');ta.value=t;ta.style.position='fixed';ta.style.opacity='0';
+  document.body.appendChild(ta);ta.focus();ta.select();
+  const ok=document.execCommand('copy');document.body.removeChild(ta);
+  toast(ok?'已复制':'复制失败');
 }}
 function copyTxt(t){{
-  if(navigator.clipboard){{navigator.clipboard.writeText(t).then(function(){{toast('已复制到手机剪贴板');}});}}
-  else{{const ta=document.createElement('textarea');ta.value=t;document.body.appendChild(ta);ta.select();document.execCommand('copy');document.body.removeChild(ta);toast('已复制');}}
+  if(navigator.clipboard&&navigator.clipboard.writeText){{navigator.clipboard.writeText(t).then(function(){{toast('已复制到手机剪贴板');}}).catch(function(){{fallbackCopy(t);}});}}
+  else{{fallbackCopy(t);}}
 }}
 async function loadItems(){{
   try{{
-    const r=await fetch('/api/items?t='+encodeURIComponent(TOKEN));
+    const r=await fetch('/api/items',{{headers:{{'X-ClipVertex-Token':TOKEN}}}});
+    if(!r.ok)return;
     const arr=await r.json();
     document.getElementById('cnt').textContent=arr.length+' 条';
     const box=document.getElementById('list');
