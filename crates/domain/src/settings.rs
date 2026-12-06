@@ -266,10 +266,6 @@ pub fn migrate_storage_directory(
 
     copy_if_missing("clipboard.db")?;
     copy_if_missing("clipboard.db-wal")?;
-    if !new_path.join("clipboard.db").exists() {
-        copy_if_missing("clipvault.db")?;
-        copy_if_missing("clipvault.db-wal")?;
-    }
 
     copy_subdir_if_missing(old_path, new_path, "images")?;
     copy_subdir_if_missing(old_path, new_path, "app-icons")?;
@@ -402,7 +398,7 @@ fn parse_settings_bytes_with_meta(bytes: &[u8]) -> Option<(AppSettings, bool)> {
 }
 
 fn dir_has_db(dir: &Path) -> bool {
-    dir.join("clipboard.db").is_file() || dir.join("clipvault.db").is_file()
+    dir.join("clipboard.db").is_file()
 }
 
 fn dir_has_legacy_data(dir: &Path) -> bool {
@@ -433,10 +429,6 @@ fn load_settings_from_root_with_local_data(
     let local = data_dir.join("settings.json");
     let legacy_root_config = app_root.join("settings.json");
     let local_clipvertex = local_app_data.join("ClipVertex").join("settings.json");
-    let legacy_copybox = local_app_data.join("CopyBox").join("settings.json");
-    let legacy_clipvault = local_app_data.join("ClipVault").join("settings.json");
-    let legacy_data_copybox = local_app_data.join("CopyBox").join("Data");
-    let legacy_data_clipvault = local_app_data.join("ClipVault").join("Data");
 
     let (target, loaded_from_legacy, loaded_from_app_root) = if local.exists() {
         (local.clone(), false, false)
@@ -444,10 +436,6 @@ fn load_settings_from_root_with_local_data(
         (legacy_root_config, true, true)
     } else if local_clipvertex.exists() {
         (local_clipvertex, true, false)
-    } else if legacy_copybox.exists() {
-        (legacy_copybox, true, false)
-    } else if legacy_clipvault.exists() {
-        (legacy_clipvault, true, false)
     } else {
         (local.clone(), false, false)
     };
@@ -496,10 +484,8 @@ fn load_settings_from_root_with_local_data(
     if parsed_ok {
         let original_dir = settings.storage_directory.clone();
         let norm_orig = normalize_path_str(&original_dir);
-        let is_legacy_default = !original_dir.trim().is_empty()
-            && (norm_orig == normalize_path_str(&legacy_data_copybox.to_string_lossy())
-                || norm_orig == normalize_path_str(&legacy_data_clipvault.to_string_lossy())
-                || norm_orig == normalize_path_str(&app_root_str));
+        let is_legacy_default =
+            !original_dir.trim().is_empty() && norm_orig == normalize_path_str(&app_root_str);
 
         if !had_follow_prop {
             let is_same_root = original_dir.trim().is_empty()
@@ -520,15 +506,10 @@ fn load_settings_from_root_with_local_data(
                     if try_migrate_first_legacy_data(&[app_root], &default_root) {
                         report.migrated_storage = true;
                     }
-                } else if loaded_from_legacy && is_legacy_default && !loaded_from_app_root {
-                    if try_migrate_first_legacy_data(&[Path::new(&original_dir)], &default_root) {
-                        report.migrated_storage = true;
-                    }
                 } else if loaded_from_legacy
-                    && try_migrate_first_legacy_data(
-                        &[&legacy_data_copybox, &legacy_data_clipvault],
-                        &default_root,
-                    )
+                    && is_legacy_default
+                    && !loaded_from_app_root
+                    && try_migrate_first_legacy_data(&[Path::new(&original_dir)], &default_root)
                 {
                     report.migrated_storage = true;
                 }
@@ -561,17 +542,13 @@ fn load_settings_from_root_with_local_data(
         }
     } else {
         settings.storage_directory = default_root_str;
-        if !target.exists() && !local.exists() && !dir_has_db(&default_root) {
-            if dir_has_db(app_root) {
-                if try_migrate_first_legacy_data(&[app_root], &default_root) {
-                    report.migrated_storage = true;
-                }
-            } else if try_migrate_first_legacy_data(
-                &[&legacy_data_copybox, &legacy_data_clipvault],
-                &default_root,
-            ) {
-                report.migrated_storage = true;
-            }
+        if !target.exists()
+            && !local.exists()
+            && !dir_has_db(&default_root)
+            && dir_has_db(app_root)
+            && try_migrate_first_legacy_data(&[app_root], &default_root)
+        {
+            report.migrated_storage = true;
         }
     }
 

@@ -761,21 +761,11 @@ impl DatabaseService {
     }
 }
 
-fn resolve_db_path(storage_dir: &Path) -> PathBuf {
-    let default_db = storage_dir.join("clipboard.db");
-    let alias_db = storage_dir.join("clipvault.db");
-    if !default_db.exists() && alias_db.exists() {
-        alias_db
-    } else {
-        default_db
-    }
-}
-
 fn open_inner(storage_dir: &Path) -> CoreResult<DbInner> {
     fs::create_dir_all(storage_dir)?;
     fs::create_dir_all(storage_dir.join("images"))?;
     fs::create_dir_all(storage_dir.join("app-icons"))?;
-    let db_path = resolve_db_path(storage_dir);
+    let db_path = storage_dir.join("clipboard.db");
     let conn = Connection::open(&db_path)?;
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;

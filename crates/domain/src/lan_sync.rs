@@ -559,7 +559,6 @@ fn handle_client(mut stream: TcpStream, peer: SocketAddr, shared: &Shared) {
     let provided = head
         .headers
         .get("x-clipvertex-token")
-        .or_else(|| head.headers.get("x-copybox-token"))
         .map(String::as_str)
         .or_else(|| head.query.get("t").map(String::as_str))
         .unwrap_or("");

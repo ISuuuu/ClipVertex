@@ -346,7 +346,7 @@ fn udp_peer_packet_is_ingested() {
 }
 
 #[test]
-fn copybox_token_header_duplicate_content_length_and_missing_image_404() {
+fn token_header_duplicate_content_length_and_missing_image_404() {
     let dir = TempDir::new("http_edge");
     let db = Arc::new(DatabaseService::open(&dir).expect("db"));
 
@@ -361,16 +361,16 @@ fn copybox_token_header_duplicate_content_length_and_missing_image_404() {
 
     let mut server = start_server(db, true, None, 16, Duration::from_secs(3));
 
-    // Legacy X-CopyBox-Token header must authenticate.
-    let copybox_ok = http_request(
+    // X-ClipVertex-Token header must authenticate.
+    let token_ok = http_request(
         server.active_port,
         "GET",
         "/api/items",
         None,
-        &[("X-CopyBox-Token", server.session_token.clone())],
+        &[("X-ClipVertex-Token", server.session_token.clone())],
         &[],
     );
-    assert!(body_text(&copybox_ok).contains("200 OK"));
+    assert!(body_text(&token_ok).contains("200 OK"));
 
     // Duplicate Content-Length header must be rejected with 400 Bad Request.
     let dup_cl = http_request(

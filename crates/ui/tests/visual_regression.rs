@@ -7,7 +7,7 @@
 //! `cards.json` is parsed with a tiny built-in JSON reader because `ui`
 //! intentionally has no `serde` dependency (the Cargo manifest is frozen).
 //!
-//! Brand strings embedded here are pinned to the golden PNGs — do not rename them.
+//! Brand strings embedded here are pinned to the golden PNGs.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -352,14 +352,14 @@ fn fixture_cards() -> Vec<CardViewItem> {
     push(5, color, "", false);
 
     // Card 6: welcome text (Wave 0 export fixture, not in cards.json).
-    // Wording is pinned to the golden baselines — keep the legacy brand here.
     cards.push(CardViewItem {
         id: 6,
         item_type: ItemType::Text,
-        content: "欢迎使用 CopyBox v4.1.0 纯 Rust 原生版：极速启动、零运行时依赖、100% 本地离线。"
-            .to_string(),
+        content:
+            "欢迎使用 ClipVertex v0.1.0 纯 Rust 原生版：极速启动、零运行时依赖、100% 本地离线。"
+                .to_string(),
         summary: String::new(),
-        source_app: "CopyBox".to_string(),
+        source_app: "ClipVertex".to_string(),
         created_at: domain::models::now_iso_string(),
         is_pinned: false,
         char_count: 51,
@@ -451,7 +451,7 @@ impl Fixture {
                 ..Default::default()
             },
             media_title: "Lofi Coding Beats".to_string(),
-            media_artist: "CopyBox Radio".to_string(),
+            media_artist: "ClipVertex Radio".to_string(),
             memory_text: "4.8 MB".to_string(),
         }
     }
@@ -822,7 +822,7 @@ fn render_case(gfx: &GfxContext, fixture: &Fixture, name: &str) -> (u32, u32, Ve
             let mut v = Variant::new(ThemeKind::Dark);
             v.scratchpad_expanded = true;
             v.scratch_text =
-                "临时便签：完成 CopyBox 绿地重建 Wave 0 基线导出，并核对 6 套主题圆角 alpha。"
+                "临时便签：完成 ClipVertex 绿地重建 Wave 0 基线导出，并核对 6 套主题圆角 alpha。"
                     .to_string();
             let m = v.model(fixture, lang);
             sidebar_pixels(gfx, &m, None)

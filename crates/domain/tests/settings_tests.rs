@@ -143,61 +143,46 @@ fn wal_safe_storage_migration_copies_committed_rows() {
 }
 
 #[test]
-fn legacy_search_order_and_data_migration_work() {
+fn settings_search_order_prefers_portable_data_then_root_then_local_appdata() {
     let app_root = TempDir::new("legacy_app");
     let local_app = TempDir::new("legacy_local");
 
-    let clipvault_dir = local_app.join("ClipVault");
-    let copybox_dir = local_app.join("CopyBox");
     let clipvertex_dir = local_app.join("ClipVertex");
-    fs::create_dir_all(&clipvault_dir).expect("clipvault");
-    fs::create_dir_all(&copybox_dir).expect("copybox");
     fs::create_dir_all(&clipvertex_dir).expect("clipvertex");
-
     write_settings(
-        &clipvault_dir,
-        r#"{"Language":"zh-CN","MaxHistoryCount":111}"#,
-    );
-    write_settings(
-        &copybox_dir,
-        r#"{"Language":"en-US","MaxHistoryCount":222}"#,
+        &clipvertex_dir,
+        r#"{"Language":"en-US","MaxHistoryCount":111}"#,
     );
 
-    // Seed CopyBox\Data database.
-    let copybox_data = copybox_dir.join("Data");
-    {
-        let db = DatabaseService::open(&copybox_data).expect("copybox db");
-        let mut item = ClipboardItem {
-            item_type: ItemType::Text,
-            content: "from copybox data".to_string(),
-            summary: "copybox".to_string(),
-            ..Default::default()
-        };
-        db.insert_item(&mut item).expect("insert copybox");
-    }
-
+    // 1. Falls back to %LOCALAPPDATA%\ClipVertex\settings.json when portable dirs have none.
     let mgr = SettingsManager::load_with_local_data(
         app_root.to_path_buf(),
         local_app.to_path_buf(),
         false,
     );
     assert!(mgr.report.loaded_from_legacy);
-    assert!(mgr.report.migrated_storage);
     assert_eq!(mgr.settings.language, "en-US");
-    assert_eq!(mgr.settings.max_history_count, 222);
+    assert_eq!(mgr.settings.max_history_count, 111);
 
-    let migrated_db = DatabaseService::open(data_dir(&app_root)).expect("open migrated");
-    let items = migrated_db.get_recent_items("", "all", 50).expect("query");
-    assert!(items.iter().any(|i| i.content == "from copybox data"));
-
-    // ClipVertex local appdata takes priority over CopyBox.
-    write_settings(&clipvertex_dir, r#"{"MaxHistoryCount":333}"#);
+    // 2. App root settings.json takes priority over %LOCALAPPDATA%\ClipVertex.
+    write_settings(&app_root, r#"{"MaxHistoryCount":222}"#);
     let mgr2 = SettingsManager::load_with_local_data(
         app_root.to_path_buf(),
         local_app.to_path_buf(),
         false,
     );
-    assert_eq!(mgr2.settings.max_history_count, 333);
+    assert!(mgr2.report.loaded_from_legacy);
+    assert_eq!(mgr2.settings.max_history_count, 222);
+
+    // 3. Portable data/settings.json takes highest priority.
+    write_settings(&data_dir(&app_root), r#"{"MaxHistoryCount":333}"#);
+    let mgr3 = SettingsManager::load_with_local_data(
+        app_root.to_path_buf(),
+        local_app.to_path_buf(),
+        false,
+    );
+    assert!(!mgr3.report.loaded_from_legacy);
+    assert_eq!(mgr3.settings.max_history_count, 333);
 }
 
 #[test]
@@ -292,7 +277,7 @@ fn sanitize_strips_null_values_and_save_falls_back_on_permission_denied() {
 }
 
 #[test]
-fn migrate_storage_directory_handles_clipvault_wal_and_ignores_shm() {
+fn migrate_storage_directory_handles_clipboard_wal_and_ignores_shm() {
     let dir = TempDir::new("wal_rules");
     let old = dir.join("old");
     let new1 = dir.join("new1");
@@ -300,22 +285,27 @@ fn migrate_storage_directory_handles_clipvault_wal_and_ignores_shm() {
     fs::create_dir_all(&old).expect("old");
     fs::create_dir_all(&new2).expect("new2");
 
-    fs::write(old.join("clipvault.db"), b"cv-db").expect("db");
-    fs::write(old.join("clipvault.db-wal"), b"cv-wal").expect("wal");
-    fs::write(old.join("clipvault.db-shm"), b"cv-shm").expect("shm");
+    fs::write(old.join("clipboard.db"), b"cb-db").expect("db");
+    fs::write(old.join("clipboard.db-wal"), b"cb-wal").expect("wal");
     fs::write(old.join("clipboard.db-shm"), b"cb-shm").expect("cb-shm");
 
     settings::migrate_storage_directory(&old, &new1, None).expect("migrate new1");
-    assert!(new1.join("clipvault.db").is_file());
-    assert!(new1.join("clipvault.db-wal").is_file());
-    assert!(!new1.join("clipvault.db-shm").exists());
+    assert!(new1.join("clipboard.db").is_file());
+    assert!(new1.join("clipboard.db-wal").is_file());
     assert!(!new1.join("clipboard.db-shm").exists());
 
-    // When destination already has clipboard.db, clipvault.db must be skipped.
+    // Existing destination clipboard.db / clipboard.db-wal must not be overwritten.
     fs::write(new2.join("clipboard.db"), b"existing").expect("existing clipboard.db");
+    fs::write(new2.join("clipboard.db-wal"), b"existing-wal").expect("existing wal");
     settings::migrate_storage_directory(&old, &new2, None).expect("migrate new2");
-    assert!(!new2.join("clipvault.db").exists());
-    assert!(!new2.join("clipvault.db-wal").exists());
+    assert_eq!(
+        fs::read(new2.join("clipboard.db")).expect("read db"),
+        b"existing"
+    );
+    assert_eq!(
+        fs::read(new2.join("clipboard.db-wal")).expect("read wal"),
+        b"existing-wal"
+    );
 }
 
 #[test]
