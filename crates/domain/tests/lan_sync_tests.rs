@@ -2,13 +2,15 @@ mod common;
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream, UdpSocket};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use common::TempDir;
 use domain::database::DatabaseService;
 use domain::lan_crypto;
-use domain::lan_sync::{LanEvent, LanSyncOptions, LanSyncServer};
+use domain::lan_sync::{sniff_image, LanEvent, LanSyncOptions, LanSyncServer};
 use domain::models::{ClipboardItem, ItemType};
+use domain::APP_VERSION;
 
 fn start_server(
     db: Arc<DatabaseService>,
@@ -70,7 +72,7 @@ fn body_text(response: &[u8]) -> String {
 
 #[test]
 fn unauthenticated_huge_body_is_rejected_immediately() {
-    let dir = common::temp_dir("auth");
+    let dir = TempDir::new("auth");
     let db = Arc::new(DatabaseService::open(&dir).expect("db"));
     let mut server = start_server(db, true, None, 16, Duration::from_secs(3));
 
@@ -81,12 +83,11 @@ fn unauthenticated_huge_body_is_rejected_immediately() {
     assert!(text.contains("403 Forbidden"), "got: {text}");
     assert!(started.elapsed() < Duration::from_secs(2));
     server.stop();
-    common::cleanup(&dir);
 }
 
 #[test]
 fn authorized_text_is_stored_with_original_whitespace() {
-    let dir = common::temp_dir("text");
+    let dir = TempDir::new("text");
     let db = Arc::new(DatabaseService::open(&dir).expect("db"));
     let mut server = start_server(db.clone(), true, None, 16, Duration::from_secs(3));
 
@@ -108,12 +109,11 @@ fn authorized_text_is_stored_with_original_whitespace() {
         .expect("payload stored verbatim");
     assert_eq!(stored.item_type, ItemType::Text);
     server.stop();
-    common::cleanup(&dir);
 }
 
 #[test]
 fn truncated_body_returns_400() {
-    let dir = common::temp_dir("truncated");
+    let dir = TempDir::new("truncated");
     let db = Arc::new(DatabaseService::open(&dir).expect("db"));
     let server = start_server(db, true, None, 16, Duration::from_secs(3));
 
@@ -127,12 +127,11 @@ fn truncated_body_returns_400() {
     let mut response = String::new();
     stream.read_to_string(&mut response).expect("read");
     assert!(response.contains("400 Bad Request"), "got: {response}");
-    common::cleanup(&dir);
 }
 
 #[test]
 fn image_magic_is_enforced_and_served_by_id() {
-    let dir = common::temp_dir("image");
+    let dir = TempDir::new("image");
     let db = Arc::new(DatabaseService::open(&dir).expect("db"));
     let mut server = start_server(db.clone(), true, None, 16, Duration::from_secs(3));
 
@@ -173,12 +172,11 @@ fn image_magic_is_enforced_and_served_by_id() {
     assert!(header.contains("image/png"));
     assert!(header.contains("X-Content-Type-Options: nosniff"));
     server.stop();
-    common::cleanup(&dir);
 }
 
 #[test]
 fn auto_mask_masks_text_and_ocr_text() {
-    let dir = common::temp_dir("mask");
+    let dir = TempDir::new("mask");
     let db = Arc::new(DatabaseService::open(&dir).expect("db"));
 
     let mut text = ClipboardItem {
@@ -212,12 +210,11 @@ fn auto_mask_masks_text_and_ocr_text() {
     assert!(!text.contains("13812345678"), "ocr text must be masked");
     assert!(text.contains("138••••5678"), "masked ocr visible");
     server.stop();
-    common::cleanup(&dir);
 }
 
 #[test]
-fn web_page_uses_text_content_only() {
-    let dir = common::temp_dir("html");
+fn web_page_uses_text_content_only_and_modern_auth_headers() {
+    let dir = TempDir::new("html");
     let db = Arc::new(DatabaseService::open(&dir).expect("db"));
     let mut server = start_server(db, true, None, 16, Duration::from_secs(3));
     let response = http_request(
@@ -232,13 +229,20 @@ fn web_page_uses_text_content_only() {
     assert!(html.contains("200 OK"));
     assert!(html.contains("textContent"));
     assert!(!html.contains("innerHTML"));
+    assert!(html.contains(&format!("v{APP_VERSION}")));
+    assert!(html.contains("'X-ClipVertex-Token':TOKEN"));
+    assert!(!html.contains("/api/items?t="));
+    assert!(!html.contains("/api/text?t="));
+    assert!(!html.contains("/api/image?t="));
+    assert!(html.contains("el.value;if(!val||!val.trim())return;"));
+    assert!(html.contains("if(!r.ok)return;"));
+    assert!(html.contains("execCommand('copy')"));
     server.stop();
-    common::cleanup(&dir);
 }
 
 #[test]
 fn chunked_and_oversized_bodies_are_rejected() {
-    let dir = common::temp_dir("limits");
+    let dir = TempDir::new("limits");
     let db = Arc::new(DatabaseService::open(&dir).expect("db"));
     let mut server = start_server(db, true, None, 16, Duration::from_secs(3));
 
@@ -259,12 +263,11 @@ fn chunked_and_oversized_bodies_are_rejected() {
     let response = send_raw(server.active_port, oversized.as_bytes());
     assert!(body_text(&response).contains("413 Payload Too Large"));
     server.stop();
-    common::cleanup(&dir);
 }
 
 #[test]
 fn connection_limit_returns_503() {
-    let dir = common::temp_dir("connlimit");
+    let dir = TempDir::new("connlimit");
     let db = Arc::new(DatabaseService::open(&dir).expect("db"));
     let mut server = start_server(db, true, None, 1, Duration::from_secs(3));
 
@@ -293,12 +296,11 @@ fn connection_limit_returns_503() {
 
     drop(slow);
     server.stop();
-    common::cleanup(&dir);
 }
 
 #[test]
 fn weak_or_missing_peer_pin_disables_udp() {
-    let dir = common::temp_dir("pin");
+    let dir = TempDir::new("pin");
     let db = Arc::new(DatabaseService::open(&dir).expect("db"));
 
     let without_pin = start_server(db.clone(), true, None, 16, Duration::from_secs(2));
@@ -313,12 +315,11 @@ fn weak_or_missing_peer_pin_disables_udp() {
     let callback: Arc<dyn Fn(LanEvent) + Send + Sync> = Arc::new(|_| {});
     let result = LanSyncServer::start_with_options(options, db, callback);
     assert!(result.is_err(), "weak PIN must refuse to start");
-    common::cleanup(&dir);
 }
 
 #[test]
 fn udp_peer_packet_is_ingested() {
-    let dir = common::temp_dir("udp");
+    let dir = TempDir::new("udp");
     let db = Arc::new(DatabaseService::open(&dir).expect("db"));
     let mut server = start_server(db.clone(), true, Some("123456"), 16, Duration::from_secs(2));
     assert!(server.udp_enabled());
@@ -342,5 +343,142 @@ fn udp_peer_packet_is_ingested() {
     }
     assert!(found, "UDP packet should be ingested");
     server.stop();
-    common::cleanup(&dir);
+}
+
+#[test]
+fn copybox_token_header_duplicate_content_length_and_missing_image_404() {
+    let dir = TempDir::new("http_edge");
+    let db = Arc::new(DatabaseService::open(&dir).expect("db"));
+
+    let mut missing_img = ClipboardItem {
+        item_type: ItemType::Image,
+        content: "images/does_not_exist.png".to_string(),
+        summary: "missing".to_string(),
+        ..Default::default()
+    };
+    db.insert_item(&mut missing_img)
+        .expect("insert missing img");
+
+    let mut server = start_server(db, true, None, 16, Duration::from_secs(3));
+
+    // Legacy X-CopyBox-Token header must authenticate.
+    let copybox_ok = http_request(
+        server.active_port,
+        "GET",
+        "/api/items",
+        None,
+        &[("X-CopyBox-Token", server.session_token.clone())],
+        &[],
+    );
+    assert!(body_text(&copybox_ok).contains("200 OK"));
+
+    // Duplicate Content-Length header must be rejected with 400 Bad Request.
+    let dup_cl = http_request(
+        server.active_port,
+        "POST",
+        "/api/text",
+        Some(&server.session_token),
+        &[("Content-Length", "5".to_string())],
+        b"hello",
+    );
+    assert!(body_text(&dup_cl).contains("400 Bad Request"));
+
+    // Missing image file on disk must return 404 Not Found.
+    let img_404 = http_request(
+        server.active_port,
+        "GET",
+        &format!("/api/img?id={}&t={}", missing_img.id, server.session_token),
+        None,
+        &[],
+        &[],
+    );
+    assert!(body_text(&img_404).contains("404 Not Found"));
+    server.stop();
+}
+
+#[test]
+fn sniff_image_validates_bmp_strictly() {
+    assert!(sniff_image(b"BM25 fake text header that is long enough").is_none());
+    assert!(sniff_image(b"BMshort").is_none());
+
+    // Valid minimal 26-byte BMP with reserved bytes = 0 and DIB size = 40.
+    let mut valid_bmp = vec![0u8; 26];
+    valid_bmp[0] = b'B';
+    valid_bmp[1] = b'M';
+    valid_bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+    assert_eq!(sniff_image(&valid_bmp), Some(("bmp", "image/bmp")));
+
+    // Non-zero reserved bytes or bogus DIB size must fail.
+    let mut bad_reserved = valid_bmp.clone();
+    bad_reserved[6] = 1;
+    assert!(sniff_image(&bad_reserved).is_none());
+
+    let mut bad_dib = valid_bmp;
+    bad_dib[14..18].copy_from_slice(&999u32.to_le_bytes());
+    assert!(sniff_image(&bad_dib).is_none());
+}
+
+#[test]
+fn udp_bind_failure_emits_status_and_rate_limiter_blocks_flood() {
+    let dir = TempDir::new("udp_guard");
+    let db = Arc::new(DatabaseService::open(&dir).expect("db"));
+
+    // Occupy a UDP port so start_udp fails to bind and emits LanEvent::Status.
+    let occupier = UdpSocket::bind("127.0.0.1:0").expect("bind occupier");
+    let occupied_port = occupier.local_addr().expect("addr").port();
+    let statuses: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let statuses_clone = statuses.clone();
+    let callback: Arc<dyn Fn(LanEvent) + Send + Sync> = Arc::new(move |ev| {
+        if let LanEvent::Status(msg) = ev {
+            statuses_clone.lock().expect("lock").push(msg);
+        }
+    });
+    let options = LanSyncOptions {
+        bind_ip: "127.0.0.1".to_string(),
+        preferred_port: 0,
+        lan_peer_pin: Some("123456".to_string()),
+        udp_bind_ip: "127.0.0.1".to_string(),
+        udp_port: occupied_port,
+        ..Default::default()
+    };
+    let mut failed_udp_srv =
+        LanSyncServer::start_with_options(options, db.clone(), callback).expect("http starts");
+    assert!(!failed_udp_srv.udp_enabled());
+    assert!(!statuses.lock().expect("lock").is_empty());
+    failed_udp_srv.stop();
+    drop(occupier);
+
+    // Rate limiting: flooding bad packets from localhost drops later packets before PBKDF2.
+    let mut server = start_server(db.clone(), true, Some("123456"), 16, Duration::from_secs(2));
+    let addr = server.udp_local_addr().expect("udp addr");
+    let sender = UdpSocket::bind("127.0.0.1:0").expect("sender");
+    for _ in 0..25 {
+        let _ = sender.send_to(b"CBV4_garbage_packet", addr);
+    }
+    std::thread::sleep(Duration::from_millis(80));
+    let valid_packet =
+        lan_crypto::encrypt_peer_packet("blocked after flood", "123456", "flooder").expect("enc");
+    sender.send_to(&valid_packet, addr).expect("send valid");
+    std::thread::sleep(Duration::from_millis(120));
+    let items = db.get_recent_items("", "all", 50).expect("query");
+    assert!(
+        !items.iter().any(|i| i.content == "blocked after flood"),
+        "flooded IP should be rate-limited within the window"
+    );
+    server.stop();
+}
+
+#[test]
+fn stop_returns_promptly_even_with_open_idle_connection() {
+    let dir = TempDir::new("stop_fast");
+    let db = Arc::new(DatabaseService::open(&dir).expect("db"));
+    let mut server = start_server(db, true, None, 4, Duration::from_secs(10));
+
+    let _idle = TcpStream::connect(("127.0.0.1", server.active_port)).expect("idle connect");
+    let started = Instant::now();
+    server.stop();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "stop() must not hang waiting on idle client"
+    );
 }

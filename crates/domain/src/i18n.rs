@@ -271,6 +271,7 @@ fn lookup_en(key: &str) -> Option<&'static str> {
         "WindowModeCentered" => "Centered",
         "StoragePathTitle" => "Storage",
         "FollowAppDirCheck" => "App directory",
+        "FollowAppDirLockedTip" => "Locked to the app folder in portable mode",
         "BrowseButton" => "Change",
         "StatusInfoFormat" => "{0} items · {1} pinned · {2} images",
         "AppearanceTitle" => "Appearance",
@@ -439,4 +440,59 @@ fn lookup_en(key: &str) -> Option<&'static str> {
         "TemplateDialogConfirm" => "OK",
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn follow_app_dir_locked_tip_is_translated() {
+        assert_eq!(
+            tr("en-US", "FollowAppDirLockedTip"),
+            "Locked to the app folder in portable mode"
+        );
+        assert_eq!(tr("zh-CN", "FollowAppDirLockedTip"), "已锁定至程序目录");
+    }
+
+    #[test]
+    fn zh_and_en_tables_have_zero_missing_keys() {
+        let src = include_str!("i18n.rs");
+        let (_, body) = src.split_once("fn lookup_zh").expect("lookup_zh");
+        let (zh_part, en_part) = body.split_once("fn lookup_en").expect("lookup_en");
+        let (en_part, _) = en_part.split_once("#[cfg(test)]").expect("tests");
+
+        let collect_keys = |section: &str| -> Vec<String> {
+            let mut keys = Vec::new();
+            for line in section.lines() {
+                let trimmed = line.trim();
+                if let Some((lhs, _)) = trimmed.split_once("=>") {
+                    for part in lhs.split('|') {
+                        let pat = part.trim();
+                        if let Some(inner) = pat.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+                        {
+                            keys.push(inner.to_string());
+                        }
+                    }
+                }
+            }
+            keys
+        };
+
+        let zh_keys = collect_keys(zh_part);
+        let en_keys = collect_keys(en_part);
+        assert!(!zh_keys.is_empty());
+        for key in &zh_keys {
+            assert!(
+                lookup_en(key).is_some(),
+                "missing English translation for key `{key}`"
+            );
+        }
+        for key in &en_keys {
+            assert!(
+                lookup_zh(key).is_some(),
+                "missing Chinese translation for key `{key}`"
+            );
+        }
+    }
 }

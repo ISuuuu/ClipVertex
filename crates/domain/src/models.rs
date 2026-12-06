@@ -179,19 +179,32 @@ pub enum CategoryFilter {
     #[default]
     All,
     Pinned,
+    Text,
+    Code,
     Images,
+    File,
     Custom(String),
 }
 
 impl CategoryFilter {
     /// Parses the legacy `active_category` string (`"all"` / `"pinned"` /
-    /// `"image"` / `"<tag>"`).
+    /// `"text"` / `"code"` / `"image"` / `"file"` / `"tag:<name>"` / `"<tag>"`).
     pub fn from_legacy(raw: &str) -> Self {
-        match raw.trim().to_ascii_lowercase().as_str() {
+        let trimmed = raw.trim();
+        if trimmed
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("tag:"))
+        {
+            return CategoryFilter::Custom(trimmed[4..].trim().to_string());
+        }
+        match trimmed.to_ascii_lowercase().as_str() {
             "" | "all" => CategoryFilter::All,
             "pinned" => CategoryFilter::Pinned,
+            "text" => CategoryFilter::Text,
+            "code" => CategoryFilter::Code,
             "image" | "images" => CategoryFilter::Images,
-            _ => CategoryFilter::Custom(raw.trim().to_string()),
+            "file" | "files" => CategoryFilter::File,
+            _ => CategoryFilter::Custom(trimmed.to_string()),
         }
     }
 }
@@ -238,6 +251,8 @@ pub struct AppSettings {
     pub backdrop_material: BackdropMode,
     pub enable_sound_effects: bool,
     pub scratchpad_content: String,
+    #[serde(default)]
+    pub lan_peer_pin: String,
 
     pub custom_actions: Vec<CustomActionItem>,
 }
@@ -277,6 +292,7 @@ impl Default for AppSettings {
             backdrop_material: BackdropMode::Default,
             enable_sound_effects: false,
             scratchpad_content: String::new(),
+            lan_peer_pin: String::new(),
             custom_actions: vec![
                 CustomActionItem {
                     id: "screenclip".to_string(),
@@ -447,8 +463,12 @@ impl QrMatrix {
     }
 
     pub fn get(&self, x: usize, y: usize) -> bool {
-        self.modules
-            .get(y * self.size + x)
+        if x >= self.size || y >= self.size {
+            return false;
+        }
+        y.checked_mul(self.size)
+            .and_then(|row| row.checked_add(x))
+            .and_then(|idx| self.modules.get(idx))
             .copied()
             .unwrap_or(false)
     }
@@ -473,7 +493,7 @@ pub fn parse_iso_datetime(raw: &str) -> Option<DateTime<Local>> {
         "%Y-%m-%dT%H:%M:%S",
     ] {
         if let Ok(naive) = NaiveDateTime::parse_from_str(trimmed, fmt) {
-            if let Some(dt) = Local.from_local_datetime(&naive).single() {
+            if let Some(dt) = Local.from_local_datetime(&naive).earliest() {
                 return Some(dt);
             }
         }
@@ -532,11 +552,68 @@ mod tests {
 
     #[test]
     fn qr_matrix_bounds_are_safe() {
-        let qr = QrMatrix::new(2, vec![true, false, false, true]);
+        let qr = QrMatrix::new(2, vec![true, false, true, false]);
         assert!(qr.get(0, 0));
         assert!(!qr.get(1, 0));
-        assert!(qr.get(1, 1));
+        assert!(qr.get(0, 1));
+        assert!(!qr.get(1, 1));
+        // Must never wrap x >= size into the next row.
+        assert!(!qr.get(2, 0));
         assert!(!qr.get(9, 9));
+        assert!(!qr.get(usize::MAX, usize::MAX));
+    }
+
+    #[test]
+    fn category_filter_from_legacy_strips_tag_prefix_and_maps_builtins() {
+        assert_eq!(CategoryFilter::from_legacy(""), CategoryFilter::All);
+        assert_eq!(CategoryFilter::from_legacy("  ALL "), CategoryFilter::All);
+        assert_eq!(
+            CategoryFilter::from_legacy("pinned"),
+            CategoryFilter::Pinned
+        );
+        assert_eq!(CategoryFilter::from_legacy("Text"), CategoryFilter::Text);
+        assert_eq!(CategoryFilter::from_legacy("CODE"), CategoryFilter::Code);
+        assert_eq!(CategoryFilter::from_legacy("image"), CategoryFilter::Images);
+        assert_eq!(
+            CategoryFilter::from_legacy("Images"),
+            CategoryFilter::Images
+        );
+        assert_eq!(CategoryFilter::from_legacy("file"), CategoryFilter::File);
+        assert_eq!(CategoryFilter::from_legacy("Files"), CategoryFilter::File);
+        assert_eq!(
+            CategoryFilter::from_legacy("tag:工作"),
+            CategoryFilter::Custom("工作".to_string())
+        );
+        assert_eq!(
+            CategoryFilter::from_legacy("TAG:all"),
+            CategoryFilter::Custom("all".to_string())
+        );
+        assert_eq!(
+            CategoryFilter::from_legacy("tag:"),
+            CategoryFilter::Custom(String::new())
+        );
+        assert_eq!(
+            CategoryFilter::from_legacy("custom_name"),
+            CategoryFilter::Custom("custom_name".to_string())
+        );
+    }
+
+    #[test]
+    fn settings_lan_peer_pin_defaults_and_roundtrips() {
+        let def = AppSettings::default();
+        assert_eq!(def.lan_peer_pin, "");
+
+        let raw = r#"{"LanPeerPin": "secret-99"}"#;
+        let parsed: AppSettings = serde_json::from_str(raw).expect("parse LanPeerPin");
+        assert_eq!(parsed.lan_peer_pin, "secret-99");
+    }
+
+    #[test]
+    fn parse_iso_datetime_handles_rfc3339_and_naive() {
+        assert!(parse_iso_datetime("").is_none());
+        assert!(parse_iso_datetime("2025-06-01T12:30:00Z").is_some());
+        assert!(parse_iso_datetime("2025-06-01 12:30:00.123").is_some());
+        assert!(parse_iso_datetime("2025-06-01T12:30:00").is_some());
     }
 
     #[test]

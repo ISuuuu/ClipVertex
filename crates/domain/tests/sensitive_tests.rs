@@ -103,3 +103,81 @@ fn benign_text_is_untouched() {
         assert_eq!(result.masked_text, text);
     }
 }
+
+#[test]
+fn quoted_passwords_with_spaces_and_delimiters_and_empty_user_urls() {
+    let double_q = inspect_and_mask(r#"password = "my pass, with; spaces""#);
+    assert!(double_q.is_sensitive);
+    assert!(!double_q.masked_text.contains("my pass"));
+    assert!(!double_q.masked_text.contains("spaces"));
+    assert!(double_q.masked_text.contains("\"m••••••s\""));
+
+    let single_q = inspect_and_mask("pwd='secret, value; 42'");
+    assert!(single_q.is_sensitive);
+    assert!(!single_q.masked_text.contains("secret"));
+    assert!(single_q.masked_text.contains("'s••••••2'"));
+
+    let redis = inspect_and_mask("redis://:mysecretpass@127.0.0.1:6379/0");
+    assert!(redis.is_sensitive);
+    assert_eq!(redis.badge_key, "MaskTagPassword");
+    assert!(!redis.masked_text.contains("mysecretpass"));
+    assert!(redis.masked_text.contains("redis://:••••••••@127.0.0.1"));
+}
+
+#[test]
+fn tokens_preserve_trailing_dash_underscore_and_respect_boundaries() {
+    let api_dash = inspect_and_mask("key=sk-abcdefghijkl- done");
+    assert!(api_dash.is_sensitive);
+    assert!(!api_dash.masked_text.contains("abcdefghijkl-"));
+    assert!(api_dash.masked_text.ends_with(" done"));
+
+    let jwt_dash =
+        inspect_and_mask("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig_part_123- next");
+    assert!(jwt_dash.is_sensitive);
+    assert!(!jwt_dash.masked_text.contains("sig_part_123-"));
+    assert!(jwt_dash.masked_text.ends_with(" next"));
+
+    let overlong_akia = inspect_and_mask("AKIA1234567890123456EXTRA");
+    assert!(
+        !overlong_akia.is_sensitive,
+        "overlong AKIA prefix must not false-positive"
+    );
+}
+
+#[test]
+fn higher_priority_inner_span_preserves_and_masks_outer_prefix_and_suffix() {
+    let nested = inspect_and_mask("password=abc-sk-12345678901234");
+    assert!(nested.is_sensitive);
+    assert_eq!(nested.badge_key, "MaskTagApiKey");
+    assert!(!nested.masked_text.contains("abc-"));
+    assert!(!nested.masked_text.contains("12345678901234"));
+    assert!(nested.masked_text.starts_with("password=••••••"));
+    assert_eq!(nested.spans.len(), 2);
+
+    let nested_both = inspect_and_mask("password=abc-eyJaaaaaa.bbbbbb.cccccc!xyz");
+    assert!(nested_both.is_sensitive);
+    assert_eq!(nested_both.badge_key, "MaskTagApiKey");
+    assert!(!nested_both.masked_text.contains("abc-"));
+    assert!(!nested_both.masked_text.contains("!xyz"));
+    assert!(!nested_both.masked_text.contains("bbbbbb"));
+    assert_eq!(nested_both.spans.len(), 3);
+}
+
+#[test]
+fn bank_card_ignores_newlines_and_phone_ignores_hex_and_uuids() {
+    let multiline = inspect_and_mask("4111\n1111\n1111\n1111");
+    assert!(
+        !multiline.is_sensitive,
+        "bank card must not match across newlines"
+    );
+
+    let sha = inspect_and_mask("sha256: e3b0c44298fc13812345678a49b");
+    assert!(!sha.is_sensitive, "hex hash must not match phone");
+
+    let uuid = inspect_and_mask("550e8400-13812345678a-41d4-a716");
+    assert!(!uuid.is_sensitive, "UUID segment must not match phone");
+
+    let cn_adj = inspect_and_mask("联系13812345678即可");
+    assert!(cn_adj.is_sensitive);
+    assert!(cn_adj.masked_text.contains("联系138••••5678即可"));
+}

@@ -2,6 +2,7 @@ mod common;
 
 use std::fs;
 
+use common::TempDir;
 use domain::database::DatabaseService;
 use domain::models::{
     BackdropMode, ClipboardItem, ItemType, MonitorStrategy, ThemeKind, WindowMode,
@@ -14,7 +15,7 @@ fn write_settings(dir: &std::path::Path, body: &str) {
 
 #[test]
 fn loads_v39_partial_and_coerces_unknown_enums() {
-    let dir = common::temp_dir("v39");
+    let dir = TempDir::new("v39");
     let storage = dir.join("store");
     let body = format!(
         r#"{{
@@ -31,7 +32,7 @@ fn loads_v39_partial_and_coerces_unknown_enums() {
     );
     write_settings(&dir, &body);
 
-    let manager = SettingsManager::load_with_root(dir.clone());
+    let manager = SettingsManager::load_with_root(dir.to_path_buf());
     assert_eq!(manager.settings.theme_mode, ThemeKind::Light);
     assert_eq!(manager.settings.window_mode, WindowMode::Sidebar);
     assert_eq!(manager.settings.backdrop_material, BackdropMode::Mica);
@@ -47,13 +48,12 @@ fn loads_v39_partial_and_coerces_unknown_enums() {
         storage.to_string_lossy()
     );
     assert!(!manager.report.recovered_from_corrupt);
-    common::cleanup(&dir);
 }
 
 #[test]
 fn roundtrips_full_v41_settings() {
-    let dir = common::temp_dir("v41");
-    let mut manager = SettingsManager::load_with_root(dir.clone());
+    let dir = TempDir::new("v41");
+    let mut manager = SettingsManager::load_with_root(dir.to_path_buf());
     manager.settings.theme_mode = ThemeKind::Ocean;
     manager.settings.window_mode = WindowMode::Centered;
     manager.settings.backdrop_material = BackdropMode::Acrylic;
@@ -62,7 +62,7 @@ fn roundtrips_full_v41_settings() {
     manager.settings.window_opacity = 0.5;
     manager.save().expect("save");
 
-    let reloaded = SettingsManager::load_with_root(dir.clone());
+    let reloaded = SettingsManager::load_with_root(dir.to_path_buf());
     assert_eq!(reloaded.settings.theme_mode, ThemeKind::Ocean);
     assert_eq!(reloaded.settings.window_mode, WindowMode::Centered);
     assert_eq!(reloaded.settings.backdrop_material, BackdropMode::Acrylic);
@@ -72,16 +72,15 @@ fn roundtrips_full_v41_settings() {
     );
     assert!(!reloaded.settings.auto_mask_sensitive_data);
     assert!((reloaded.settings.window_opacity - 0.5).abs() < 1e-9);
-    common::cleanup(&dir);
 }
 
 #[test]
 fn corrupt_config_is_backed_up_and_reported() {
-    let dir = common::temp_dir("corrupt");
+    let dir = TempDir::new("corrupt");
     let corrupt = b"{ this is definitely not json";
     fs::write(dir.join("settings.json"), corrupt).expect("write corrupt");
 
-    let manager = SettingsManager::load_with_root(dir.clone());
+    let manager = SettingsManager::load_with_root(dir.to_path_buf());
     assert!(manager.report.recovered_from_corrupt);
     let backup = manager
         .report
@@ -91,13 +90,12 @@ fn corrupt_config_is_backed_up_and_reported() {
     assert!(backup.exists(), "corrupt backup must exist");
     assert_eq!(fs::read(&backup).expect("read backup"), corrupt);
     assert_eq!(manager.settings.theme_mode, ThemeKind::Dark);
-    common::cleanup(&dir);
 }
 
 #[test]
 fn save_is_atomic_and_leaves_no_temp_files() {
-    let dir = common::temp_dir("atomic");
-    let manager = SettingsManager::load_with_root(dir.clone());
+    let dir = TempDir::new("atomic");
+    let manager = SettingsManager::load_with_root(dir.to_path_buf());
     manager.save().expect("save");
 
     let mut temp_files = Vec::new();
@@ -112,12 +110,11 @@ fn save_is_atomic_and_leaves_no_temp_files() {
     let saved = fs::read_to_string(dir.join("settings.json")).expect("read saved");
     assert!(saved.contains("\"ThemeMode\""));
     assert!(saved.contains("\"MonitorStrategy\""));
-    common::cleanup(&dir);
 }
 
 #[test]
 fn wal_safe_storage_migration_copies_committed_rows() {
-    let dir = common::temp_dir("migrate");
+    let dir = TempDir::new("migrate");
     let old = dir.join("old");
     fs::create_dir_all(&old).expect("old dir");
     let db = DatabaseService::open(&old).expect("open old db");
@@ -136,5 +133,214 @@ fn wal_safe_storage_migration_copies_committed_rows() {
     let reopened = DatabaseService::open(&new).expect("open migrated db");
     let items = reopened.get_recent_items("", "all", 50).expect("query");
     assert!(items.iter().any(|row| row.content == "migrated payload"));
-    common::cleanup(&dir);
+}
+
+#[test]
+fn legacy_search_order_and_data_migration_work() {
+    let app_root = TempDir::new("legacy_app");
+    let local_app = TempDir::new("legacy_local");
+
+    let clipvault_dir = local_app.join("ClipVault");
+    let copybox_dir = local_app.join("CopyBox");
+    let clipvertex_dir = local_app.join("ClipVertex");
+    fs::create_dir_all(&clipvault_dir).expect("clipvault");
+    fs::create_dir_all(&copybox_dir).expect("copybox");
+    fs::create_dir_all(&clipvertex_dir).expect("clipvertex");
+
+    write_settings(
+        &clipvault_dir,
+        r#"{"Language":"zh-CN","MaxHistoryCount":111}"#,
+    );
+    write_settings(
+        &copybox_dir,
+        r#"{"Language":"en-US","MaxHistoryCount":222}"#,
+    );
+
+    // Seed CopyBox\Data database.
+    let copybox_data = copybox_dir.join("Data");
+    {
+        let db = DatabaseService::open(&copybox_data).expect("copybox db");
+        let mut item = ClipboardItem {
+            item_type: ItemType::Text,
+            content: "from copybox data".to_string(),
+            summary: "copybox".to_string(),
+            ..Default::default()
+        };
+        db.insert_item(&mut item).expect("insert copybox");
+    }
+
+    let mgr = SettingsManager::load_with_local_data(
+        app_root.to_path_buf(),
+        local_app.to_path_buf(),
+        false,
+    );
+    assert!(mgr.report.loaded_from_legacy);
+    assert!(mgr.report.migrated_storage);
+    assert_eq!(mgr.settings.language, "en-US");
+    assert_eq!(mgr.settings.max_history_count, 222);
+
+    let migrated_db = DatabaseService::open(&app_root).expect("open migrated");
+    let items = migrated_db.get_recent_items("", "all", 50).expect("query");
+    assert!(items.iter().any(|i| i.content == "from copybox data"));
+
+    // ClipVertex local appdata takes priority over CopyBox.
+    write_settings(&clipvertex_dir, r#"{"MaxHistoryCount":333}"#);
+    let mgr2 = SettingsManager::load_with_local_data(
+        app_root.to_path_buf(),
+        local_app.to_path_buf(),
+        false,
+    );
+    assert_eq!(mgr2.settings.max_history_count, 333);
+}
+
+#[test]
+fn portable_move_updates_storage_and_relocates_wallpaper() {
+    let dir = TempDir::new("portable_move");
+    let local_app = TempDir::new("portable_local");
+    // Create a DB at the new portable root and a wallpaper under Wallpapers/.
+    {
+        let _db = DatabaseService::open(&dir).expect("db at new root");
+    }
+    let wallpapers = dir.join("Wallpapers");
+    fs::create_dir_all(&wallpapers).expect("wallpapers dir");
+    let moved_wp = wallpapers.join("bg.png");
+    fs::write(&moved_wp, b"png").expect("write wallpaper");
+
+    let old_path = "Z:\\OldPortable\\ClipVertex";
+    let old_wp = "Z:\\OldPortable\\ClipVertex\\Wallpapers\\bg.png";
+    let body = format!(
+        r#"{{
+            "StorageDirectory": "{}",
+            "CustomBackgroundImagePath": "{}"
+        }}"#,
+        old_path.replace('\\', "\\\\"),
+        old_wp.replace('\\', "\\\\"),
+    );
+    write_settings(&dir, &body);
+
+    let mgr =
+        SettingsManager::load_with_local_data(dir.to_path_buf(), local_app.to_path_buf(), false);
+    assert!(mgr.settings.follow_app_directory);
+    assert_eq!(mgr.settings.storage_directory, dir.to_string_lossy());
+    assert_eq!(
+        mgr.settings.custom_background_image_path,
+        moved_wp.to_string_lossy()
+    );
+}
+
+#[test]
+fn no_save_and_unique_corrupt_backups_work() {
+    let dir = TempDir::new("nosave");
+    let corrupt = b"{ broken json";
+    fs::write(dir.join("settings.json"), corrupt).expect("write corrupt");
+
+    let first = SettingsManager::load_with_root_no_save(dir.to_path_buf());
+    assert!(first.report.recovered_from_corrupt);
+    let bak1 = first.report.corrupt_backup.clone().expect("bak1");
+    assert_eq!(fs::read(dir.join("settings.json")).expect("read"), corrupt);
+
+    // Calling load_with_root immediately afterwards must still see corrupt JSON
+    // and produce a distinct backup path in the same second.
+    let second = SettingsManager::load_with_root(dir.to_path_buf());
+    assert!(second.report.recovered_from_corrupt);
+    let bak2 = second.report.corrupt_backup.clone().expect("bak2");
+    assert_ne!(bak1, bak2);
+    assert!(bak1.exists());
+    assert!(bak2.exists());
+}
+
+#[test]
+fn sanitize_strips_null_values_and_save_falls_back_on_permission_denied() {
+    let dir = TempDir::new("nulls");
+    let local_app = TempDir::new("nulls_local");
+    let body = r#"{
+        "Language": null,
+        "FollowAppDirectory": null,
+        "LanPeerPin": null,
+        "ThemeMode": "Ocean",
+        "CustomActions": [
+            { "Name": "Tool", "Icon": null, "CommandOrPath": "calc" }
+        ]
+    }"#;
+    write_settings(&dir, body);
+
+    let mgr =
+        SettingsManager::load_with_local_data(dir.to_path_buf(), local_app.to_path_buf(), false);
+    assert!(!mgr.report.recovered_from_corrupt);
+    assert_eq!(mgr.settings.language, "zh-CN");
+    assert_eq!(mgr.settings.theme_mode, ThemeKind::Ocean);
+    assert_eq!(mgr.settings.custom_actions.len(), 1);
+    assert_eq!(mgr.settings.custom_actions[0].icon, "");
+
+    // Replace settings.json with a directory so portable rename hits PermissionDenied.
+    fs::remove_file(dir.join("settings.json")).expect("remove file");
+    fs::create_dir_all(dir.join("settings.json")).expect("dir blocks file rename");
+    mgr.save_with_local_data(&local_app)
+        .expect("save should fall back to local app data");
+    assert!(local_app.join("ClipVertex").join("settings.json").is_file());
+    assert!(dir.join("settings.json").is_dir());
+}
+
+#[test]
+fn migrate_storage_directory_handles_clipvault_wal_and_ignores_shm() {
+    let dir = TempDir::new("wal_rules");
+    let old = dir.join("old");
+    let new1 = dir.join("new1");
+    let new2 = dir.join("new2");
+    fs::create_dir_all(&old).expect("old");
+    fs::create_dir_all(&new2).expect("new2");
+
+    fs::write(old.join("clipvault.db"), b"cv-db").expect("db");
+    fs::write(old.join("clipvault.db-wal"), b"cv-wal").expect("wal");
+    fs::write(old.join("clipvault.db-shm"), b"cv-shm").expect("shm");
+    fs::write(old.join("clipboard.db-shm"), b"cb-shm").expect("cb-shm");
+
+    settings::migrate_storage_directory(&old, &new1, None).expect("migrate new1");
+    assert!(new1.join("clipvault.db").is_file());
+    assert!(new1.join("clipvault.db-wal").is_file());
+    assert!(!new1.join("clipvault.db-shm").exists());
+    assert!(!new1.join("clipboard.db-shm").exists());
+
+    // When destination already has clipboard.db, clipvault.db must be skipped.
+    fs::write(new2.join("clipboard.db"), b"existing").expect("existing clipboard.db");
+    settings::migrate_storage_directory(&old, &new2, None).expect("migrate new2");
+    assert!(!new2.join("clipvault.db").exists());
+    assert!(!new2.join("clipvault.db-wal").exists());
+}
+
+#[test]
+fn set_follow_app_directory_with_db_migrates_and_checkpoints() {
+    let app_root = TempDir::new("follow_app");
+    let local_app = TempDir::new("follow_local");
+    let custom_dir = TempDir::new("follow_custom");
+    let mut mgr = SettingsManager::load_with_local_data(
+        app_root.to_path_buf(),
+        local_app.to_path_buf(),
+        true,
+    );
+    mgr.settings.follow_app_directory = false;
+    mgr.settings.storage_directory = custom_dir.to_string_lossy().into_owned();
+    mgr.save().expect("save custom");
+
+    let db = DatabaseService::open(&custom_dir).expect("open custom db");
+    let mut item = ClipboardItem {
+        item_type: ItemType::Text,
+        content: "checkpointed follow payload".to_string(),
+        summary: "follow".to_string(),
+        ..Default::default()
+    };
+    db.insert_item(&mut item).expect("insert");
+
+    let migrated = mgr
+        .set_follow_app_directory_with_db(true, true, Some(&db))
+        .expect("follow app dir");
+    assert!(migrated);
+    assert_eq!(mgr.storage_dir(), app_root.to_path_buf());
+    drop(db);
+
+    let reopened = DatabaseService::open(&app_root).expect("open app_root db");
+    let items = reopened.get_recent_items("", "all", 50).expect("query");
+    assert!(items
+        .iter()
+        .any(|i| i.content == "checkpointed follow payload"));
 }

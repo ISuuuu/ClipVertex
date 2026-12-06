@@ -81,7 +81,9 @@ impl DatabaseService {
         let mut guard = self.lock();
         // Flush WAL into the main database before abandoning the old handle so
         // no committed rows are lost when the directory is later migrated.
-        let _ = guard.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        guard
+            .conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
         let new_inner = open_inner(new_dir.as_ref())?;
         *guard = new_inner;
         Ok(())
@@ -167,10 +169,15 @@ impl DatabaseService {
         match category {
             CategoryFilter::All => {}
             CategoryFilter::Pinned => conditions.push("IsPinned = 1".to_string()),
-            CategoryFilter::Images => conditions.push("ItemType = 'Image'".to_string()),
+            CategoryFilter::Text => conditions.push("LOWER(ItemType) = 'text'".to_string()),
+            CategoryFilter::Code => conditions.push("LOWER(ItemType) = 'code'".to_string()),
+            CategoryFilter::Images => conditions.push("LOWER(ItemType) = 'image'".to_string()),
+            CategoryFilter::File => conditions.push("LOWER(ItemType) = 'file'".to_string()),
             CategoryFilter::Custom(tag) => {
                 let clean = tag.trim();
-                if !clean.is_empty() {
+                if clean.is_empty() {
+                    conditions.push("1 = 0".to_string());
+                } else {
                     let idx = bind_vals.len() + 1;
                     conditions.push(format!("LOWER(CustomTag) = LOWER(?{idx})"));
                     bind_vals.push(clean.to_string());
@@ -184,16 +191,19 @@ impl DatabaseService {
             format!("WHERE {}", conditions.join(" AND "))
         };
 
+        let limit_idx = bind_vals.len() + 1;
+        let limit_val = limit.min(i64::MAX as usize) as i64;
         let sql = format!(
             "SELECT {ITEM_COLUMNS} FROM ClipboardItems {where_clause} \
-             ORDER BY IsPinned DESC, CreatedAt DESC, Id DESC LIMIT {limit}"
+             ORDER BY IsPinned DESC, CreatedAt DESC, Id DESC LIMIT ?{limit_idx}"
         );
 
         let mut stmt = guard.conn.prepare(&sql)?;
-        let params_refs: Vec<&dyn rusqlite::ToSql> = bind_vals
+        let mut params_refs: Vec<&dyn rusqlite::ToSql> = bind_vals
             .iter()
             .map(|s| s as &dyn rusqlite::ToSql)
             .collect();
+        params_refs.push(&limit_val);
         let rows = stmt.query_map(params_refs.as_slice(), |row| read_item_row(row, &storage))?;
 
         let mut out = Vec::new();
@@ -219,13 +229,7 @@ impl DatabaseService {
         category: &str,
         limit: usize,
     ) -> CoreResult<Vec<ClipboardItem>> {
-        let trimmed = category.trim();
-        let filter = if trimmed.len() >= 4 && trimmed.as_bytes()[..4].eq_ignore_ascii_case(b"tag:")
-        {
-            CategoryFilter::Custom(trimmed[4..].trim().to_string())
-        } else {
-            CategoryFilter::from_legacy(trimmed)
-        };
+        let filter = CategoryFilter::from_legacy(category);
         self.get_items(search, &filter, limit)
     }
 
@@ -396,7 +400,8 @@ impl DatabaseService {
              WHERE ItemType = 'Image' AND OcrStatus = 'Pending' \
              ORDER BY CreatedAt DESC, Id DESC LIMIT ?1"
         ))?;
-        let rows = stmt.query_map(params![limit as i64], |r| read_item_row(r, &storage))?;
+        let limit_val = limit.min(i64::MAX as usize) as i64;
+        let rows = stmt.query_map(params![limit_val], |r| read_item_row(r, &storage))?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -626,20 +631,28 @@ impl DatabaseService {
     }
 
     pub fn get_stats(&self) -> DbStats {
-        let guard = self.lock();
-        let db_size_bytes = fs::metadata(&guard.db_path).map(|m| m.len()).unwrap_or(0);
-        let (total_count, pinned_count) = guard
-            .conn
-            .query_row(
-                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN IsPinned = 1 THEN 1 ELSE 0 END), 0) FROM ClipboardItems",
-                [],
-                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        let (db_path, storage_dir, total_count, pinned_count) = {
+            let guard = self.lock();
+            let (total_count, pinned_count) = guard
+                .conn
+                .query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(CASE WHEN IsPinned = 1 THEN 1 ELSE 0 END), 0) FROM ClipboardItems",
+                    [],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+                )
+                .unwrap_or((0, 0));
+            (
+                guard.db_path.clone(),
+                guard.storage_dir.clone(),
+                total_count,
+                pinned_count,
             )
-            .unwrap_or((0, 0));
+        };
 
+        let db_size_bytes = fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
         let mut image_count = 0i64;
         let mut images_size_bytes = 0u64;
-        if let Ok(entries) = fs::read_dir(guard.storage_dir.join("images")) {
+        if let Ok(entries) = fs::read_dir(storage_dir.join("images")) {
             for e in entries.flatten() {
                 if let Ok(md) = e.metadata() {
                     if md.is_file() {
@@ -664,24 +677,28 @@ impl DatabaseService {
     /// Files newer than a short grace window are skipped so an in-flight write
     /// is not collected before its row is committed.
     pub fn collect_orphan_image_paths(&self) -> CoreResult<Vec<PathBuf>> {
-        let guard = self.lock();
-        let images_dir = guard.storage_dir.join("images");
-        if !images_dir.is_dir() {
-            return Ok(Vec::new());
-        }
-
-        let mut referenced: HashSet<String> = HashSet::new();
-        let mut stmt = guard
-            .conn
-            .prepare("SELECT Content FROM ClipboardItems WHERE ItemType = 'Image'")?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        for rel in rows {
-            let rel = rel?;
-            if let Some(path) = resolve_image_path(&guard.storage_dir, &rel) {
-                if let Some(name) = path.file_name() {
-                    referenced.insert(name.to_string_lossy().to_ascii_lowercase());
+        let (storage_dir, referenced) = {
+            let guard = self.lock();
+            let storage_dir = guard.storage_dir.clone();
+            let mut referenced: HashSet<String> = HashSet::new();
+            let mut stmt = guard.conn.prepare(
+                "SELECT Content FROM ClipboardItems WHERE LOWER(ItemType) IN ('image', 'png', 'picture')",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for rel in rows {
+                let rel = rel?;
+                if let Some(path) = resolve_image_path(&storage_dir, &rel) {
+                    if let Some(name) = path.file_name() {
+                        referenced.insert(name.to_string_lossy().to_ascii_lowercase());
+                    }
                 }
             }
+            (storage_dir, referenced)
+        };
+
+        let images_dir = storage_dir.join("images");
+        if !images_dir.is_dir() {
+            return Ok(Vec::new());
         }
 
         let cutoff = SystemTime::now()
@@ -926,8 +943,9 @@ pub fn resolve_image_path(storage_dir: &Path, content: &str) -> Option<PathBuf> 
         return None;
     }
     let normalized = trimmed.replace('\\', "/");
-    let mut parts = normalized.split('/').peekable();
-    if parts.next() != Some("images") {
+    let mut parts = normalized.split('/');
+    let first = parts.next()?;
+    if !first.eq_ignore_ascii_case("images") {
         return None;
     }
     let name = parts.next()?;
@@ -975,8 +993,8 @@ fn read_item_row(r: &Row<'_>, storage_dir: &Path) -> rusqlite::Result<ClipboardI
         source_app: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
         source_process: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
         created_at,
-        is_pinned: r.get::<_, i64>(7)? == 1,
-        char_count: r.get(8)?,
+        is_pinned: r.get::<_, Option<i64>>(7)?.unwrap_or(0) == 1,
+        char_count: r.get::<_, Option<i64>>(8)?.unwrap_or(0),
         sha256: r.get::<_, Option<String>>(9)?.unwrap_or_default(),
         custom_tag: r.get::<_, Option<String>>(10)?.unwrap_or_default(),
         ocr_text: r.get::<_, Option<String>>(11)?.unwrap_or_default(),
