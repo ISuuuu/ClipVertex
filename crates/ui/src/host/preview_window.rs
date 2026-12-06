@@ -25,7 +25,10 @@ use domain::models::{BackdropMode, MonitorStrategy, ThemeKind};
 use domain::theme::{compute_alphas, get_spec, Rgba};
 use win::window_fx::get_target_monitor_bounds;
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SetWindowPos, ShowWindow,
@@ -34,6 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
+use crate::contracts::RectF;
 use crate::gfx::{Canvas, GfxContext, LayeredSurface, ThumbCache};
 use crate::host::types::PreviewRequest;
 use crate::views::preview_paint::{compute_preview_dip_size, render_preview_card};
@@ -322,14 +326,18 @@ impl PreviewWindow {
                 return false;
             };
             if target.ensure_size(px.0, px.1).is_err() {
+                thumbs.clear();
                 *surface = None;
                 continue;
             }
             match target.render_and_present(hwnd, context, thumbs, dpi_scale, &mut draw) {
                 Ok(()) => return true,
-                // `D2DERR_RECREATE_TARGET` (or any other device loss): drop the
-                // surface and retry with a freshly created one.
-                Err(_) => *surface = None,
+                // `D2DERR_RECREATE_TARGET` (or any other device loss): clear
+                // target-bound bitmaps first, then drop the surface and retry.
+                Err(_) => {
+                    thumbs.clear();
+                    *surface = None;
+                }
             }
         }
         false
@@ -391,21 +399,50 @@ fn theme_runtime(theme: ThemeKind, backdrop: BackdropMode, window_opacity: f64) 
     }
 }
 
-/// Reference placement: beside the owning window, clamped to the work area.
-fn compute_placement(request: &PreviewRequest, px_w: i32, px_h: i32, dpi_scale: f32) -> (i32, i32) {
-    let (owner_left, owner_top, owner_right, _) = request.owner_rect_px;
-    let card_rect = request.card_rect_dip;
+/// Resolves the work area of the monitor containing the owner window centre,
+/// falling back safely if headless or offscreen.
+fn work_area_for_owner(owner_rect_px: (i32, i32, i32, i32)) -> RECT {
+    let (owner_left, owner_top, owner_w, owner_h) = owner_rect_px;
+    let center = POINT {
+        x: owner_left.saturating_add(owner_w / 2),
+        y: owner_top.saturating_add(owner_h / 2),
+    };
+    unsafe {
+        let monitor = MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !monitor.is_invalid() && GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return info.rcWork;
+        }
+    }
+    get_target_monitor_bounds(MonitorStrategy::PrimaryOnly).work_rect
+}
 
-    let bounds = get_target_monitor_bounds(MonitorStrategy::FollowCursor);
-    let work = bounds.work_rect;
+/// Pure placement calculation inside a known monitor `work` rectangle.
+///
+/// `owner_rect_px` uses `(owner_left, owner_top, owner_w, owner_h)`.
+pub fn compute_placement_in_work(
+    work: RECT,
+    owner_rect_px: (i32, i32, i32, i32),
+    card_rect_dip: RectF,
+    dock_left: bool,
+    is_centered: bool,
+    popup_px: (i32, i32),
+    dpi_scale: f32,
+) -> (i32, i32) {
+    let (owner_left, owner_top, owner_w, _) = owner_rect_px;
+    let owner_right = owner_left + owner_w;
+    let (px_w, px_h) = popup_px;
     let gap = (8.0 * dpi_scale).round() as i32;
     let margin = (8.0 * dpi_scale).round() as i32;
 
     let place_right = owner_right + gap;
     let place_left = owner_left - px_w - gap;
 
-    let popup_x = if request.is_centered {
-        let prefer_right = card_rect.x + card_rect.w * 0.5 > 360.0;
+    let popup_x = if is_centered {
+        let prefer_right = card_rect_dip.x + card_rect_dip.w * 0.5 > 360.0;
         if prefer_right {
             if place_right + px_w <= work.right - margin {
                 place_right
@@ -421,7 +458,7 @@ fn compute_placement(request: &PreviewRequest, px_w: i32, px_h: i32, dpi_scale: 
         } else {
             work.left + margin
         }
-    } else if request.dock_left {
+    } else if dock_left {
         if place_right + px_w <= work.right - margin {
             place_right
         } else {
@@ -435,9 +472,23 @@ fn compute_placement(request: &PreviewRequest, px_w: i32, px_h: i32, dpi_scale: 
         work.left + margin
     };
 
-    let card_top = owner_top + (card_rect.y * dpi_scale).round() as i32;
+    let card_top = owner_top + (card_rect_dip.y * dpi_scale).round() as i32;
     let min_y = work.top + margin;
     let max_y = (work.bottom - px_h - margin).max(min_y);
     let popup_y = (card_top - (SHADOW_PAD * dpi_scale).round() as i32).clamp(min_y, max_y);
     (popup_x, popup_y)
+}
+
+/// Reference placement: beside the owning window, clamped to the work area.
+fn compute_placement(request: &PreviewRequest, px_w: i32, px_h: i32, dpi_scale: f32) -> (i32, i32) {
+    let work = work_area_for_owner(request.owner_rect_px);
+    compute_placement_in_work(
+        work,
+        request.owner_rect_px,
+        request.card_rect_dip,
+        request.dock_left,
+        request.is_centered,
+        (px_w, px_h),
+        dpi_scale,
+    )
 }

@@ -36,9 +36,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetWindowLongPtrW, LoadCursorW, RegisterClassW, SendMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
-    HTCAPTION, IDC_ARROW, MSG, SW_SHOW, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_IME_STARTCOMPOSITION,
+    GetWindowLongPtrW, LoadCursorW, PostQuitMessage, RegisterClassW, SendMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW,
+    CS_VREDRAW, GWLP_USERDATA, HTCAPTION, HWND_TOPMOST, IDC_ARROW, MSG, SWP_NOACTIVATE,
+    SWP_NOZORDER, SW_SHOW, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_IME_STARTCOMPOSITION,
     WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT, WM_SIZE,
     WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
@@ -53,12 +54,40 @@ static DIALOG_CLASS: Once = Once::new();
 const DIALOG_CLASS_NAME: PCWSTR = w!("ClipVertexTemplateInputDialog");
 
 /// Fields the frozen painter renders; focus order is restricted to these.
-const MAX_VISIBLE_FIELDS: usize = 7;
+pub const MAX_VISIBLE_FIELDS: usize = 7;
 
 const DIALOG_DIP_W: f32 = 380.0;
 /// Title bar + button row; each visible field adds one label and one input row.
 const DIALOG_CHROME_DIP_H: f32 = 108.0;
 const FIELD_ROW_DIP_H: f32 = 58.0;
+
+/// Number of fields rendered and reachable via click/Tab (`<= MAX_VISIBLE_FIELDS`).
+pub fn visible_field_count(prompt_count: usize) -> usize {
+    prompt_count.min(MAX_VISIBLE_FIELDS)
+}
+
+/// Dialog DIP dimensions `(width, height)` for `prompt_count` prompts.
+pub fn dialog_dip_size(prompt_count: usize) -> (f32, f32) {
+    let visible_fields = visible_field_count(prompt_count);
+    (
+        DIALOG_DIP_W,
+        DIALOG_CHROME_DIP_H + visible_fields as f32 * FIELD_ROW_DIP_H,
+    )
+}
+
+/// Computes the next focused field index within the visible field range.
+pub fn next_focus_index(current: usize, prompt_count: usize, backwards: bool) -> usize {
+    let visible = visible_field_count(prompt_count);
+    if visible == 0 {
+        return 0;
+    }
+    let cur = current.min(visible - 1);
+    if backwards {
+        (cur + visible - 1) % visible
+    } else {
+        (cur + 1) % visible
+    }
+}
 
 /// Single-line editable text buffer (character-indexed cursor).
 #[derive(Debug, Clone, Default)]
@@ -166,20 +195,11 @@ struct TemplateState {
 
 impl TemplateState {
     fn visible_fields(&self) -> usize {
-        self.prompts.len().min(MAX_VISIBLE_FIELDS)
+        visible_field_count(self.prompts.len())
     }
 
     fn cycle_focus(&mut self, backwards: bool) {
-        let visible = self.visible_fields();
-        if visible == 0 {
-            self.focused_idx = 0;
-            return;
-        }
-        self.focused_idx = if backwards {
-            (self.focused_idx + visible - 1) % visible
-        } else {
-            (self.focused_idx + 1) % visible
-        };
+        self.focused_idx = next_focus_index(self.focused_idx, self.prompts.len(), backwards);
     }
 
     fn field_at(&self, x: f32, y: f32) -> Option<usize> {
@@ -194,13 +214,24 @@ impl TemplateState {
         self.confirmed = confirmed;
         self.done = true;
     }
+}
 
-    fn values(&self) -> HashMap<String, String> {
-        self.prompts
-            .iter()
-            .zip(self.fields.iter())
-            .map(|(prompt, field)| (prompt.key.clone(), field.text.clone()))
-            .collect()
+fn build_dialog_result(
+    confirmed: bool,
+    prompts: &[TemplateInputPrompt],
+    fields: &[TextBuffer],
+) -> TemplateDialogResult {
+    if !confirmed {
+        return TemplateDialogResult::cancelled();
+    }
+    let values = prompts
+        .iter()
+        .zip(fields.iter())
+        .map(|(prompt, field)| (prompt.key.clone(), field.text.clone()))
+        .collect();
+    TemplateDialogResult {
+        confirmed: true,
+        values,
     }
 }
 
@@ -244,9 +275,7 @@ fn show_dialog(
 
         let bounds = get_target_monitor_bounds(MonitorStrategy::FollowCursor);
         let dpi_scale = (bounds.dpi_scale_x.max(1.0)) as f32;
-        let visible_fields = prompts.len().min(MAX_VISIBLE_FIELDS);
-        let dip_w = DIALOG_DIP_W;
-        let dip_h = DIALOG_CHROME_DIP_H + visible_fields as f32 * FIELD_ROW_DIP_H;
+        let (dip_w, dip_h) = dialog_dip_size(prompts.len());
         let px_w = (dip_w * dpi_scale).round() as i32;
         let px_h = (dip_h * dpi_scale).round() as i32;
         let window_x =
@@ -305,8 +334,8 @@ fn show_dialog(
         let _ = SetFocus(hwnd);
         let _ = InvalidateRect(hwnd, None, false);
 
-        // Local modal loop. `GetMessageW` is compared to 0 so a `-1` error or a
-        // posted `WM_QUIT` can never keep the thread spinning on stale input.
+        // Local modal loop. `WM_QUIT` (`GetMessageW == 0`) is re-posted so
+        // application shutdown is not swallowed by the modal pump.
         let mut message = MSG::default();
         loop {
             let finished = state.try_borrow().map(|st| st.done).unwrap_or(true);
@@ -314,7 +343,11 @@ fn show_dialog(
                 break;
             }
             let result = GetMessageW(&mut message, None, 0, 0);
-            if result.0 <= 0 {
+            if result.0 == 0 {
+                PostQuitMessage(message.wParam.0 as i32);
+                break;
+            }
+            if result.0 < 0 {
                 break;
             }
             let _ = TranslateMessage(&message);
@@ -322,10 +355,7 @@ fn show_dialog(
         }
 
         let result = match state.try_borrow() {
-            Ok(st) => TemplateDialogResult {
-                confirmed: st.confirmed,
-                values: st.values(),
-            },
+            Ok(st) => build_dialog_result(st.confirmed, &st.prompts, &st.fields),
             Err(_) => TemplateDialogResult::cancelled(),
         };
 
@@ -397,6 +427,32 @@ unsafe extern "system" fn dialog_wnd_proc(
                         }
                     }
                 }
+            }
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            let new_dpi = ((wparam.0 >> 16) & 0xFFFF) as f32 / 96.0;
+            if let Some(state) = dialog_state(hwnd) {
+                if let Ok(mut st) = state.try_borrow_mut() {
+                    st.dpi_scale = new_dpi.max(0.5);
+                    if let Some(target) = st.rt.as_ref() {
+                        target.SetDpi(96.0 * st.dpi_scale, 96.0 * st.dpi_scale);
+                    }
+                }
+            }
+            let suggested = lparam.0 as *const RECT;
+            if !suggested.is_null() {
+                let rect = *suggested;
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    rect.left,
+                    rect.top,
+                    (rect.right - rect.left).max(1),
+                    (rect.bottom - rect.top).max(1),
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                );
             }
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
@@ -584,8 +640,16 @@ unsafe fn paint_dialog(hwnd: HWND, st: &mut TemplateState) {
     if GetClientRect(hwnd, &mut rect).is_err() {
         return;
     }
-    let dip_w = (rect.right - rect.left) as f32 / st.dpi_scale;
-    let dip_h = (rect.bottom - rect.top) as f32 / st.dpi_scale;
+    let px_w = (rect.right - rect.left).max(1) as u32;
+    let px_h = (rect.bottom - rect.top).max(1) as u32;
+    if st.rt.is_none() {
+        st.rt = st
+            .gfx
+            .create_hwnd_target(hwnd, px_w, px_h, 96.0 * st.dpi_scale)
+            .ok();
+    }
+    let dip_w = px_w as f32 / st.dpi_scale;
+    let dip_h = px_h as f32 / st.dpi_scale;
 
     let (layout, lost_device) = {
         let Some(target) = st.rt.as_ref() else {
@@ -618,5 +682,32 @@ unsafe fn paint_dialog(hwnd: HWND, st: &mut TemplateState) {
     st.caret_anchor = layout.caret_anchor;
     if lost_device {
         st.rt = None;
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_dialog_discards_default_values() {
+        let prompts = vec![TemplateInputPrompt {
+            key: "name".into(),
+            label: "Name".into(),
+            default_value: "Alice".into(),
+        }];
+        let fields = vec![TextBuffer::new("Bob")];
+
+        let cancelled = build_dialog_result(false, &prompts, &fields);
+        assert!(!cancelled.confirmed);
+        assert!(cancelled.values.is_empty());
+
+        let confirmed = build_dialog_result(true, &prompts, &fields);
+        assert!(confirmed.confirmed);
+        assert_eq!(
+            confirmed.values.get("name").map(String::as_str),
+            Some("Bob")
+        );
     }
 }

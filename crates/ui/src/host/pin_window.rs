@@ -83,17 +83,24 @@ impl PinWindowManager {
         Self::default()
     }
 
-    /// Creates a top-most pin window for `image_path`.
-    pub fn spawn_image(&mut self, image_path: &Path) -> Option<PinWindowHandle> {
+    /// Drops any tracked handles whose native `HWND` has already been closed.
+    pub fn retain_alive(&mut self) {
         self.handles
             .retain(|handle| unsafe { IsWindow(handle.hwnd).as_bool() });
+    }
+
+    /// Creates a top-most pin window for `image_path`.
+    pub fn spawn_image(&mut self, image_path: &Path) -> Option<PinWindowHandle> {
+        self.retain_alive();
         let hwnd = create_pin_window(image_path)?;
         let handle = PinWindowHandle::new(hwnd);
         self.handles.push(handle);
         Some(handle)
     }
 
-    pub fn active(&self) -> &[PinWindowHandle] {
+    /// Prunes closed windows and returns the currently live pin handles.
+    pub fn active(&mut self) -> &[PinWindowHandle] {
+        self.retain_alive();
         &self.handles
     }
 
@@ -287,6 +294,9 @@ unsafe extern "system" fn pin_wnd_proc(
             if let Some(state) = pin_state(hwnd) {
                 if let Ok(mut st) = state.try_borrow_mut() {
                     st.dpi_scale = new_dpi.max(0.5);
+                    if let Some(target) = st.rt.as_ref() {
+                        target.SetDpi(96.0 * st.dpi_scale, 96.0 * st.dpi_scale);
+                    }
                 }
             }
             let suggested = lparam.0 as *const RECT;
@@ -493,8 +503,9 @@ unsafe fn paint_pin_window(hwnd: HWND, st: &mut PinState) {
         target.EndDraw(None, None).is_err()
     };
     if lost_device {
-        // Device loss: drop everything and let the next paint recreate it.
+        // Device loss: drop everything and immediately request a clean repaint.
         st.bitmap = None;
         st.rt = None;
+        let _ = InvalidateRect(hwnd, None, false);
     }
 }
