@@ -6,13 +6,13 @@
 //! [sender id bytes][AES-256-GCM ciphertext][16B tag]
 //! ```
 //!
-//! * Key = PBKDF2-HMAC-SHA256(pin, salt, 50_000 rounds, 32 bytes).
+//! * Key = PBKDF2-HMAC-SHA256(pin, salt, 200_000 rounds, 32 bytes).
 //! * AAD binds the protocol magic, salt, timestamp and sender id so a packet
 //!   cannot be replayed under a different identity, salt, or time.
 //! * Decryption enforces a ±60s window and a bounded `(sender, nonce)` replay
 //!   cache (entries are recorded only after AEAD authentication succeeds).
-//! * The shared peer PIN must be non-empty and at least 6 characters; there is
-//!   deliberately **no** `"0000"` fallback.
+//! * The shared peer PIN must be non-empty, at least 10 characters, and contain
+//!   both ASCII letters and digits; there is deliberately **no** `"0000"` fallback.
 
 use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -32,11 +32,11 @@ const TAG_LEN: usize = 16;
 const TIMESTAMP_LEN: usize = 8;
 const SENDER_LEN_LEN: usize = 1;
 const MIN_PACKET_LEN: usize = MAGIC.len() + SALT_LEN + NONCE_LEN + TIMESTAMP_LEN + SENDER_LEN_LEN;
-const PBKDF2_ROUNDS: u32 = 50_000;
+const PBKDF2_ROUNDS: u32 = 200_000;
 /// Maximum allowed clock skew for incoming packets.
 pub const MAX_CLOCK_SKEW_SECS: u64 = 60;
 /// Minimum accepted peer PIN length.
-pub const MIN_PEER_PIN_LEN: usize = 6;
+pub const MIN_PEER_PIN_LEN: usize = 10;
 /// Token length in bytes (128-bit).
 pub const SESSION_TOKEN_BYTES: usize = 16;
 
@@ -130,12 +130,38 @@ pub fn validate_peer_pin(pin: &str) -> CoreResult<&str> {
             "peer PIN must be at least {MIN_PEER_PIN_LEN} characters"
         )));
     }
-    if !trimmed.chars().any(|c| c.is_ascii_alphanumeric()) {
+    let has_letter = trimmed.chars().any(|c| c.is_ascii_alphabetic());
+    let has_digit = trimmed.chars().any(|c| c.is_ascii_digit());
+    if !has_letter || !has_digit {
         return Err(CoreError::InvalidInput(
-            "peer PIN must contain at least one alphanumeric character".to_string(),
+            "peer PIN must contain both ASCII letters and digits".to_string(),
         ));
     }
     Ok(trimmed)
+}
+
+/// Generates a 128-bit high-entropy pairing secret that satisfies `validate_peer_pin`.
+pub fn generate_peer_secret() -> String {
+    loop {
+        let candidate = generate_session_token();
+        if validate_peer_pin(&candidate).is_ok() {
+            return candidate;
+        }
+    }
+}
+
+/// Reads the unencrypted `sender_id` header without running PBKDF2.
+pub fn peek_packet_sender_id(packet: &[u8]) -> Option<&str> {
+    if packet.len() < MIN_PACKET_LEN + TAG_LEN || &packet[0..4] != MAGIC {
+        return None;
+    }
+    let sender_len_pos = MAGIC.len() + SALT_LEN + NONCE_LEN + TIMESTAMP_LEN;
+    let sender_len = packet[sender_len_pos] as usize;
+    let sender_start = sender_len_pos + SENDER_LEN_LEN;
+    if sender_len == 0 || packet.len() < sender_start + sender_len + TAG_LEN {
+        return None;
+    }
+    std::str::from_utf8(&packet[sender_start..sender_start + sender_len]).ok()
 }
 
 /// Generates a 128-bit random session token encoded as 32 lowercase hex chars.

@@ -198,6 +198,7 @@ fn lookup_zh(key: &str) -> Option<&'static str> {
         "LanSyncSubTitle" => "同局域网扫码收发",
         "LanSyncCopyUrl" => "复制链接",
         "LanSyncStopBtn" => "停止服务",
+        "LanSyncHttpRiskNotice" => "局域网 HTTP 明文传输，请仅在受信任的私有 Wi-Fi 下使用",
         "BackdropLabel" => "窗口材质",
         "BackdropDefault" => "默认",
         "BackdropMica" => "云母",
@@ -436,6 +437,7 @@ fn lookup_en(key: &str) -> Option<&'static str> {
         "LanSyncSubTitle" => "Scan on local Wi-Fi",
         "LanSyncCopyUrl" => "Copy URL",
         "LanSyncStopBtn" => "Stop",
+        "LanSyncHttpRiskNotice" => "Unencrypted LAN HTTP: use only on trusted private Wi-Fi",
         "BackdropLabel" => "Backdrop",
         "BackdropDefault" => "Default",
         "BackdropMica" => "Mica",
@@ -525,6 +527,12 @@ mod tests {
             "Locked to the app folder in portable mode"
         );
         assert_eq!(tr("zh-CN", "FollowAppDirLockedTip"), "已锁定至程序目录");
+    }
+
+    #[test]
+    fn lan_http_risk_notice_is_translated() {
+        assert!(tr("zh-CN", "LanSyncHttpRiskNotice").contains("HTTP"));
+        assert!(tr("en-US", "LanSyncHttpRiskNotice").contains("HTTP"));
     }
 
     #[test]

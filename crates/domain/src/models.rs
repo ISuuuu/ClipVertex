@@ -272,6 +272,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub lan_peer_pin: String,
     #[serde(default)]
+    pub lan_auto_broadcast_text: bool,
+    #[serde(default)]
     pub hide_tray_and_taskbar: bool,
     #[serde(default = "default_history_retention_days")]
     pub history_retention_days: i32,
@@ -323,6 +325,7 @@ impl Default for AppSettings {
             enable_sound_effects: false,
             scratchpad_content: String::new(),
             lan_peer_pin: String::new(),
+            lan_auto_broadcast_text: false,
             hide_tray_and_taskbar: false,
             history_retention_days: default_history_retention_days(),
             auto_check_update: true,
@@ -644,10 +647,16 @@ mod tests {
     fn settings_lan_peer_pin_defaults_and_roundtrips() {
         let def = AppSettings::default();
         assert_eq!(def.lan_peer_pin, "");
+        assert!(!def.lan_auto_broadcast_text);
 
         let raw = r#"{"LanPeerPin": "secret-99"}"#;
         let parsed: AppSettings = serde_json::from_str(raw).expect("parse LanPeerPin");
         assert_eq!(parsed.lan_peer_pin, "secret-99");
+        assert!(!parsed.lan_auto_broadcast_text);
+
+        let enabled: AppSettings =
+            serde_json::from_str(r#"{"LanAutoBroadcastText": true}"#).expect("parse broadcast");
+        assert!(enabled.lan_auto_broadcast_text);
     }
 
     #[test]

@@ -907,7 +907,8 @@ impl HostState {
                         if !played_cue {
                             win::sound::play_copy_cue(&self.settings_mgr.settings);
                         }
-                        if self.lan_flow.is_running()
+                        if self.settings_mgr.settings.lan_auto_broadcast_text
+                            && self.lan_flow.is_running()
                             && !item.is_image()
                             && !item.is_file()
                             && !item.content.trim().is_empty()
