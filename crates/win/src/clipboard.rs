@@ -49,7 +49,7 @@ const BI_RGB: u32 = 0;
 const BI_BITFIELDS: u32 = 3;
 
 /// Clipboard format name registered by password managers and Windows itself:
-/// when present and non-zero the content must not be monitored at all.
+/// when present at all (even NULL/0-byte/0-value) the content must not be monitored.
 pub const FORMAT_EXCLUDE_FROM_MONITORING: &str = "ExcludeClipboardContentFromMonitorProcessing";
 /// Clipboard format: `0` forbids adding the content to the Windows clipboard history.
 pub const FORMAT_CAN_INCLUDE_IN_HISTORY: &str = "CanIncludeInClipboardHistory";
@@ -193,7 +193,7 @@ pub struct ClipboardCapture {
 // ---------------------------------------------------------------------------
 
 struct SelfWrite {
-    sha256: String,
+    sha256: Option<String>,
     sequence: u32,
     expires: Instant,
 }
@@ -201,7 +201,7 @@ struct SelfWrite {
 /// Tracks pause state and expected self-writes for the clipboard monitor.
 pub struct ClipboardGuard {
     paused: AtomicBool,
-    expected: Mutex<Option<SelfWrite>>,
+    expected: Mutex<Vec<SelfWrite>>,
 }
 
 impl Default for ClipboardGuard {
@@ -214,11 +214,13 @@ impl ClipboardGuard {
     /// Default fallback window for a self-write; the hash check is the primary
     /// signal, the timeout only prevents a stale entry from lingering.
     pub const DEFAULT_SELF_WRITE_TTL: Duration = Duration::from_millis(800);
+    /// Maximum number of concurrent pending self-write expectations retained.
+    const MAX_SELF_WRITES: usize = 8;
 
     pub fn new() -> Self {
         Self {
             paused: AtomicBool::new(false),
-            expected: Mutex::new(None),
+            expected: Mutex::new(Vec::new()),
         }
     }
 
@@ -238,6 +240,18 @@ impl ClipboardGuard {
         self.paused.load(Ordering::SeqCst)
     }
 
+    fn push_expectation(&self, entry: SelfWrite) {
+        let Ok(mut entries) = self.expected.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        entries.retain(|item| now < item.expires);
+        while entries.len() >= Self::MAX_SELF_WRITES {
+            entries.remove(0);
+        }
+        entries.push(entry);
+    }
+
     /// Records the expected hash of a write performed by ClipVertex itself and
     /// snapshots the clipboard sequence number. Call this *after* the write.
     pub fn expect_self_write(&self, sha256: &str) -> u32 {
@@ -246,51 +260,75 @@ impl ClipboardGuard {
 
     pub fn expect_self_write_for(&self, sha256: &str, ttl: Duration) -> u32 {
         let sequence = clipboard_sequence_number();
-        let entry = SelfWrite {
-            sha256: sha256.to_string(),
+        self.push_expectation(SelfWrite {
+            sha256: Some(sha256.to_string()),
             sequence,
             expires: Instant::now() + ttl,
-        };
-        if let Ok(mut slot) = self.expected.lock() {
-            *slot = Some(entry);
-        }
+        });
         sequence
     }
 
-    /// Returns `true` (and clears the expectation) when the observation matches
-    /// our own write, otherwise `false`.
+    /// Records an expected self-write matched by clipboard sequence number
+    /// within TTL (used for image writes where WIC re-encoding may alter bytes).
+    pub fn expect_self_write_sequence(&self, seq: u32) {
+        self.push_expectation(SelfWrite {
+            sha256: None,
+            sequence: seq,
+            expires: Instant::now() + Self::DEFAULT_SELF_WRITE_TTL,
+        });
+    }
+
+    /// Records an expected self-write with an explicit sequence number and hash.
+    pub fn expect_self_write_with_sequence(&self, sha256: &str, seq: u32) {
+        self.push_expectation(SelfWrite {
+            sha256: Some(sha256.to_string()),
+            sequence: seq,
+            expires: Instant::now() + Self::DEFAULT_SELF_WRITE_TTL,
+        });
+    }
+
+    /// Returns `true` (and consumes the matching expectation) when the
+    /// observation matches our own write, otherwise `false`.
     pub fn consume_self_write(&self, sha256: &str, sequence: u32) -> bool {
-        let Ok(mut slot) = self.expected.lock() else {
+        let Ok(mut entries) = self.expected.lock() else {
             return false;
         };
-        let Some(entry) = slot.as_ref() else {
-            return false;
-        };
-        if Instant::now() >= entry.expires {
-            *slot = None;
-            return false;
+        let now = Instant::now();
+        entries.retain(|entry| now < entry.expires);
+
+        if let Some(index) = entries.iter().position(|entry| {
+            entry.sha256.as_deref().is_some_and(|expected_hash| {
+                is_self_write(entry.sequence, expected_hash, sequence, sha256)
+            })
+        }) {
+            entries.remove(index);
+            return true;
         }
-        let matched = is_self_write(entry.sequence, &entry.sha256, sequence, sha256);
-        if matched {
-            *slot = None;
+
+        if let Some(index) = entries
+            .iter()
+            .position(|entry| entry.sha256.is_none() && entry.sequence == sequence)
+        {
+            entries.remove(index);
+            return true;
         }
-        matched
+
+        false
     }
 
     /// `true` while any self-write expectation is still pending (used as a
     /// short fallback when the payload cannot be hashed).
     pub fn is_suppressed(&self) -> bool {
+        let now = Instant::now();
         match self.expected.lock() {
-            Ok(slot) => slot
-                .as_ref()
-                .is_some_and(|entry| Instant::now() < entry.expires),
+            Ok(entries) => entries.iter().any(|entry| now < entry.expires),
             Err(_) => false,
         }
     }
 
     pub fn clear(&self) {
-        if let Ok(mut slot) = self.expected.lock() {
-            *slot = None;
+        if let Ok(mut entries) = self.expected.lock() {
+            entries.clear();
         }
     }
 }
@@ -353,6 +391,14 @@ fn register_format(name: &str) -> Option<u32> {
     (id != 0).then_some(id)
 }
 
+fn read_format_presence_flag(format: u32) -> Option<bool> {
+    if unsafe { IsClipboardFormatAvailable(format) }.is_ok() {
+        Some(true)
+    } else {
+        None
+    }
+}
+
 fn read_privacy_flag(format: u32) -> Option<bool> {
     if !unsafe { IsClipboardFormatAvailable(format) }.is_ok() {
         return None;
@@ -378,7 +424,7 @@ fn read_privacy_flag(format: u32) -> Option<bool> {
 fn read_privacy_flags_locked() -> ClipboardPrivacyFlags {
     ClipboardPrivacyFlags {
         excluded_from_monitoring: register_format(FORMAT_EXCLUDE_FROM_MONITORING)
-            .and_then(read_privacy_flag),
+            .and_then(read_format_presence_flag),
         can_include_in_history: register_format(FORMAT_CAN_INCLUDE_IN_HISTORY)
             .and_then(read_privacy_flag),
         can_upload_to_cloud: register_format(FORMAT_CAN_UPLOAD_TO_CLOUD)
@@ -443,7 +489,7 @@ pub fn set_clipboard_text(text: &str) -> bool {
         Some(n) => n,
         None => return false,
     };
-    let Some(buffer) = HGlobalGuard::alloc(bytes) else {
+    let Some(mut buffer) = HGlobalGuard::alloc(bytes) else {
         return false;
     };
     let copied = buffer.with_locked_bytes(|dst| {
@@ -682,6 +728,17 @@ pub fn parse_dib_bytes(data: &[u8]) -> Result<DibImage, DibError> {
             palette.push([data[base + 2], data[base + 1], data[base]]);
         }
         pixel_offset = palette_end;
+    } else if colors_used > 0 {
+        let palette_bytes = (colors_used as usize)
+            .checked_mul(4)
+            .ok_or(DibError::SizeOverflow)?;
+        let palette_end = pixel_offset
+            .checked_add(palette_bytes)
+            .ok_or(DibError::SizeOverflow)?;
+        if palette_end > data.len() {
+            return Err(DibError::Truncated);
+        }
+        pixel_offset = palette_end;
     }
 
     let width_usize = width as usize;
@@ -804,8 +861,8 @@ pub fn fix_dib_zero_alpha(bgra: &mut [u8]) {
     }
 }
 
-/// Extracts the current `CF_DIBV5`/`CF_DIB` bitmap. The clipboard must be open.
-unsafe fn extract_dib_locked() -> Result<DibImage, DibError> {
+/// Copies the raw `CF_DIBV5`/`CF_DIB` bytes out of the open clipboard.
+unsafe fn extract_raw_dib_bytes_locked() -> Result<Vec<u8>, DibError> {
     let handle = GetClipboardData(CF_DIBV5.0 as u32)
         .or_else(|_| GetClipboardData(CF_DIB.0 as u32))
         .map_err(|_| DibError::Truncated)?;
@@ -818,16 +875,17 @@ unsafe fn extract_dib_locked() -> Result<DibImage, DibError> {
     if ptr.is_null() {
         return Err(DibError::LockFailed);
     }
-    let data = std::slice::from_raw_parts(ptr, size);
-    let parsed = parse_dib_bytes(data);
+    let data = std::slice::from_raw_parts(ptr, size).to_vec();
     let _ = windows::Win32::System::Memory::GlobalUnlock(hmem);
-    parsed
+    Ok(data)
 }
 
 /// Reads the clipboard bitmap, opening the clipboard for the call.
 pub fn clipboard_dib() -> Result<DibImage, DibError> {
-    let _session = ClipboardSession::open().ok_or(DibError::LockFailed)?;
-    unsafe { extract_dib_locked() }
+    let session = ClipboardSession::open().ok_or(DibError::LockFailed)?;
+    let raw = unsafe { extract_raw_dib_bytes_locked() };
+    drop(session);
+    parse_dib_bytes(&raw?)
 }
 
 // ---------------------------------------------------------------------------
@@ -887,6 +945,7 @@ pub fn encode_bgra_to_png(width: u32, height: u32, bgra: &[u8]) -> Option<Vec<u8
     if bgra.len() != bgra_size(width, height)? {
         return None;
     }
+    let stride = width.checked_mul(4)?;
 
     // WIC needs an apartment; tolerate callers that already own one.
     let _com = ComGuard::mta();
@@ -907,7 +966,7 @@ pub fn encode_bgra_to_png(width: u32, height: u32, bgra: &[u8]) -> Option<Vec<u8
             frame.SetSize(width, height).ok()?;
             let mut pixel_format = GUID_WICPixelFormat32bppBGRA;
             frame.SetPixelFormat(&mut pixel_format).ok()?;
-            frame.WritePixels(height, width * 4, bgra).ok()?;
+            frame.WritePixels(height, stride, bgra).ok()?;
             frame.Commit().ok()?;
             encoder.Commit().ok()?;
         }
@@ -916,13 +975,14 @@ pub fn encode_bgra_to_png(width: u32, height: u32, bgra: &[u8]) -> Option<Vec<u8
         let mut stat = STATSTG::default();
         stream.Stat(&mut stat, STATFLAG_NONAME).ok()?;
         let len = usize::try_from(stat.cbSize).ok()?;
+        let read_len = u32::try_from(len).ok()?;
         if len == 0 {
             return None;
         }
         let mut buffer = vec![0u8; len];
         let mut read = 0u32;
         if stream
-            .Read(buffer.as_mut_ptr().cast(), len as u32, Some(&mut read))
+            .Read(buffer.as_mut_ptr().cast(), read_len, Some(&mut read))
             .is_err()
         {
             return None;
@@ -941,7 +1001,8 @@ pub fn decode_image_bytes_to_bgra(bytes: &[u8]) -> Option<DibImage> {
     let _com = ComGuard::mta();
     unsafe {
         let hglobal = HGlobalGuard::from_bytes(bytes)?;
-        let stream = CreateStreamOnHGlobal(hglobal.into_raw(), BOOL(1)).ok()?;
+        let stream = CreateStreamOnHGlobal(hglobal.as_raw(), BOOL(1)).ok()?;
+        let _ = hglobal.into_raw();
         let wic: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_ALL).ok()?;
         let decoder = wic
@@ -950,9 +1011,15 @@ pub fn decode_image_bytes_to_bgra(bytes: &[u8]) -> Option<DibImage> {
         let frame = decoder.GetFrame(0).ok()?;
         let (mut width, mut height) = (0u32, 0u32);
         frame.GetSize(&mut width, &mut height).ok()?;
-        if width == 0 || height == 0 {
+        if width == 0
+            || height == 0
+            || width > MAX_DIB_DIMENSION as u32
+            || height > MAX_DIB_DIMENSION as u32
+        {
             return None;
         }
+        let stride = width.checked_mul(4)?;
+        let buffer_len = (stride as usize).checked_mul(height as usize)?;
         let converter = wic.CreateFormatConverter().ok()?;
         converter
             .Initialize(
@@ -967,14 +1034,13 @@ pub fn decode_image_bytes_to_bgra(bytes: &[u8]) -> Option<DibImage> {
         let bitmap = wic
             .CreateBitmapFromSource(&converter, WICBitmapCacheOnLoad)
             .ok()?;
-        let stride = width * 4;
-        let mut buffer = vec![0u8; (stride as usize).checked_mul(height as usize)?];
+        let mut buffer = vec![0u8; buffer_len];
         bitmap
             .CopyPixels(std::ptr::null(), stride, &mut buffer)
             .ok()?;
         Some(DibImage {
-            width: width as i32,
-            height: height as i32,
+            width: i32::try_from(width).ok()?,
+            height: i32::try_from(height).ok()?,
             bgra: buffer,
         })
     }
@@ -1056,6 +1122,17 @@ pub fn is_process_blacklisted(process_name: &str, settings: &AppSettings) -> boo
     false
 }
 
+/// Normalises vertical-tab line breaks (`\u{000B}`) emitted by rich editors
+/// into standard CRLF sequences so captured and self-written text hashes match.
+pub fn normalize_clipboard_text(raw: &str) -> String {
+    if raw.contains('\u{000B}') {
+        raw.replace("\r\u{000B}", "\r\n")
+            .replace('\u{000B}', "\r\n")
+    } else {
+        raw.to_string()
+    }
+}
+
 /// Drops the placeholder text that rich editors put on the clipboard for
 /// embedded images/files so the real bitmap/file is captured instead.
 fn filter_text_candidate(raw: &str, source_process: &str, has_bitmap: bool) -> Option<String> {
@@ -1067,12 +1144,7 @@ fn filter_text_candidate(raw: &str, source_process: &str, has_bitmap: bool) -> O
         return None;
     }
 
-    let text = if raw.contains('\u{000B}') {
-        raw.replace("\r\u{000B}", "\r\n")
-            .replace('\u{000B}', "\r\n")
-    } else {
-        raw.to_string()
-    };
+    let text = normalize_clipboard_text(raw);
 
     let lower = visible.to_ascii_lowercase();
     if (lower.starts_with("images\\") || lower.starts_with("images/")) && lower.ends_with(".png") {
@@ -1099,6 +1171,13 @@ fn filter_text_candidate(raw: &str, source_process: &str, has_bitmap: bool) -> O
     Some(text)
 }
 
+enum RawClipboardData {
+    FilteredText(String),
+    RawText(String),
+    Dib(Vec<u8>),
+    Files(Vec<String>),
+}
+
 /// Captures the current clipboard honouring privacy formats, the pause state,
 /// the process blacklist and the self-write guard.
 pub fn capture_clipboard(
@@ -1114,16 +1193,36 @@ pub fn capture_clipboard(
         return None;
     }
 
-    let _session = ClipboardSession::open()?;
+    let (raw_data, sequence) = {
+        let session = ClipboardSession::open()?;
 
-    // S-05: refuse to record anything the OS/password manager marked private.
-    if read_privacy_flags_locked().is_blocked() {
-        return None;
-    }
+        // S-05: refuse to record anything the OS/password manager marked private.
+        if read_privacy_flags_locked().is_blocked() {
+            return None;
+        }
 
-    let payload = unsafe { read_payload_locked(&source.process_name) }?;
+        let raw_data = unsafe { read_raw_payload_locked(&source.process_name) }?;
+        let sequence = clipboard_sequence_number();
+        drop(session);
+        (raw_data, sequence)
+    };
 
-    let sequence = clipboard_sequence_number();
+    let payload = match raw_data {
+        RawClipboardData::FilteredText(text) => text_payload(text),
+        RawClipboardData::RawText(raw) => {
+            let text = filter_text_candidate(&raw, &source.process_name, false)?;
+            text_payload(text)
+        }
+        RawClipboardData::Dib(dib_bytes) => image_payload_from_dib(&dib_bytes).ok()?,
+        RawClipboardData::Files(paths) => {
+            let content = paths.join("\r\n");
+            ClipboardPayload::Files {
+                sha256: sha256_hex(content.as_bytes()),
+                paths,
+            }
+        }
+    };
+
     if guard.consume_self_write(payload.sha256(), sequence) {
         return None;
     }
@@ -1138,7 +1237,7 @@ pub fn capture_clipboard(
     })
 }
 
-unsafe fn read_payload_locked(source_process: &str) -> Option<ClipboardPayload> {
+unsafe fn read_raw_payload_locked(source_process: &str) -> Option<RawClipboardData> {
     let has_text = IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_ok();
     let has_bitmap = IsClipboardFormatAvailable(CF_DIBV5.0 as u32).is_ok()
         || IsClipboardFormatAvailable(CF_DIB.0 as u32).is_ok();
@@ -1146,18 +1245,25 @@ unsafe fn read_payload_locked(source_process: &str) -> Option<ClipboardPayload> 
 
     if has_text && !has_files {
         if let Some(raw) = read_unicode_text_locked() {
-            if let Some(text) = filter_text_candidate(&raw, source_process, has_bitmap) {
-                return Some(text_payload(text));
+            if !has_bitmap {
+                return Some(RawClipboardData::RawText(raw));
+            }
+            if let Some(text) = filter_text_candidate(&raw, source_process, true) {
+                return Some(RawClipboardData::FilteredText(text));
             }
         }
         if has_bitmap {
-            return image_payload().ok();
+            return extract_raw_dib_bytes_locked()
+                .ok()
+                .map(RawClipboardData::Dib);
         }
         return None;
     }
 
     if has_bitmap {
-        return image_payload().ok();
+        return extract_raw_dib_bytes_locked()
+            .ok()
+            .map(RawClipboardData::Dib);
     }
 
     if has_files {
@@ -1165,17 +1271,12 @@ unsafe fn read_payload_locked(source_process: &str) -> Option<ClipboardPayload> 
         if paths.is_empty() {
             return None;
         }
-        let content = paths.join("\r\n");
-        return Some(ClipboardPayload::Files {
-            sha256: sha256_hex(content.as_bytes()),
-            paths,
-        });
+        return Some(RawClipboardData::Files(paths));
     }
 
     if has_text {
         let raw = read_unicode_text_locked()?;
-        let text = filter_text_candidate(&raw, source_process, false)?;
-        return Some(text_payload(text));
+        return Some(RawClipboardData::RawText(raw));
     }
 
     None
@@ -1190,8 +1291,8 @@ fn text_payload(text: String) -> ClipboardPayload {
     }
 }
 
-unsafe fn image_payload() -> Result<ClipboardPayload, DibError> {
-    let mut image = extract_dib_locked()?;
+fn image_payload_from_dib(dib_bytes: &[u8]) -> Result<ClipboardPayload, DibError> {
+    let mut image = parse_dib_bytes(dib_bytes)?;
     fix_dib_zero_alpha(&mut image.bgra);
     let png = encode_bgra_to_png(image.width as u32, image.height as u32, &image.bgra)
         .ok_or(DibError::Truncated)?;
@@ -1401,6 +1502,41 @@ mod tests {
         assert!(guard.consume_self_write("hash-1", sequence));
         assert!(!guard.is_suppressed());
         assert!(!guard.consume_self_write("hash-1", sequence));
+    }
+
+    #[test]
+    fn clipboard_guard_retains_ring_of_eight_writes() {
+        let guard = ClipboardGuard::new();
+        for index in 0..10u32 {
+            guard.expect_self_write_with_sequence(&format!("hash-{index}"), 100 + index);
+        }
+        // Oldest two (0 and 1) were evicted; 2..10 remain.
+        assert!(!guard.consume_self_write("hash-0", 100));
+        assert!(!guard.consume_self_write("hash-1", 101));
+        for index in 2..10u32 {
+            assert!(guard.consume_self_write(&format!("hash-{index}"), 100 + index));
+        }
+        assert!(!guard.is_suppressed());
+    }
+
+    #[test]
+    fn clipboard_guard_sequence_only_matches_any_hash_while_hash_entry_stays_strict() {
+        let guard = ClipboardGuard::new();
+        guard.expect_self_write_sequence(42);
+        assert!(guard.consume_self_write("reencoded-png-sha", 42));
+        assert!(!guard.consume_self_write("reencoded-png-sha", 42));
+
+        guard.expect_self_write_with_sequence("expected-sha", 55);
+        assert!(!guard.consume_self_write("different-sha", 55));
+        assert!(!guard.consume_self_write("expected-sha", 56));
+        assert!(guard.consume_self_write("expected-sha", 55));
+    }
+
+    #[test]
+    fn normalize_clipboard_text_converts_vertical_tabs_to_crlf() {
+        assert_eq!(normalize_clipboard_text("a\u{000B}b"), "a\r\nb");
+        assert_eq!(normalize_clipboard_text("a\r\u{000B}b"), "a\r\nb");
+        assert_eq!(normalize_clipboard_text("plain"), "plain");
     }
 
     #[test]

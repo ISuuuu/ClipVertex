@@ -2,10 +2,30 @@
 //!
 //! None of these tests require an interactive desktop.
 
-use domain::models::MonitorStrategy;
-use win::com::{run_in_mta, Apartment, ComGuard, OleGuard};
-use win::sys_ctrl::{is_allowed_http_url, SystemUri};
+use domain::models::{AppSettings, CustomActionItem, MonitorStrategy};
+use win::clipboard::{
+    capture_clipboard, clipboard_content_is_private, clipboard_privacy_flags, ClipboardGuard,
+    FORMAT_CAN_INCLUDE_IN_HISTORY, FORMAT_CAN_UPLOAD_TO_CLOUD, FORMAT_EXCLUDE_FROM_MONITORING,
+};
+use win::com::{run_in_mta, Apartment, ComGuard, HGlobalGuard, OleGuard};
+use win::hotkey::{register_hotkey_gesture, try_parse_hotkey_gesture, HotkeyError};
+use win::sys_ctrl::{
+    classify_custom_action, execute_custom_action, is_allowed_http_url, is_uri_like,
+    split_command_args, CustomActionRoute, SystemUri,
+};
 use win::window_fx::get_target_monitor_bounds;
+use windows::core::PCWSTR;
+use windows::Storage::Streams::InMemoryRandomAccessStream;
+use windows::Win32::Foundation::{SetLastError, HANDLE, HWND, NO_ERROR};
+use windows::Win32::System::Com::{CoGetApartmentType, APTTYPE, APTTYPEQUALIFIER, APTTYPE_MTA};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
+};
+use windows::Win32::System::Ole::CF_UNICODETEXT;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
+};
 
 #[test]
 fn com_guard_survives_repeated_nesting_on_one_thread() {
@@ -138,4 +158,254 @@ fn monitor_strategy_primary_only_is_a_valid_rect() {
         assert!(bounds.dpi_scale_x >= 1.0);
         assert!(bounds.dpi_scale_y >= 1.0);
     }
+}
+
+#[test]
+fn run_in_mta_executes_real_winrt_on_mta_when_called_from_sta() {
+    let sta = ComGuard::sta();
+    assert!(sta.is_initialized());
+
+    let result = run_in_mta(|| {
+        let mut apt_type = APTTYPE::default();
+        let mut qualifier = APTTYPEQUALIFIER::default();
+        let hr = unsafe { CoGetApartmentType(&mut apt_type, &mut qualifier) };
+        let stream_ok = InMemoryRandomAccessStream::new().is_ok();
+        hr.is_ok() && apt_type == APTTYPE_MTA && stream_ok
+    });
+    assert_eq!(result, Some(true));
+}
+
+#[test]
+fn split_command_args_scans_forward_for_path_resolved_exe() {
+    assert_eq!(
+        split_command_args(r"wt.exe C:\tools\helper.exe --arg"),
+        (
+            "wt.exe".to_string(),
+            r"C:\tools\helper.exe --arg".to_string()
+        )
+    );
+    assert_eq!(
+        split_command_args(r"C:\Missing Folder\tool.exe --flag"),
+        (
+            r"C:\Missing Folder\tool.exe".to_string(),
+            "--flag".to_string()
+        )
+    );
+    assert_eq!(
+        split_command_args(r"C:\Missing Folder\tool.exe"),
+        (r"C:\Missing Folder\tool.exe".to_string(), String::new())
+    );
+}
+
+#[test]
+fn uri_like_and_custom_action_routing_handles_ms_settings_and_rejects_dangerous_schemes() {
+    assert!(is_uri_like("ms-settings:network-wifi"));
+    assert!(is_uri_like("ms-settings:bluetooth"));
+    assert!(is_uri_like("ms-settings:"));
+    assert!(is_uri_like("ms-screenclip:"));
+    assert!(is_uri_like("https://example.com"));
+    assert!(is_uri_like("file:///C:/Windows/System32/calc.exe"));
+
+    assert!(!is_uri_like(r"C:\Windows\notepad.exe"));
+    assert!(!is_uri_like(r"wt.exe C:\tools\helper.exe --arg"));
+    assert!(!is_uri_like(r"\\server\share\tool.exe"));
+
+    assert_eq!(
+        classify_custom_action("ms-settings:network-wifi"),
+        CustomActionRoute::SystemUri(SystemUri::WifiSettings)
+    );
+    assert_eq!(
+        classify_custom_action("ms-settings:bluetooth"),
+        CustomActionRoute::SystemUri(SystemUri::BluetoothSettings)
+    );
+    assert_eq!(
+        classify_custom_action("https://example.com/docs"),
+        CustomActionRoute::HttpUrl("https://example.com/docs")
+    );
+    assert_eq!(
+        classify_custom_action("file:///C:/Windows/System32/calc.exe"),
+        CustomActionRoute::RejectedUri
+    );
+
+    for dangerous in [
+        "file:///C:/Windows/System32/calc.exe",
+        "javascript:alert(1)",
+        "ftp://example.com/file",
+        "ms-settings:privacy",
+    ] {
+        let action = CustomActionItem {
+            command_or_path: dangerous.to_string(),
+            ..Default::default()
+        };
+        assert!(
+            !execute_custom_action(&action),
+            "{dangerous} must be rejected by execute_custom_action"
+        );
+    }
+}
+
+#[test]
+fn invalid_hotkey_modifier_tokens_are_rejected() {
+    assert!(try_parse_hotkey_gesture("Ctrl+UnknownMod+S").is_none());
+    assert!(try_parse_hotkey_gesture("Alt+Hyper+F5").is_none());
+    assert!(try_parse_hotkey_gesture("Bogus+A").is_none());
+
+    let err = register_hotkey_gesture(HWND::default(), 1, "Ctrl+UnknownMod+S").unwrap_err();
+    assert!(matches!(err, HotkeyError::InvalidGesture(_)));
+}
+
+#[test]
+fn exclude_from_monitoring_presence_and_zero_byte_formats_block_capture() {
+    struct TempClipboardOwner {
+        hwnd: HWND,
+    }
+    impl Drop for TempClipboardOwner {
+        fn drop(&mut self) {
+            if !self.hwnd.0.is_null() {
+                unsafe {
+                    if OpenClipboard(self.hwnd).is_ok() {
+                        let _ = EmptyClipboard();
+                        let _ = CloseClipboard();
+                    }
+                    let _ = DestroyWindow(self.hwnd);
+                }
+            }
+        }
+    }
+
+    let class: Vec<u16> = "STATIC".encode_utf16().chain(Some(0)).collect();
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            PCWSTR(class.as_ptr()),
+            None,
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            HWND::default(),
+            None,
+            None,
+            None,
+        )
+    }
+    .unwrap_or_default();
+    if hwnd.0.is_null() {
+        return;
+    }
+    let owner = TempClipboardOwner { hwnd };
+
+    let register = |name: &str| -> u32 {
+        let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        unsafe { RegisterClipboardFormatW(PCWSTR(wide.as_ptr())) }
+    };
+    let exclude_fmt = register(FORMAT_EXCLUDE_FROM_MONITORING);
+    let history_fmt = register(FORMAT_CAN_INCLUDE_IN_HISTORY);
+    let cloud_fmt = register(FORMAT_CAN_UPLOAD_TO_CLOUD);
+    assert!(exclude_fmt != 0 && history_fmt != 0 && cloud_fmt != 0);
+
+    let set_bytes_data = |format: u32, bytes: &[u8]| -> bool {
+        let Some(guard) = HGlobalGuard::from_bytes(bytes) else {
+            return false;
+        };
+        if unsafe { SetClipboardData(format, HANDLE(guard.as_raw().0)) }.is_ok() {
+            let _ = guard.into_raw();
+            true
+        } else {
+            false
+        }
+    };
+
+    // Retry briefly in case another desktop process holds the clipboard.
+    let mut opened = false;
+    for _ in 0..5 {
+        if unsafe { OpenClipboard(owner.hwnd) }.is_ok() {
+            opened = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    if !opened {
+        return;
+    }
+
+    // Case 1: ExcludeClipboardContentFromMonitorProcessing with NULL handle alongside text.
+    // Note: Win32 `SetClipboardData(fmt, NULL)` returns `NULL` on success too,
+    // which `windows` 0.58 wraps as `Err(HRESULT(0))` when `GetLastError() == 0`.
+    unsafe {
+        let _ = EmptyClipboard();
+        let text_utf16: Vec<u8> = "secret-password\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert!(set_bytes_data(CF_UNICODETEXT.0 as u32, &text_utf16));
+        SetLastError(NO_ERROR);
+        let res = SetClipboardData(exclude_fmt, HANDLE::default());
+        let null_ok = match &res {
+            Ok(_) => true,
+            Err(err) => err.code().0 == 0,
+        };
+        let available = IsClipboardFormatAvailable(exclude_fmt).is_ok();
+        let _ = CloseClipboard();
+        assert!(
+            null_ok && available,
+            "NULL SetClipboardData failed: res={res:?}, available={available}"
+        );
+    }
+    let flags = clipboard_privacy_flags();
+    assert_eq!(flags.excluded_from_monitoring, Some(true));
+    assert!(flags.is_blocked());
+    assert!(clipboard_content_is_private());
+    assert!(capture_clipboard(&AppSettings::default(), &ClipboardGuard::new()).is_none());
+
+    // Case 2: ExcludeClipboardContentFromMonitorProcessing with 1-byte zero payload (< 4 bytes).
+    assert!(unsafe { OpenClipboard(owner.hwnd) }.is_ok());
+    unsafe {
+        let _ = EmptyClipboard();
+        assert!(set_bytes_data(exclude_fmt, &[0u8]));
+        let _ = CloseClipboard();
+    }
+    assert_eq!(
+        clipboard_privacy_flags().excluded_from_monitoring,
+        Some(true)
+    );
+    assert!(clipboard_content_is_private());
+
+    // Case 3: ExcludeClipboardContentFromMonitorProcessing with 4-byte 0u32 value.
+    assert!(unsafe { OpenClipboard(owner.hwnd) }.is_ok());
+    unsafe {
+        let _ = EmptyClipboard();
+        assert!(set_bytes_data(exclude_fmt, &0u32.to_le_bytes()));
+        let _ = CloseClipboard();
+    }
+    assert_eq!(
+        clipboard_privacy_flags().excluded_from_monitoring,
+        Some(true)
+    );
+    assert!(clipboard_content_is_private());
+
+    // Case 4: CanIncludeInClipboardHistory = 0 blocks; = 1 with cloud = 1 allows.
+    assert!(unsafe { OpenClipboard(owner.hwnd) }.is_ok());
+    unsafe {
+        let _ = EmptyClipboard();
+        assert!(set_bytes_data(history_fmt, &0u32.to_le_bytes()));
+        let _ = CloseClipboard();
+    }
+    let flags = clipboard_privacy_flags();
+    assert_eq!(flags.excluded_from_monitoring, None);
+    assert_eq!(flags.can_include_in_history, Some(false));
+    assert!(flags.is_blocked());
+
+    assert!(unsafe { OpenClipboard(owner.hwnd) }.is_ok());
+    unsafe {
+        let _ = EmptyClipboard();
+        assert!(set_bytes_data(history_fmt, &1u32.to_le_bytes()));
+        assert!(set_bytes_data(cloud_fmt, &1u32.to_le_bytes()));
+        let _ = CloseClipboard();
+    }
+    let flags = clipboard_privacy_flags();
+    assert_eq!(flags.can_include_in_history, Some(true));
+    assert_eq!(flags.can_upload_to_cloud, Some(true));
+    assert!(!flags.is_blocked());
 }

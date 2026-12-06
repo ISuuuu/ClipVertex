@@ -5,6 +5,7 @@
 //! `CoUninitialize` / `OleUninitialize` / `GlobalFree` / `DestroyMenu` calls can
 //! never happen (audit items M-04, M-06 and M-08).
 
+use std::marker::PhantomData;
 use std::mem::size_of;
 
 use windows::core::PCWSTR;
@@ -50,6 +51,7 @@ impl Apartment {
 pub struct ComGuard {
     should_uninitialize: bool,
     apartment: Apartment,
+    _not_send_sync: PhantomData<*const ()>,
 }
 
 impl ComGuard {
@@ -63,6 +65,7 @@ impl ComGuard {
         Self {
             should_uninitialize,
             apartment,
+            _not_send_sync: PhantomData,
         }
     }
 
@@ -110,13 +113,19 @@ where
         return Some(work());
     }
     drop(guard);
-    std::thread::spawn(work).join().ok()
+    std::thread::spawn(move || {
+        let _com = ComGuard::mta();
+        work()
+    })
+    .join()
+    .ok()
 }
 
 /// Balanced OLE initialisation guard (needed by `DoDragDrop` and the shell
 /// dialogs). Mirrors [`ComGuard`] semantics for `OleInitialize`.
 pub struct OleGuard {
     should_uninitialize: bool,
+    _not_send_sync: PhantomData<*const ()>,
 }
 
 impl OleGuard {
@@ -127,6 +136,7 @@ impl OleGuard {
         let result = unsafe { OleInitialize(None) };
         Self {
             should_uninitialize: result.is_ok(),
+            _not_send_sync: PhantomData,
         }
     }
 
@@ -148,6 +158,14 @@ impl Drop for OleGuard {
                 OleUninitialize();
             }
         }
+    }
+}
+
+struct UnlockGuard(HGLOBAL);
+
+impl Drop for UnlockGuard {
+    fn drop(&mut self) {
+        let _ = unsafe { GlobalUnlock(self.0) };
     }
 }
 
@@ -176,7 +194,7 @@ impl HGlobalGuard {
 
     /// Allocates a global block and copies `bytes` into it.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let guard = Self::alloc(bytes.len())?;
+        let mut guard = Self::alloc(bytes.len())?;
         guard.with_locked_bytes(|dst| dst.copy_from_slice(bytes))?;
         Some(guard)
     }
@@ -199,18 +217,18 @@ impl HGlobalGuard {
     }
 
     /// Locks the block for the duration of `f` and always unlocks afterwards.
-    pub fn with_locked_bytes<T>(&self, f: impl FnOnce(&mut [u8]) -> T) -> Option<T> {
+    pub fn with_locked_bytes<T>(&mut self, f: impl FnOnce(&mut [u8]) -> T) -> Option<T> {
         let handle = self.handle?;
         let ptr = unsafe { GlobalLock(handle) } as *mut u8;
         if ptr.is_null() {
             return None;
         }
-        // SAFETY: `len` is the size passed to `GlobalAlloc`, and the block is
-        // locked for the lifetime of the slice.
+        let _unlock = UnlockGuard(handle);
+        // SAFETY: `len` is the size passed to `GlobalAlloc`, `&mut self`
+        // prevents overlapping mutable borrows, and `_unlock` guarantees
+        // `GlobalUnlock` runs even if `f` panics.
         let slice = unsafe { std::slice::from_raw_parts_mut(ptr, self.len) };
-        let out = f(slice);
-        let _ = unsafe { GlobalUnlock(handle) };
-        Some(out)
+        Some(f(slice))
     }
 
     /// Size reported by the allocator (useful when the block was adopted).
@@ -283,18 +301,23 @@ impl OwnedMenu {
         unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, None) }.is_ok()
     }
 
-    /// Attaches `submenu` (ownership transferred) as a nested popup.
+    /// Attaches `submenu` (ownership transferred on success) as a nested popup.
     pub fn append_submenu(&self, submenu: OwnedMenu, label: &str) -> bool {
         let Some(menu) = self.menu else {
             return false;
         };
-        let raw = submenu.into_raw();
+        let raw = submenu.as_raw();
         if raw.0.is_null() {
             return false;
         }
         let wide: Vec<u16> = label.encode_utf16().chain(Some(0)).collect();
         let result = unsafe { AppendMenuW(menu, MF_POPUP, raw.0 as usize, PCWSTR(wide.as_ptr())) };
-        result.is_ok()
+        if result.is_ok() {
+            let _ = submenu.into_raw();
+            true
+        } else {
+            false
+        }
     }
 
     /// Runs `TrackPopupMenuEx` at the cursor and always releases menu capture.
@@ -370,7 +393,7 @@ mod tests {
 
     #[test]
     fn hglobal_guard_roundtrip_and_free() {
-        let guard = HGlobalGuard::from_bytes(b"clipvertex").expect("alloc");
+        let mut guard = HGlobalGuard::from_bytes(b"clipvertex").expect("alloc");
         assert_eq!(guard.len(), 10);
         let copy = guard
             .with_locked_bytes(|bytes| bytes.to_vec())

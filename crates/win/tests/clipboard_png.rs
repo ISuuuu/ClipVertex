@@ -102,3 +102,61 @@ fn dib_parser_never_panics_on_truncated_input() {
         let _ = parse_dib_bytes(&v5[..len]);
     }
 }
+
+#[test]
+fn dib_32bpp_bi_rgb_with_bi_clr_used_skips_color_table() {
+    // 2x1 top-down 32bpp BI_RGB BITMAPINFOHEADER with 4 RGBQUAD palette entries.
+    let mut dib = vec![0u8; 40];
+    dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+    dib[4..8].copy_from_slice(&2i32.to_le_bytes());
+    dib[8..12].copy_from_slice(&(-1i32).to_le_bytes());
+    dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+    dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+    dib[16..20].copy_from_slice(&0u32.to_le_bytes()); // BI_RGB
+    dib[32..36].copy_from_slice(&4u32.to_le_bytes()); // biClrUsed = 4 (16 bytes)
+
+    // Dummy 16-byte color table that must NOT bleed into pixels.
+    dib.extend_from_slice(&[0xAA; 16]);
+    // Actual BGRA pixels for 2x1.
+    let expected = vec![10, 20, 30, 255, 40, 50, 60, 255];
+    dib.extend_from_slice(&expected);
+
+    let parsed = parse_dib_bytes(&dib).expect("32bpp DIB with biClrUsed must parse");
+    assert_eq!(parsed.width, 2);
+    assert_eq!(parsed.height, 1);
+    assert_eq!(parsed.bgra, expected);
+}
+
+#[test]
+fn dib_32bpp_v5_bi_bitfields_with_bi_clr_used_skips_color_table() {
+    // 1x1 32bpp BI_BITFIELDS BITMAPV5HEADER (124 bytes) with 3 RGBQUAD entries.
+    let mut dib = vec![0u8; 124];
+    dib[0..4].copy_from_slice(&124u32.to_le_bytes());
+    dib[4..8].copy_from_slice(&1i32.to_le_bytes());
+    dib[8..12].copy_from_slice(&1i32.to_le_bytes());
+    dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+    dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+    dib[16..20].copy_from_slice(&3u32.to_le_bytes()); // BI_BITFIELDS
+    dib[32..36].copy_from_slice(&3u32.to_le_bytes()); // biClrUsed = 3 (12 bytes)
+    dib[40..44].copy_from_slice(&0x00FF_0000u32.to_le_bytes());
+    dib[44..48].copy_from_slice(&0x0000_FF00u32.to_le_bytes());
+    dib[48..52].copy_from_slice(&0x0000_00FFu32.to_le_bytes());
+    dib[52..56].copy_from_slice(&0xFF00_0000u32.to_le_bytes());
+    dib.extend_from_slice(&[0xEE; 12]);
+    dib.extend_from_slice(&[0x11, 0x22, 0x33, 0xFF]);
+
+    let parsed = parse_dib_bytes(&dib).expect("V5 DIB with biClrUsed must parse");
+    assert_eq!(parsed.bgra, vec![0x11, 0x22, 0x33, 0xFF]);
+}
+
+#[test]
+fn dib_32bpp_rejects_oversized_bi_clr_used_before_allocating() {
+    let mut dib = vec![0u8; 40];
+    dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+    dib[4..8].copy_from_slice(&1i32.to_le_bytes());
+    dib[8..12].copy_from_slice(&1i32.to_le_bytes());
+    dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+    dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+    dib[32..36].copy_from_slice(&0x2000_0000u32.to_le_bytes());
+    assert!(parse_dib_bytes(&dib).is_err());
+}

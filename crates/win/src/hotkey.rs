@@ -59,6 +59,8 @@ pub fn try_parse_hotkey_gesture(gesture: &str) -> Option<(u32, u32)> {
             modifiers |= MOD_SHIFT.0;
         } else if part.eq_ignore_ascii_case("Win") || part.eq_ignore_ascii_case("Windows") {
             modifiers |= MOD_WIN.0;
+        } else {
+            return None;
         }
     }
     if modifiers == 0 {
@@ -133,6 +135,14 @@ pub fn vk_from_key_name(raw: &str) -> Option<u32> {
     }
 }
 
+fn extract_os_error(hresult_raw: u32) -> u32 {
+    if (hresult_raw & 0xFFFF_0000) == 0x8007_0000 {
+        hresult_raw & 0xFFFF
+    } else {
+        hresult_raw
+    }
+}
+
 /// Registers a global hotkey, reporting the OS error on failure.
 pub fn register_hotkey(
     hwnd: HWND,
@@ -150,7 +160,7 @@ pub fn register_hotkey(
     };
     result.map_err(|error| HotkeyError::RegisterFailed {
         id,
-        os_error: error.code().0 as u32,
+        os_error: extract_os_error(error.code().0 as u32),
     })
 }
 
@@ -206,5 +216,18 @@ mod tests {
         let error = register_hotkey_gesture(HWND::default(), 1, "nope").unwrap_err();
         assert!(matches!(error, HotkeyError::InvalidGesture(_)));
         assert!(error.to_string().contains("invalid hotkey"));
+    }
+
+    #[test]
+    fn unknown_modifier_tokens_are_rejected() {
+        assert!(try_parse_hotkey_gesture("Ctrl+UnknownMod+S").is_none());
+        let error = register_hotkey_gesture(HWND::default(), 1, "Ctrl+UnknownMod+S").unwrap_err();
+        assert!(matches!(error, HotkeyError::InvalidGesture(_)));
+    }
+
+    #[test]
+    fn win32_hresult_facility_extracts_low_word_error() {
+        assert_eq!(extract_os_error(0x8007_0581), 1409);
+        assert_eq!(extract_os_error(0x8000_4005), 0x8000_4005);
     }
 }

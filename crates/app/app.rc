@@ -5,8 +5,8 @@ APP_ICON ICON "assets/app.ico"
 1 24 "assets/app.manifest"
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION     4,1,0,0
-PRODUCTVERSION  4,1,0,0
+FILEVERSION     0,1,0,0
+PRODUCTVERSION  0,1,0,0
 FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
 FILEFLAGS       0
 FILEOS          VOS__WINDOWS32
@@ -18,7 +18,7 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "CompanyName",      "ClipVertex"
-            VALUE "FileDescription",  "ClipVertex v0.1 Native Clipboard Manager"
+            VALUE "FileDescription",  "ClipVertex v0.1.0 Native Clipboard Manager"
             VALUE "FileVersion",      "0.1.0.0"
             VALUE "InternalName",     "ClipVertex"
             VALUE "OriginalFilename", "ClipVertex.exe"

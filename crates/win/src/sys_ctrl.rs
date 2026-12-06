@@ -76,8 +76,8 @@ pub fn power_source() -> PowerSource {
 // ---------------------------------------------------------------------------
 
 struct EndpointVolume {
-    _com: ComGuard,
     endpoint: IAudioEndpointVolume,
+    _com: ComGuard,
 }
 
 fn open_endpoint_volume(capture: bool) -> Option<EndpointVolume> {
@@ -89,8 +89,8 @@ fn open_endpoint_volume(capture: bool) -> Option<EndpointVolume> {
         let device = enumerator.GetDefaultAudioEndpoint(role, eConsole).ok()?;
         let endpoint: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).ok()?;
         Some(EndpointVolume {
-            _com: com,
             endpoint,
+            _com: com,
         })
     }
 }
@@ -138,32 +138,24 @@ pub fn set_master_mute(muted: bool) -> bool {
     unsafe { session.endpoint.SetMute(muted, ptr::null()).is_ok() }
 }
 
-/// Toggles output mute and returns the new state, or `None` on failure.
-pub fn toggle_master_mute() -> Option<bool> {
-    let session = open_endpoint_volume(false)?;
+fn toggle_endpoint_mute(capture: bool) -> Option<bool> {
+    let session = open_endpoint_volume(capture)?;
     unsafe {
-        let next = !session
-            .endpoint
-            .GetMute()
-            .map(|value| value.as_bool())
-            .unwrap_or(false);
+        let muted = session.endpoint.GetMute().ok()?.as_bool();
+        let next = !muted;
         session.endpoint.SetMute(next, ptr::null()).ok()?;
         Some(next)
     }
 }
 
+/// Toggles output mute and returns the new state, or `None` on failure.
+pub fn toggle_master_mute() -> Option<bool> {
+    toggle_endpoint_mute(false)
+}
+
 /// Toggles microphone mute and returns the new state, or `None` on failure.
 pub fn toggle_mic_mute() -> Option<bool> {
-    let session = open_endpoint_volume(true)?;
-    unsafe {
-        let next = !session
-            .endpoint
-            .GetMute()
-            .map(|value| value.as_bool())
-            .unwrap_or(false);
-        session.endpoint.SetMute(next, ptr::null()).ok()?;
-        Some(next)
-    }
+    toggle_endpoint_mute(true)
 }
 
 // ---------------------------------------------------------------------------
@@ -236,7 +228,11 @@ pub fn set_screen_brightness(percent: i32) -> bool {
             value,
         ) == 0;
         let activated = PowerSetActiveScheme(HKEY::default(), Some(ptr::from_ref(&scheme))).0 == 0;
-        ac && dc && activated
+        let active_written = match power_source() {
+            PowerSource::Battery => dc,
+            PowerSource::Ac | PowerSource::Unknown => ac,
+        };
+        active_written && activated
     }
 }
 
@@ -309,7 +305,7 @@ impl SystemUri {
 
     /// Parses a persisted setting value, rejecting anything outside the list.
     pub fn from_setting(raw: &str) -> Option<Self> {
-        match raw.trim() {
+        match raw.trim().to_ascii_lowercase().as_str() {
             "ms-settings:network-wifi" => Some(SystemUri::WifiSettings),
             "ms-settings:bluetooth" => Some(SystemUri::BluetoothSettings),
             "ms-settings:" => Some(SystemUri::SystemSettings),
@@ -339,11 +335,55 @@ pub fn open_system_uri(uri: SystemUri) -> bool {
 // Custom actions (R-03 / S-06)
 // ---------------------------------------------------------------------------
 
-fn is_uri_like(raw: &str) -> bool {
-    if raw.contains("://") {
-        return true;
+fn uri_scheme(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let (scheme, _) = trimmed.split_once(':')?;
+    if scheme.len() < 2 {
+        return None;
     }
-    raw.ends_with(':') && !raw.contains(['\\', '/'])
+    let bytes = scheme.as_bytes();
+    if !bytes[0].is_ascii_alphabetic() {
+        return None;
+    }
+    if bytes
+        .iter()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+    {
+        Some(scheme)
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when `raw` starts with a URI scheme prefix (`>= 2` chars of
+/// `[A-Za-z0-9+.-]` followed by `:`, never a Windows drive letter like `C:\`).
+pub fn is_uri_like(raw: &str) -> bool {
+    uri_scheme(raw).is_some()
+}
+
+/// Resolved routing target for [`execute_custom_action`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CustomActionRoute<'a> {
+    HttpUrl(&'a str),
+    SystemUri(SystemUri),
+    RejectedUri,
+    Command(&'a str),
+}
+
+/// Classifies a custom-action string into an allowed URI handler, a rejected
+/// URI scheme, or a local command/executable.
+pub fn classify_custom_action(raw: &str) -> CustomActionRoute<'_> {
+    let trimmed = raw.trim();
+    if let Some(scheme) = uri_scheme(trimmed) {
+        if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+            return CustomActionRoute::HttpUrl(trimmed);
+        }
+        if let Some(uri) = SystemUri::from_setting(trimmed) {
+            return CustomActionRoute::SystemUri(uri);
+        }
+        return CustomActionRoute::RejectedUri;
+    }
+    CustomActionRoute::Command(trimmed)
 }
 
 /// Runs a user-configured action and reports the real launch result.
@@ -353,28 +393,11 @@ pub fn execute_custom_action(action: &CustomActionItem) -> bool {
         return false;
     }
 
-    if is_uri_like(raw) {
-        let lower = raw.to_ascii_lowercase();
-        if lower.starts_with("http://") || lower.starts_with("https://") {
-            return open_external_http_url(raw);
-        }
-        if let Some(uri) = SystemUri::from_setting(raw) {
-            return open_system_uri(uri);
-        }
-        // Unknown scheme: allow only the shell's own handlers via ShellExecute,
-        // never arbitrary executables with arguments.
-        let wide: Vec<u16> = raw.encode_utf16().chain(Some(0)).collect();
-        return unsafe {
-            let result = ShellExecuteW(
-                HWND::default(),
-                w!("open"),
-                PCWSTR(wide.as_ptr()),
-                None,
-                None,
-                SW_SHOWNORMAL,
-            );
-            result.0 as isize > 32
-        };
+    match classify_custom_action(raw) {
+        CustomActionRoute::HttpUrl(url) => return open_external_http_url(url),
+        CustomActionRoute::SystemUri(uri) => return open_system_uri(uri),
+        CustomActionRoute::RejectedUri => return false,
+        CustomActionRoute::Command(_) => {}
     }
 
     if action.activate_existing_instance && try_activate_existing_window(raw) {
@@ -431,29 +454,38 @@ pub fn split_command_args(raw: &str) -> (String, String) {
         return (trimmed.to_string(), String::new());
     }
 
-    // Longest existing path prefix first.
-    let bytes = trimmed.as_bytes();
-    let mut candidates: Vec<usize> = trimmed.match_indices(' ').map(|(index, _)| index).collect();
-    candidates.reverse();
-    for index in candidates {
-        if index == 0 || index + 1 >= bytes.len() {
+    let spaces: Vec<usize> = trimmed.match_indices(' ').map(|(index, _)| index).collect();
+
+    // Longest existing file prefix on disk first.
+    for &index in spaces.iter().rev() {
+        if index == 0 || index + 1 >= trimmed.len() {
             continue;
         }
-        let candidate = &trimmed[..index];
-        if Path::new(candidate).exists() {
+        let candidate = trimmed[..index].trim_end();
+        if !candidate.is_empty() && Path::new(candidate).is_file() {
             return (
                 candidate.to_string(),
                 trimmed[index + 1..].trim().to_string(),
             );
         }
-        // `"...path with space.exe"`-style unquoted path ending in an extension
-        // is accepted when it looks like an executable.
+    }
+
+    // No prefix exists on disk (e.g. PATH-resolved `wt.exe C:\tools\helper.exe --arg`):
+    // scan forward for the first `.exe` token boundary (followed by whitespace or end).
+    for &index in &spaces {
+        if index == 0 || index + 1 >= trimmed.len() {
+            continue;
+        }
+        let candidate = trimmed[..index].trim_end();
         if candidate.to_ascii_lowercase().ends_with(".exe") {
             return (
                 candidate.to_string(),
                 trimmed[index + 1..].trim().to_string(),
             );
         }
+    }
+    if trimmed.to_ascii_lowercase().ends_with(".exe") {
+        return (trimmed.to_string(), String::new());
     }
 
     match trimmed.find(' ') {
@@ -599,8 +631,7 @@ fn try_activate_existing_window(raw: &str) -> bool {
         );
     }
     if !context.found.0.is_null() {
-        bring_window_to_front(context.found);
-        return true;
+        return bring_window_to_front(context.found);
     }
     false
 }
@@ -789,16 +820,23 @@ mod tests {
 
     #[test]
     fn split_command_args_prefers_existing_prefix() {
-        let base = std::env::temp_dir().join("clipvertex wt split test");
-        let _ = std::fs::create_dir_all(&base);
-        let exe = base.join("tool.exe");
-        let _ = std::fs::write(&exe, b"stub");
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = TempDirGuard(
+            std::env::temp_dir().join(format!("clipvertex wt split test {}", std::process::id())),
+        );
+        std::fs::create_dir_all(&dir.0).expect("create temp dir");
+        let exe = dir.0.join("tool.exe");
+        std::fs::write(&exe, b"stub").expect("write stub exe");
         let raw = format!("{} --run", exe.display());
         let (target, args) = split_command_args(&raw);
         assert_eq!(target, exe.display().to_string());
         assert_eq!(args, "--run");
-        let _ = std::fs::remove_file(&exe);
-        let _ = std::fs::remove_dir(&base);
     }
 
     #[test]
@@ -810,8 +848,7 @@ mod tests {
     #[test]
     fn volume_query_never_panics() {
         // `None` is a valid result (no audio endpoint in CI); the point is that
-        // the COM guard keeps the call safe.
+        // the COM guard keeps the read-only query safe without altering host audio.
         let _ = get_master_volume();
-        let _ = toggle_master_mute();
     }
 }
