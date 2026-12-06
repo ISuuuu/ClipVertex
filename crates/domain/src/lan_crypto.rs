@@ -1,8 +1,8 @@
-//! CBV4 cross-PC UDP synchronization crypto.
+//! CBV5 cross-PC UDP synchronization crypto.
 //!
 //! Wire format (all integers big-endian):
 //! ```text
-//! [4B "CBV4"][16B salt][12B nonce][8B unix timestamp][1B sender len]
+//! [4B "CBV5"][16B salt][12B nonce][8B unix timestamp][1B sender len]
 //! [sender id bytes][AES-256-GCM ciphertext][16B tag]
 //! ```
 //!
@@ -25,7 +25,7 @@ use subtle::ConstantTimeEq;
 
 use crate::error::{CoreError, CoreResult};
 
-const MAGIC: &[u8; 4] = b"CBV4";
+const MAGIC: &[u8; 4] = b"CBV5";
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 12;
 const TAG_LEN: usize = 16;
@@ -265,7 +265,13 @@ pub fn decrypt_peer_packet_at(
         return Err(CoreError::Crypto("packet too short".to_string()));
     }
     if &packet[0..4] != MAGIC {
-        return Err(CoreError::Crypto("bad CBV4 magic".to_string()));
+        if packet.starts_with(b"CBV") {
+            let ver = String::from_utf8_lossy(&packet[0..4]);
+            return Err(CoreError::Crypto(format!(
+                "incompatible protocol version {ver} (expected CBV5)"
+            )));
+        }
+        return Err(CoreError::Crypto("bad CBV5 magic".to_string()));
     }
 
     let mut cursor = MAGIC.len();

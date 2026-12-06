@@ -1144,6 +1144,9 @@ fn drain_lan(state: &mut HostState) {
             LanInboundEvent::StatusText { running, message } => {
                 state.lan.running = running;
                 if !message.is_empty() {
+                    if message.starts_with('⚠') {
+                        state.set_toast(message.clone());
+                    }
                     state.lan.status = message;
                 }
                 changed = true;

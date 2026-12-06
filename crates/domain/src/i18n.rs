@@ -199,6 +199,12 @@ fn lookup_zh(key: &str) -> Option<&'static str> {
         "LanSyncCopyUrl" => "复制链接",
         "LanSyncStopBtn" => "停止服务",
         "LanSyncHttpRiskNotice" => "局域网 HTTP 明文传输，请仅在受信任的私有 Wi-Fi 下使用",
+        "LanLegacyPinSkippedNotice" => {
+            "旧版局域网 PIN 过弱，跨电脑 UDP 同步已跳过（手机扫码仍可用）"
+        }
+        "LanLegacyProtoNotice" => "检测到旧版本局域网同步数据包，请将两端更新至最新版本",
+        "DpapiPinResetNotice" => "无法解密已保存的局域网 PIN，已重置，请在设置中重新配置",
+        "SettingsSaveFailed" => "保存设置失败，请检查权限或加密服务",
         "BackdropLabel" => "窗口材质",
         "BackdropDefault" => "默认",
         "BackdropMica" => "云母",
@@ -438,6 +444,12 @@ fn lookup_en(key: &str) -> Option<&'static str> {
         "LanSyncCopyUrl" => "Copy URL",
         "LanSyncStopBtn" => "Stop",
         "LanSyncHttpRiskNotice" => "Unencrypted LAN HTTP: use only on trusted private Wi-Fi",
+        "LanLegacyPinSkippedNotice" => {
+            "Legacy LAN PIN is too weak; UDP peer sync skipped (phone HTTP still active)"
+        }
+        "LanLegacyProtoNotice" => "Legacy LAN sync packet detected; please update both devices",
+        "DpapiPinResetNotice" => "Saved LAN PIN could not be decrypted and was reset",
+        "SettingsSaveFailed" => "Failed to save settings; check permissions or DPAPI",
         "BackdropLabel" => "Backdrop",
         "BackdropDefault" => "Default",
         "BackdropMica" => "Mica",

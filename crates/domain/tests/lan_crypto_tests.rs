@@ -9,14 +9,27 @@ use domain::lan_crypto::{
 const PIN: &str = "correct-horse-99";
 
 #[test]
-fn cbv4_roundtrip() {
+fn cbv5_roundtrip() {
     let packet = encrypt_peer_packet("hello 局域网", PIN, "peer-a").expect("encrypt");
-    assert_eq!(&packet[0..4], b"CBV4");
+    assert_eq!(&packet[0..4], b"CBV5");
     let mut replay = ReplayGuard::default();
     let now = unix_now_secs();
     let decoded = decrypt_peer_packet_at(&packet, PIN, &mut replay, now).expect("decrypt");
     assert_eq!(decoded.sender_id, "peer-a");
     assert_eq!(decoded.text, "hello 局域网");
+}
+
+#[test]
+fn legacy_cbv4_packet_reports_incompatible_version() {
+    let mut packet = encrypt_peer_packet("hello", PIN, "peer-a").expect("encrypt");
+    packet[..4].copy_from_slice(b"CBV4");
+    let mut replay = ReplayGuard::default();
+    let err = decrypt_peer_packet_at(&packet, PIN, &mut replay, unix_now_secs()).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("incompatible protocol version CBV4"),
+        "unexpected error: {err}"
+    );
 }
 
 #[test]

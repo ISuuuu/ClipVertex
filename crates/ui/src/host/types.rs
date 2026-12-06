@@ -207,6 +207,7 @@ pub struct LanFlowConfig {
     pub auto_mask: bool,
     pub peer_pin: Option<String>,
     pub request_timeout_ms: u64,
+    pub lang: String,
 }
 
 impl Default for LanFlowConfig {
@@ -218,6 +219,7 @@ impl Default for LanFlowConfig {
             auto_mask: true,
             peer_pin: None,
             request_timeout_ms: 3_000,
+            lang: "zh-CN".to_string(),
         }
     }
 }

@@ -773,10 +773,24 @@ fn launch_executors_validate_missing_files() {
 }
 
 fn build_synthetic_zip(entries: &[(&str, bool)]) -> Vec<u8> {
+    let specs: Vec<(&str, u16, u32, u32)> = entries
+        .iter()
+        .map(|&(name, is_unix_symlink)| {
+            if is_unix_symlink {
+                (name, (3 << 8) | 20, 0o120_777 << 16, 0)
+            } else {
+                (name, 20, 0, 0)
+            }
+        })
+        .collect();
+    build_synthetic_zip_with_attrs(&specs)
+}
+
+fn build_synthetic_zip_with_attrs(entries: &[(&str, u16, u32, u32)]) -> Vec<u8> {
     let mut archive = Vec::new();
     let mut central_dir = Vec::new();
 
-    for &(name, is_unix_symlink) in entries {
+    for &(name, version_made_by, external_attr, uncompressed_size) in entries {
         let name_bytes = name.as_bytes();
         let local_offset = archive.len() as u32;
 
@@ -789,14 +803,13 @@ fn build_synthetic_zip(entries: &[(&str, bool)]) -> Vec<u8> {
         archive.extend_from_slice(&0u16.to_le_bytes()); // mod date
         archive.extend_from_slice(&0u32.to_le_bytes()); // crc32
         archive.extend_from_slice(&0u32.to_le_bytes()); // compressed size
-        archive.extend_from_slice(&0u32.to_le_bytes()); // uncompressed size
+        archive.extend_from_slice(&uncompressed_size.to_le_bytes()); // uncompressed size
         archive.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
         archive.extend_from_slice(&0u16.to_le_bytes()); // extra len
         archive.extend_from_slice(name_bytes);
 
         // Central directory file header (46 bytes + name)
         central_dir.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-        let version_made_by: u16 = if is_unix_symlink { (3 << 8) | 20 } else { 20 };
         central_dir.extend_from_slice(&version_made_by.to_le_bytes());
         central_dir.extend_from_slice(&20u16.to_le_bytes());
         central_dir.extend_from_slice(&0u16.to_le_bytes());
@@ -805,13 +818,12 @@ fn build_synthetic_zip(entries: &[(&str, bool)]) -> Vec<u8> {
         central_dir.extend_from_slice(&0u16.to_le_bytes());
         central_dir.extend_from_slice(&0u32.to_le_bytes());
         central_dir.extend_from_slice(&0u32.to_le_bytes());
-        central_dir.extend_from_slice(&0u32.to_le_bytes());
+        central_dir.extend_from_slice(&uncompressed_size.to_le_bytes());
         central_dir.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
         central_dir.extend_from_slice(&0u16.to_le_bytes());
         central_dir.extend_from_slice(&0u16.to_le_bytes());
         central_dir.extend_from_slice(&0u16.to_le_bytes()); // disk number
         central_dir.extend_from_slice(&0u16.to_le_bytes()); // internal attr
-        let external_attr: u32 = if is_unix_symlink { 0o120_777 << 16 } else { 0 };
         central_dir.extend_from_slice(&external_attr.to_le_bytes());
         central_dir.extend_from_slice(&local_offset.to_le_bytes());
         central_dir.extend_from_slice(name_bytes);
@@ -1149,6 +1161,25 @@ fn validate_zip_archive_entries_accepts_valid_and_rejects_malicious_central_dir(
     )
     .unwrap();
     assert!(validate_zip_archive_entries(&symlink_zip).is_err());
+
+    let ntfs_reparse_zip = dir.path().join("ntfs_reparse.zip");
+    fs::write(
+        &ntfs_reparse_zip,
+        build_synthetic_zip_with_attrs(&[("ClipVertex.exe", (10 << 8) | 20, 0x0400, 1024)]),
+    )
+    .unwrap();
+    assert!(validate_zip_archive_entries(&ntfs_reparse_zip).is_err());
+
+    let bomb_zip = dir.path().join("bomb.zip");
+    fs::write(
+        &bomb_zip,
+        build_synthetic_zip_with_attrs(&[
+            ("part1.bin", 20, 0, 300 * 1024 * 1024),
+            ("part2.bin", 20, 0, 300 * 1024 * 1024),
+        ]),
+    )
+    .unwrap();
+    assert!(validate_zip_archive_entries(&bomb_zip).is_err());
 }
 
 #[test]

@@ -30,6 +30,7 @@ fn start_server(
         request_timeout: timeout,
         udp_bind_ip: "127.0.0.1".to_string(),
         udp_port: 0,
+        ..Default::default()
     };
     let callback: Arc<dyn Fn(LanEvent) + Send + Sync> = Arc::new(|_| {});
     LanSyncServer::start_with_options(options, db, callback).expect("start server")
@@ -462,7 +463,7 @@ fn udp_bind_failure_emits_status_and_rate_limiter_blocks_flood() {
     let addr = server.udp_local_addr().expect("udp addr");
     let sender = UdpSocket::bind("127.0.0.1:0").expect("sender");
     for _ in 0..25 {
-        let _ = sender.send_to(b"CBV4_garbage_packet", addr);
+        let _ = sender.send_to(b"CBV5_garbage_packet", addr);
     }
     std::thread::sleep(Duration::from_millis(80));
     let valid_packet =
@@ -733,7 +734,7 @@ fn udp_self_packets_are_skipped_and_global_rate_limit_blocks_multi_ip_flood() {
     for oct in [2u8, 3, 4] {
         let ip_sender = UdpSocket::bind(format!("127.0.0.{oct}:0")).expect("bind loopback alias");
         for _ in 0..15 {
-            let _ = ip_sender.send_to(b"CBV4_spoofed_garbage", addr);
+            let _ = ip_sender.send_to(b"CBV5_spoofed_garbage", addr);
         }
     }
     std::thread::sleep(Duration::from_millis(100));
@@ -751,5 +752,73 @@ fn udp_self_packets_are_skipped_and_global_rate_limit_blocks_multi_ip_flood() {
         !items.iter().any(|i| i.content == "blocked-by-global-limit"),
         "global UDP rate limiter must drop packets from fresh IP once global quota is exhausted"
     );
+    server.stop();
+}
+
+#[test]
+fn mobile_html_contains_http_risk_notice_and_legacy_cbv4_emits_single_status_warning() {
+    let dir = TempDir::new("http_notice_and_cbv4");
+    let db = Arc::new(DatabaseService::open(&dir).expect("db"));
+    let pin = "ClipVertex-Peer-99";
+    let statuses = Arc::new(Mutex::new(Vec::<String>::new()));
+    let statuses_clone = statuses.clone();
+    let callback: Arc<dyn Fn(LanEvent) + Send + Sync> = Arc::new(move |ev| {
+        if let LanEvent::Status(msg) = ev {
+            statuses_clone.lock().expect("lock").push(msg);
+        }
+    });
+    let options = LanSyncOptions {
+        bind_ip: "127.0.0.1".to_string(),
+        preferred_port: 0,
+        lan_peer_pin: Some(pin.to_string()),
+        udp_bind_ip: "127.0.0.1".to_string(),
+        udp_port: 0,
+        lang: "en-US".to_string(),
+        ..Default::default()
+    };
+    let mut server =
+        LanSyncServer::start_with_options(options, db, callback).expect("start server");
+
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], server.active_port));
+    let mut req = TcpStream::connect(addr).expect("connect");
+    let get_req = format!(
+        "GET /?t={} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        server.session_token
+    );
+    req.write_all(get_req.as_bytes()).expect("write");
+    let mut resp = String::new();
+    let _ = req.read_to_string(&mut resp);
+    assert!(
+        resp.contains(domain::i18n::tr("en-US", "LanSyncHttpRiskNotice")),
+        "mobile web UI must follow configured language for HTTP plaintext warning"
+    );
+
+    let udp_addr = server.udp_local_addr().expect("udp addr");
+    let mut legacy_pkt =
+        lan_crypto::encrypt_peer_packet("legacy", pin, "legacy-peer").expect("encrypt");
+    legacy_pkt[..4].copy_from_slice(b"CBV4");
+    let sender = UdpSocket::bind("127.0.0.1:0").expect("bind");
+    sender.send_to(&legacy_pkt, udp_addr).expect("send 1");
+    sender.send_to(&legacy_pkt, udp_addr).expect("send 2");
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if !statuses.lock().expect("lock").is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    std::thread::sleep(Duration::from_millis(80));
+    let recorded = statuses.lock().expect("lock");
+    let legacy_warnings: Vec<_> = recorded
+        .iter()
+        .filter(|m| m.contains(domain::i18n::tr("en-US", "LanLegacyProtoNotice")))
+        .collect();
+    assert_eq!(
+        legacy_warnings.len(),
+        1,
+        "legacy CBV4 warning should emit once per session: {recorded:?}"
+    );
+    drop(recorded);
     server.stop();
 }

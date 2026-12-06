@@ -16,7 +16,8 @@ use domain::i18n::{tr, tr_fmt1, tr_fmt2};
 use domain::macros::{contains_macro, expand_macros, extract_input_prompts, has_input_prompts};
 use domain::models::{ClipboardItem, CustomActionItem, ItemType, ThemeKind};
 use domain::profile_backup::{
-    export_package_with_options, import_package, inspect_backup_custom_actions,
+    export_package_with_options, import_package_with_secret_protector,
+    inspect_backup_custom_actions,
 };
 use win::clipboard::{clear_system_clipboard, get_clipboard_text};
 use win::media::{control_media, MediaAction};
@@ -533,14 +534,14 @@ fn import_backup(host: &Rc<RefCell<HostState>>) {
         return;
     };
     let state = &mut *guard;
-    match import_package(
+    match import_package_with_secret_protector(
         &path,
         &mut state.settings_mgr,
         state.db.as_ref(),
         allow_actions,
+        HostState::protect_lan_pin,
     ) {
         Ok(counts) => {
-            let _ = state.save_settings_protected();
             state.apply_settings_change();
             state.reload_all();
             let message = tr_fmt2(
@@ -648,22 +649,30 @@ fn browse_storage_dir(host: &Rc<RefCell<HostState>>) {
     let prev_follow = state.settings_mgr.settings.follow_app_directory;
     state.settings_mgr.settings.follow_app_directory = false;
     let target = path.to_string_lossy().to_string();
-    let result =
-        state
-            .settings_mgr
-            .update_storage_directory_with_db(&target, true, Some(state.db.as_ref()));
+    let result = state
+        .settings_mgr
+        .update_storage_directory_with_db_and_protector(
+            &target,
+            true,
+            Some(state.db.as_ref()),
+            HostState::protect_lan_pin,
+        );
     match result {
         Ok(true) => {
-            let _ = state.db.switch_storage_directory(&path);
-            state.config.database_root = path.clone();
-            state.config.image_root = path.join("images");
-            state.thumbs.clear();
-            let _ = state.save_settings_protected();
-            state.apply_settings_change();
-            state.reload_all();
+            if let Err(err) = state.db.switch_storage_directory(&path) {
+                state.set_toast(err.to_string());
+            } else {
+                state.config.database_root = path.clone();
+                state.config.image_root = path.join("images");
+                state.thumbs.clear();
+                state.apply_settings_change();
+                state.reload_all();
+            }
         }
         Ok(false) => {
-            let _ = state.save_settings_protected();
+            if let Err(err) = state.save_settings_protected() {
+                state.set_toast(format!("{}: {err}", tr(&state.lang, "SettingsSaveFailed")));
+            }
             state.apply_settings_change();
         }
         Err(err) => {
@@ -1182,13 +1191,14 @@ fn toggle_lan(state: &mut HostState) {
     }
     if !state.lan_flow.is_running() {
         let settings = &state.settings_mgr.settings;
-        let peer_pin = {
-            let trimmed = settings.lan_peer_pin.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
-            }
+        let trimmed = settings.lan_peer_pin.trim();
+        let (peer_pin, legacy_pin_skipped) = if trimmed.is_empty() {
+            (None, false)
+        } else if let Ok(valid) = domain::lan_crypto::validate_peer_pin(trimmed) {
+            (Some(valid.to_string()), false)
+        } else {
+            // Keep HTTP QR sync available for users upgrading from a legacy 6-digit PIN.
+            (None, true)
         };
         let advertise_ip = win::sys_ctrl::get_best_lan_ip();
         let bind_ip = if !advertise_ip.trim().is_empty() && advertise_ip != "127.0.0.1" {
@@ -1203,11 +1213,19 @@ fn toggle_lan(state: &mut HostState) {
             auto_mask: settings.auto_mask_sensitive_data,
             peer_pin,
             request_timeout_ms: 3_000,
+            lang: state.lang.clone(),
         };
         if let Err(err) = state.lan_flow.start(state.db.clone(), state.hwnd, config) {
             state.set_toast(err);
             return;
         }
+        let risk = tr(&state.lang, "LanSyncHttpRiskNotice");
+        let notice = if legacy_pin_skipped {
+            format!("{} · {risk}", tr(&state.lang, "LanLegacyPinSkippedNotice"))
+        } else {
+            risk.to_string()
+        };
+        state.set_toast(notice);
     }
     state.lan_flow.set_paused(state.clip_flow.is_paused());
     state.sync_lan_view();
@@ -1547,11 +1565,14 @@ fn apply_setting_patch(state: &mut HostState, patch: SettingPatch) {
             state.settings_mgr.settings.hide_on_deactivate = value;
         }
         SettingPatch::FollowAppDir(follow) => {
-            match state.settings_mgr.set_follow_app_directory_with_db(
-                follow,
-                true,
-                Some(state.db.as_ref()),
-            ) {
+            match state
+                .settings_mgr
+                .set_follow_app_directory_with_db_and_protector(
+                    follow,
+                    true,
+                    Some(state.db.as_ref()),
+                    HostState::protect_lan_pin,
+                ) {
                 Ok(true) => {
                     let dir = state.settings_mgr.storage_dir();
                     if let Err(err) = state.db.switch_storage_directory(&dir) {
@@ -1562,11 +1583,8 @@ fn apply_setting_patch(state: &mut HostState, patch: SettingPatch) {
                         state.thumbs.clear();
                         state.reload_all();
                     }
-                    let _ = state.save_settings_protected();
                 }
-                Ok(false) => {
-                    let _ = state.save_settings_protected();
-                }
+                Ok(false) => {}
                 Err(err) => state.set_toast(err.to_string()),
             }
         }

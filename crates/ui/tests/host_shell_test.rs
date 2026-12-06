@@ -830,3 +830,36 @@ fn shortening_retention_days_prunes_expired_unprotected_items() {
     }
     drop(host);
 }
+
+#[test]
+fn toggle_lan_shows_http_risk_notice_and_allows_http_with_legacy_pin() {
+    let state = build_state("toggle_lan_notices");
+    let host = Rc::new(RefCell::new(state));
+
+    // Empty PIN: HTTP QR sync starts and shows plaintext HTTP risk notice.
+    commands::dispatch(&host, UiCommand::ToggleLanOverlay);
+    {
+        let mut guard = host.borrow_mut();
+        assert!(guard.lan_flow.is_running());
+        assert_eq!(
+            guard.toast.as_deref(),
+            Some(domain::i18n::tr(&guard.lang, "LanSyncHttpRiskNotice"))
+        );
+        guard.lan_flow.stop();
+        guard.overlay = ui::contracts::ActiveOverlay::None;
+        guard.toast = None;
+        guard.settings_mgr.settings.lan_peer_pin = "123456".to_string();
+    }
+
+    // Legacy 6-digit PIN: HTTP QR sync still starts, UDP is skipped with guidance + HTTP risk toast.
+    commands::dispatch(&host, UiCommand::ToggleLanOverlay);
+    {
+        let mut guard = host.borrow_mut();
+        assert!(guard.lan_flow.is_running());
+        let toast = guard.toast.as_deref().expect("toast expected");
+        assert!(toast.contains(domain::i18n::tr(&guard.lang, "LanLegacyPinSkippedNotice")));
+        assert!(toast.contains(domain::i18n::tr(&guard.lang, "LanSyncHttpRiskNotice")));
+        guard.lan_flow.stop();
+    }
+    drop(host);
+}

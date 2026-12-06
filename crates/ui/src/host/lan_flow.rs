@@ -150,6 +150,7 @@ impl LanFlow {
             },
             lan_peer_pin: peer_pin,
             request_timeout: Duration::from_millis(config.request_timeout_ms.max(500)),
+            lang: config.lang.clone(),
             ..Default::default()
         };
 
@@ -293,6 +294,7 @@ mod tests {
             auto_mask: true,
             peer_pin: None,
             request_timeout_ms: 1_000,
+            ..Default::default()
         };
         flow.start(db, HWND::default(), config)
             .expect("start lan flow");

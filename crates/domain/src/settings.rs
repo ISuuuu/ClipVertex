@@ -144,11 +144,20 @@ impl SettingsManager {
     /// Saves settings atomically, transforming `lan_peer_pin` via `protector`
     /// only on the serialized snapshot so the in-memory plaintext stays intact.
     pub fn save_with_secret_protector(&self, protector: impl Fn(&str) -> String) -> CoreResult<()> {
-        self.save_with_local_data_and_protector(&get_local_app_data_dir(), protector)
+        self.try_save_with_secret_protector(|pin| Ok(protector(pin)))
+    }
+
+    /// Fallible variant of [`Self::save_with_secret_protector`]: if `protector`
+    /// fails, returns `Err` without overwriting the existing config file.
+    pub fn try_save_with_secret_protector(
+        &self,
+        protector: impl Fn(&str) -> CoreResult<String>,
+    ) -> CoreResult<()> {
+        self.try_save_with_local_data_and_protector(&get_local_app_data_dir(), protector)
     }
 
     pub fn save_with_local_data(&self, local_app_data: &Path) -> CoreResult<()> {
-        self.save_with_local_data_and_protector(local_app_data, |pin| pin.to_string())
+        self.try_save_with_local_data_and_protector(local_app_data, |pin| Ok(pin.to_string()))
     }
 
     pub fn save_with_local_data_and_protector(
@@ -156,8 +165,16 @@ impl SettingsManager {
         local_app_data: &Path,
         protector: impl Fn(&str) -> String,
     ) -> CoreResult<()> {
+        self.try_save_with_local_data_and_protector(local_app_data, |pin| Ok(protector(pin)))
+    }
+
+    pub fn try_save_with_local_data_and_protector(
+        &self,
+        local_app_data: &Path,
+        protector: impl Fn(&str) -> CoreResult<String>,
+    ) -> CoreResult<()> {
         let portable = self.portable_config_path();
-        match self.save_to_with_secret_protector(&portable, &protector) {
+        match self.try_save_to_with_secret_protector(&portable, &protector) {
             Ok(()) => Ok(()),
             Err(CoreError::Io(err)) if err.kind() == ErrorKind::PermissionDenied => {
                 let fallback = local_app_data.join("ClipVertex").join("settings.json");
@@ -166,14 +183,14 @@ impl SettingsManager {
                 {
                     return Err(CoreError::Io(err));
                 }
-                self.save_to_with_secret_protector(&fallback, &protector)
+                self.try_save_to_with_secret_protector(&fallback, &protector)
             }
             Err(err) => Err(err),
         }
     }
 
     pub fn save_to(&self, target: &Path) -> CoreResult<()> {
-        self.save_to_with_secret_protector(target, |pin| pin.to_string())
+        self.try_save_to_with_secret_protector(target, |pin| Ok(pin.to_string()))
     }
 
     /// Atomically writes settings to `target` while transforming `lan_peer_pin`
@@ -183,9 +200,19 @@ impl SettingsManager {
         target: &Path,
         protector: impl Fn(&str) -> String,
     ) -> CoreResult<()> {
+        self.try_save_to_with_secret_protector(target, |pin| Ok(protector(pin)))
+    }
+
+    /// Fallible variant of [`Self::save_to_with_secret_protector`]: transforms
+    /// `lan_peer_pin` before serialization and refuses to overwrite `target` on error.
+    pub fn try_save_to_with_secret_protector(
+        &self,
+        target: &Path,
+        protector: impl Fn(&str) -> CoreResult<String>,
+    ) -> CoreResult<()> {
         let mut snapshot = self.settings.clone();
         snapshot.window_opacity = normalize_window_opacity(snapshot.window_opacity);
-        snapshot.lan_peer_pin = protector(&snapshot.lan_peer_pin);
+        snapshot.lan_peer_pin = protector(&snapshot.lan_peer_pin)?;
         let bytes = serde_json::to_vec_pretty(&snapshot)?;
         write_atomic(target, &bytes)
     }
@@ -201,6 +228,20 @@ impl SettingsManager {
         migrate: bool,
         db: Option<&DatabaseService>,
     ) -> CoreResult<bool> {
+        self.set_follow_app_directory_with_db_and_protector(follow, migrate, db, |pin| {
+            Ok(pin.to_string())
+        })
+    }
+
+    /// Updates `follow_app_directory` and persists via `protector` so runtime
+    /// secrets are never written in plaintext even transiently.
+    pub fn set_follow_app_directory_with_db_and_protector(
+        &mut self,
+        follow: bool,
+        migrate: bool,
+        db: Option<&DatabaseService>,
+        protector: impl Fn(&str) -> CoreResult<String>,
+    ) -> CoreResult<bool> {
         self.settings.follow_app_directory = follow;
         if follow {
             let app_storage = get_default_storage_path_for(&self.app_root);
@@ -208,10 +249,15 @@ impl SettingsManager {
             if normalize_path_str(&app_storage_str)
                 != normalize_path_str(&self.settings.storage_directory)
             {
-                return self.update_storage_directory_with_db(&app_storage_str, migrate, db);
+                return self.update_storage_directory_with_db_and_protector(
+                    &app_storage_str,
+                    migrate,
+                    db,
+                    protector,
+                );
             }
         }
-        self.save()?;
+        self.try_save_with_secret_protector(protector)?;
         Ok(false)
     }
 
@@ -227,6 +273,19 @@ impl SettingsManager {
         new_path: &str,
         migrate: bool,
         db: Option<&DatabaseService>,
+    ) -> CoreResult<bool> {
+        self.update_storage_directory_with_db_and_protector(new_path, migrate, db, |pin| {
+            Ok(pin.to_string())
+        })
+    }
+
+    /// Switches the storage directory and persists settings via `protector`.
+    pub fn update_storage_directory_with_db_and_protector(
+        &mut self,
+        new_path: &str,
+        migrate: bool,
+        db: Option<&DatabaseService>,
+        protector: impl Fn(&str) -> CoreResult<String>,
     ) -> CoreResult<bool> {
         let trimmed = new_path.trim().trim_end_matches(['\\', '/']);
         if trimmed.is_empty() {
@@ -252,7 +311,7 @@ impl SettingsManager {
         }
 
         self.settings.storage_directory = trimmed.to_string();
-        self.save()?;
+        self.try_save_with_secret_protector(protector)?;
         Ok(true)
     }
 }

@@ -71,6 +71,7 @@ const DEFAULT_RECEIVE_TIMEOUT_MS: u32 = 15_000;
 const MAX_HTTP_REDIRECTS: usize = 5;
 const MAX_ZIP_ENTRIES: usize = 64;
 const MAX_ZIP_CENTRAL_DIR_BYTES: u64 = 1024 * 1024;
+const MAX_ZIP_UNCOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
 /// URL security policy applied to updater HTTP requests.
@@ -1599,6 +1600,7 @@ pub fn validate_zip_archive_entries(zip_path: &Path) -> Result<(), String> {
     let mut cursor = 0usize;
     let mut seen_names = HashSet::new();
     let mut has_file_entry = false;
+    let mut total_uncompressed: u64 = 0;
 
     for _ in 0..total_entries {
         if cursor + 46 > cd_buf.len() {
@@ -1608,14 +1610,32 @@ pub fn validate_zip_archive_entries(zip_path: &Path) -> Result<(), String> {
             return Err("无效的 ZIP Central Directory 条目签名".to_string());
         }
         let version_made_by = read_u16_le(&cd_buf, cursor + 4)?;
+        let compressed_size = read_u32_le(&cd_buf, cursor + 20)?;
+        let uncompressed_size = read_u32_le(&cd_buf, cursor + 24)?;
         let name_len = read_u16_le(&cd_buf, cursor + 28)? as usize;
         let extra_len = read_u16_le(&cd_buf, cursor + 30)? as usize;
         let comment_len = read_u16_le(&cd_buf, cursor + 32)? as usize;
         let external_attr = read_u32_le(&cd_buf, cursor + 38)?;
 
-        // Reject Unix symlinks recorded in Central Directory.
-        if (version_made_by >> 8) == 3 && ((external_attr >> 16) & 0o170000) == 0o120000 {
+        if compressed_size == u32::MAX || uncompressed_size == u32::MAX {
+            return Err("不支持 Zip64 扩展条目大小的更新压缩包".to_string());
+        }
+        total_uncompressed = total_uncompressed
+            .checked_add(uncompressed_size as u64)
+            .ok_or_else(|| "ZIP 解压后总大小溢出".to_string())?;
+        if total_uncompressed > MAX_ZIP_UNCOMPRESSED_BYTES {
+            return Err("ZIP 解压后总大小超出安全限制".to_string());
+        }
+
+        // Reject Unix symlinks and DOS/NTFS reparse points recorded in Central Directory.
+        let host_os = version_made_by >> 8;
+        if host_os == 3 && ((external_attr >> 16) & 0o170000) == 0o120000 {
             return Err("ZIP 包含禁止的符号链接条目".to_string());
+        }
+        if matches!(host_os, 0 | 10 | 11 | 14)
+            && (external_attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        {
+            return Err("ZIP 包含禁止的重解析点条目".to_string());
         }
 
         let entry_end = cursor + 46 + name_len + extra_len + comment_len;

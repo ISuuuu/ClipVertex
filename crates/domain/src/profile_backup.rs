@@ -273,6 +273,20 @@ pub fn import_package(
     db: &DatabaseService,
     allow_custom_actions: bool,
 ) -> CoreResult<ImportCounts> {
+    import_package_with_secret_protector(file_path, settings_mgr, db, allow_custom_actions, |pin| {
+        Ok(pin.to_string())
+    })
+}
+
+/// Imports a profile backup while protecting runtime secrets via `protector`
+/// before persisting `settings.json`, avoiding any transient plaintext write.
+pub fn import_package_with_secret_protector(
+    file_path: &Path,
+    settings_mgr: &mut SettingsManager,
+    db: &DatabaseService,
+    allow_custom_actions: bool,
+    protector: impl Fn(&str) -> CoreResult<String>,
+) -> CoreResult<ImportCounts> {
     let package = load_backup_package_bounded(file_path)?;
 
     let MergeResult {
@@ -337,7 +351,7 @@ pub fn import_package(
     }
     settings_mgr.settings.enable_sound_effects = package.enable_sound_effects;
     settings_mgr.settings.auto_mask_sensitive_data = package.auto_mask_sensitive_data;
-    settings_mgr.save()?;
+    settings_mgr.try_save_with_secret_protector(protector)?;
 
     Ok(counts)
 }

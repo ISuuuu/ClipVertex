@@ -353,6 +353,8 @@ pub struct HostState {
     pub media: MediaViewData,
     pub memory_text: String,
     pub toast: Option<String>,
+    /// Deferred startup warning shown when the window first opens (e.g. DPAPI reset).
+    pub pending_startup_toast: Option<String>,
 
     // LAN overlay.
     pub lan: LanViewState,
@@ -424,6 +426,7 @@ impl HostState {
     pub fn try_new(config: HostRuntimeConfig, hwnd: HWND) -> Result<Self, String> {
         let mut settings_mgr = SettingsManager::load_with_root(config.settings_root.clone());
         let mut settings_dirty_for_dpapi = false;
+        let mut pending_startup_toast: Option<String> = None;
         let raw_pin = settings_mgr.settings.lan_peer_pin.trim().to_string();
         if !raw_pin.is_empty() {
             let was_plaintext = !raw_pin.starts_with("dpapi:");
@@ -437,6 +440,10 @@ impl HostState {
                 None => {
                     settings_mgr.settings.lan_peer_pin.clear();
                     settings_dirty_for_dpapi = true;
+                    pending_startup_toast = Some(
+                        domain::i18n::tr(&settings_mgr.settings.language, "DpapiPinResetNotice")
+                            .to_string(),
+                    );
                 }
             }
         }
@@ -509,6 +516,7 @@ impl HostState {
             media: MediaViewData::default(),
             memory_text: win::memory::get_formatted_memory_usage(),
             toast: None,
+            pending_startup_toast,
             lan: LanViewState::default(),
             lan_port: 0,
             lan_token: String::new(),
@@ -562,7 +570,12 @@ impl HostState {
             .pool
             .set_max_history_count(state.settings_mgr.settings.max_history_count);
         if settings_dirty_for_dpapi {
-            let _ = state.save_settings_protected();
+            if let Err(err) = state.save_settings_protected() {
+                state.pending_startup_toast = Some(format!(
+                    "{}: {err}",
+                    domain::i18n::tr(&state.lang, "SettingsSaveFailed")
+                ));
+            }
         }
         state.reload_all();
         Ok(state)
@@ -823,10 +836,20 @@ impl HostState {
         }
     }
 
+    /// Protects `lan_peer_pin` via Windows DPAPI, failing explicitly instead of
+    /// silently zeroing the secret if `CryptProtectData` is unavailable.
+    pub fn protect_lan_pin(pin: &str) -> domain::error::CoreResult<String> {
+        win::dpapi::protect_secret(pin).ok_or_else(|| {
+            domain::error::CoreError::Crypto(
+                "Windows DPAPI protection failed for LanPeerPin".to_string(),
+            )
+        })
+    }
+
     /// Saves settings with DPAPI protection applied to `lan_peer_pin` (SEC-06).
     pub fn save_settings_protected(&self) -> domain::error::CoreResult<()> {
         self.settings_mgr
-            .save_with_secret_protector(|pin| win::dpapi::protect_secret(pin).unwrap_or_default())
+            .try_save_with_secret_protector(Self::protect_lan_pin)
     }
 
     /// Writes the settings file when the debounce window has elapsed.
@@ -838,7 +861,13 @@ impl HostState {
             return false;
         }
         self.settings_dirty_at = None;
-        let _ = self.save_settings_protected();
+        if let Err(err) = self.save_settings_protected() {
+            let msg = format!(
+                "{}: {err}",
+                domain::i18n::tr(&self.lang, "SettingsSaveFailed")
+            );
+            self.set_toast(msg);
+        }
         if !self.hwnd.0.is_null() {
             unsafe {
                 let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
@@ -1321,7 +1350,7 @@ mod tests {
         let mut legacy = SettingsManager::load_with_root_no_save(root.clone());
         legacy.settings.lan_peer_pin = "LegacyPlain-Pin-2026".to_string();
         legacy.save().expect("save legacy plaintext");
-        let upgraded = HostState::try_new(config, HWND::default()).expect("try_new legacy");
+        let upgraded = HostState::try_new(config.clone(), HWND::default()).expect("try_new legacy");
         assert_eq!(
             upgraded.settings_mgr.settings.lan_peer_pin,
             "LegacyPlain-Pin-2026"
@@ -1331,6 +1360,18 @@ mod tests {
         assert!(!upgraded_disk.contains("LegacyPlain-Pin-2026"));
         assert!(upgraded_disk.contains("dpapi:"));
         drop(upgraded);
+
+        // Verify corrupt DPAPI PIN resets cleanly and queues a one-time startup notice.
+        let mut corrupt = SettingsManager::load_with_root_no_save(root.clone());
+        corrupt.settings.lan_peer_pin = "dpapi:deadbeef_corrupt".to_string();
+        corrupt.save().expect("save corrupt dpapi");
+        let recovered = HostState::try_new(config, HWND::default()).expect("try_new corrupt");
+        assert!(recovered.settings_mgr.settings.lan_peer_pin.is_empty());
+        assert_eq!(
+            recovered.pending_startup_toast.as_deref(),
+            Some(domain::i18n::tr(&recovered.lang, "DpapiPinResetNotice"))
+        );
+        drop(recovered);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

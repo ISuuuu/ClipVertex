@@ -584,6 +584,7 @@ fn lan_bridge_starts_on_ephemeral_loopback_and_respects_pause() {
         auto_mask: true,
         peer_pin: None,
         request_timeout_ms: 1_000,
+        ..Default::default()
     };
 
     flow.start(harness.db().clone(), HWND::default(), config)
@@ -978,6 +979,7 @@ fn lan_status_event_maps_to_status_text_and_preserves_pairing_url() {
         auto_mask: true,
         peer_pin: None,
         request_timeout_ms: 1_000,
+        ..Default::default()
     };
 
     flow.start(harness.db().clone(), HWND::default(), config)

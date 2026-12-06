@@ -7,8 +7,8 @@ use domain::database::DatabaseService;
 use domain::error::CoreError;
 use domain::models::{sha256_hex, ClipboardItem, CustomActionItem, ItemType};
 use domain::profile_backup::{
-    export_package_with_options, import_package, inspect_backup_custom_actions,
-    ProfileBackupPackage, MAX_BACKUP_FILE_BYTES,
+    export_package_with_options, import_package, import_package_with_secret_protector,
+    inspect_backup_custom_actions, ProfileBackupPackage, MAX_BACKUP_FILE_BYTES,
 };
 use domain::settings::SettingsManager;
 
@@ -252,4 +252,28 @@ fn oversized_backup_file_is_rejected_without_reading_into_memory() {
         matches!(import_err, CoreError::InvalidInput(_)),
         "unexpected error: {import_err:?}"
     );
+}
+
+#[test]
+fn import_package_with_secret_protector_never_writes_plaintext_pin() {
+    let src = TempDir::new("backup_prot_src");
+    let dst = TempDir::new("backup_prot_dst");
+    let src_mgr = SettingsManager::load_with_root(src.to_path_buf());
+    let src_db = DatabaseService::open(src_mgr.storage_dir()).expect("src db");
+    let backup_path = src.join("backup.json");
+    export_package_with_options(&backup_path, &src_mgr, &src_db, false).expect("export");
+
+    let mut dst_mgr = SettingsManager::load_with_root(dst.to_path_buf());
+    let dst_db = DatabaseService::open(dst_mgr.storage_dir()).expect("dst db");
+    dst_mgr.settings.lan_peer_pin = "ClipVertex-Runtime-Plain-99".to_string();
+
+    import_package_with_secret_protector(&backup_path, &mut dst_mgr, &dst_db, false, |plain| {
+        Ok(format!("dpapi-mock:{plain}"))
+    })
+    .expect("import with protector");
+
+    assert_eq!(dst_mgr.settings.lan_peer_pin, "ClipVertex-Runtime-Plain-99");
+    let saved = fs::read_to_string(dst_mgr.portable_config_path()).expect("read settings");
+    assert!(saved.contains("\"LanPeerPin\": \"dpapi-mock:ClipVertex-Runtime-Plain-99\""));
+    assert!(!saved.contains("\"LanPeerPin\": \"ClipVertex-Runtime-Plain-99\""));
 }

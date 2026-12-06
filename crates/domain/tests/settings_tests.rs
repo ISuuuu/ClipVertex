@@ -446,3 +446,51 @@ fn save_with_secret_protector_encrypts_on_disk_without_mutating_memory() {
     let saved_custom = fs::read_to_string(&custom_target).expect("read custom");
     assert!(saved_custom.contains("\"LanPeerPin\": \"enc2:ClipVertex-Secret-99\""));
 }
+
+#[test]
+fn fallible_protector_preserves_existing_settings_on_error_and_protects_dir_updates() {
+    let dir = TempDir::new("fallible_protector");
+    let data = data_dir(&dir);
+    let mut mgr = SettingsManager::load_with_root(dir.to_path_buf());
+    mgr.settings.lan_peer_pin = "ClipVertex-Secret-99".to_string();
+    mgr.try_save_with_secret_protector(|plain| Ok(format!("dpapi-mock:{plain}")))
+        .expect("initial protected save");
+
+    let err = mgr
+        .try_save_with_secret_protector(|_| {
+            Err(domain::error::CoreError::Crypto("dpapi down".into()))
+        })
+        .unwrap_err();
+    assert!(err.to_string().contains("dpapi down"));
+
+    let on_disk = fs::read_to_string(data.join("settings.json")).expect("read existing");
+    assert!(
+        on_disk.contains("\"LanPeerPin\": \"dpapi-mock:ClipVertex-Secret-99\""),
+        "failed protector must not overwrite or zero out stored PIN"
+    );
+
+    let new_dir = dir.join("custom_storage");
+    let db = DatabaseService::open(&data).expect("open db");
+    let moved = mgr
+        .update_storage_directory_with_db_and_protector(
+            &new_dir.to_string_lossy(),
+            true,
+            Some(&db),
+            |plain| Ok(format!("dpapi-mock:{plain}")),
+        )
+        .expect("update storage dir with protector");
+    assert!(moved);
+    let after_move = fs::read_to_string(data.join("settings.json")).expect("read after move");
+    assert!(after_move.contains("\"LanPeerPin\": \"dpapi-mock:ClipVertex-Secret-99\""));
+    assert!(!after_move.contains("\"LanPeerPin\": \"ClipVertex-Secret-99\""));
+
+    let followed = mgr
+        .set_follow_app_directory_with_db_and_protector(false, false, Some(&db), |plain| {
+            Ok(format!("dpapi-mock:{plain}"))
+        })
+        .expect("set follow app dir with protector");
+    assert!(!followed);
+    let after_follow = fs::read_to_string(data.join("settings.json")).expect("read after follow");
+    assert!(after_follow.contains("\"LanPeerPin\": \"dpapi-mock:ClipVertex-Secret-99\""));
+    assert!(!after_follow.contains("\"LanPeerPin\": \"ClipVertex-Secret-99\""));
+}

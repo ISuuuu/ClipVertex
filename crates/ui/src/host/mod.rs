@@ -682,6 +682,9 @@ impl HostState {
         self.clip_flow.set_paste_target(self.target_hwnd);
         self.memory_text = get_formatted_memory_usage();
         self.reload_all();
+        if let Some(msg) = self.pending_startup_toast.take() {
+            self.set_toast(msg);
+        }
 
         if open_settings {
             if self.is_sidebar() {

@@ -98,6 +98,7 @@ pub struct LanSyncOptions {
     pub request_timeout: Duration,
     pub udp_bind_ip: String,
     pub udp_port: u16,
+    pub lang: String,
 }
 
 impl Default for LanSyncOptions {
@@ -113,6 +114,7 @@ impl Default for LanSyncOptions {
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             udp_bind_ip: "0.0.0.0".to_string(),
             udp_port: DEFAULT_UDP_PORT,
+            lang: "zh-CN".to_string(),
         }
     }
 }
@@ -120,6 +122,7 @@ impl Default for LanSyncOptions {
 struct Shared {
     db: Arc<DatabaseService>,
     token: String,
+    lang: String,
     auto_mask: Arc<AtomicBool>,
     request_timeout: Duration,
     running: Arc<AtomicBool>,
@@ -314,6 +317,7 @@ impl LanSyncServer {
         let shared = Arc::new(Shared {
             db: db.clone(),
             token: session_token.clone(),
+            lang: options.lang.clone(),
             auto_mask: auto_mask.clone(),
             request_timeout: options.request_timeout,
             running: running.clone(),
@@ -485,10 +489,12 @@ fn start_udp(
     let local_addr = socket.local_addr().ok();
 
     let pin = pin.to_string();
+    let lang = options.lang.clone();
     let handle = thread::spawn(move || {
         let mut replay = ReplayGuard::default();
         let udp_limiter = AuthLimiter::new(UDP_RATE_LIMIT, UDP_RATE_WINDOW);
         let global_limiter = AuthLimiter::new(UDP_GLOBAL_RATE_LIMIT, UDP_RATE_WINDOW);
+        let mut warned_legacy_proto = false;
         let mut buf = vec![0u8; 65536];
         while running.load(Ordering::Relaxed) {
             match socket.recv_from(&mut buf) {
@@ -512,6 +518,16 @@ fn start_udp(
                             if packet.sender_id != node_id && !packet.text.trim().is_empty() {
                                 ingest_text(&db, &packet.text, "💻 局域网电脑加密同步", &on_event);
                             }
+                        }
+                        Err(CoreError::Crypto(msg))
+                            if !warned_legacy_proto
+                                && msg.starts_with("incompatible protocol version") =>
+                        {
+                            warned_legacy_proto = true;
+                            on_event(LanEvent::Status(format!(
+                                "⚠ {}",
+                                crate::i18n::tr(&lang, "LanLegacyProtoNotice")
+                            )));
                         }
                         Err(_) => { /* silently drop bad/expired/replayed packets */ }
                     }
@@ -735,7 +751,7 @@ fn route(head: &RequestHead, body: &[u8], shared: &Shared) -> Response {
         ("GET", "/") | ("GET", "/index.html") => Response {
             status: "200 OK",
             content_type: "text/html; charset=utf-8",
-            body: build_mobile_web_app_html(&shared.token).into_bytes(),
+            body: build_mobile_web_app_html(&shared.token, &shared.lang).into_bytes(),
         },
         ("GET", "/api/items") => Response::json("200 OK", items_json(shared)),
         ("GET", "/api/img") => serve_image(head, shared),
@@ -1205,11 +1221,13 @@ fn ingest_image(
     true
 }
 
-fn build_mobile_web_app_html(token: &str) -> String {
+fn build_mobile_web_app_html(token: &str, lang: &str) -> String {
     let version = APP_VERSION;
+    let html_lang = if lang == "en-US" { "en" } else { "zh-CN" };
+    let risk_notice = crate::i18n::tr(lang, "LanSyncHttpRiskNotice");
     format!(
         r#"<!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="{html_lang}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
@@ -1233,6 +1251,7 @@ textarea:focus{{border-color:#3b82f6;}}
 .item-txt{{font-size:13px;color:#e4e4e7;word-break:break-all;white-space:pre-wrap;max-height:110px;overflow:hidden;}}
 .item-img{{max-width:100%;max-height:180px;border-radius:6px;display:block;margin:4px 0;}}
 .copy-btn{{background:rgba(59,130,246,.16);color:#93c5fd;border:none;padding:4px 10px;border-radius:5px;font-size:11.5px;font-weight:600;cursor:pointer;}}
+.risk-note{{font-size:11.5px;color:#fbbf24;background:rgba(245,158,11,.10);border:1px solid rgba(245,158,11,.24);border-radius:8px;padding:8px 10px;margin-top:4px;text-align:center;line-height:1.45;}}
 #toast{{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#10b981;color:#fff;padding:8px 18px;border-radius:20px;font-size:13px;font-weight:600;display:none;}}
 </style>
 </head>
@@ -1253,6 +1272,7 @@ textarea:focus{{border-color:#3b82f6;}}
   <div class="title"><span>电脑最近剪贴板</span><span id="cnt" style="font-size:11px">加载中...</span></div>
   <div id="list"></div>
 </div>
+<div class="risk-note">{risk_notice}</div>
 <div id="toast"></div>
 <script>
 const TOKEN = "{token}";
