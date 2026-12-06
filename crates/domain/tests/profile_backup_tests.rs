@@ -4,8 +4,12 @@ use std::fs;
 
 use common::TempDir;
 use domain::database::DatabaseService;
+use domain::error::CoreError;
 use domain::models::{sha256_hex, ClipboardItem, CustomActionItem, ItemType};
-use domain::profile_backup::{export_package_with_options, import_package, ProfileBackupPackage};
+use domain::profile_backup::{
+    export_package_with_options, import_package, inspect_backup_custom_actions,
+    ProfileBackupPackage, MAX_BACKUP_FILE_BYTES,
+};
 use domain::settings::SettingsManager;
 
 fn text_item(content: &str, pinned: bool, tag: &str) -> ClipboardItem {
@@ -201,4 +205,51 @@ fn export_import_roundtrip_preserves_favorite_only_items() {
     assert_eq!(favs[0].content, "favorite only snippet");
     assert!(favs[0].is_favorite);
     assert!(!favs[0].is_pinned);
+}
+
+#[test]
+fn inspect_backup_custom_actions_filters_empty_entries() {
+    let dir = TempDir::new("backup_inspect_actions");
+    let path = dir.join("actions.json");
+    let raw = r#"{
+        "Version": "0.2.0",
+        "CustomActions": [
+            { "Id": "1", "Name": "记事本", "CommandOrPath": "notepad.exe" },
+            { "Id": "2", "Name": "   ", "CommandOrPath": "calc.exe" },
+            { "Id": "3", "Name": "空命令", "CommandOrPath": "   " },
+            { "Id": "4", "Name": "PowerShell", "CommandOrPath": "powershell.exe -NoExit" }
+        ]
+    }"#;
+    fs::write(&path, raw).expect("write backup");
+
+    let actions = inspect_backup_custom_actions(&path).expect("inspect actions");
+    assert_eq!(actions.len(), 2);
+    assert_eq!(actions[0].name, "记事本");
+    assert_eq!(actions[0].command_or_path, "notepad.exe");
+    assert_eq!(actions[1].name, "PowerShell");
+    assert_eq!(actions[1].command_or_path, "powershell.exe -NoExit");
+}
+
+#[test]
+fn oversized_backup_file_is_rejected_without_reading_into_memory() {
+    let dir = TempDir::new("backup_oversize");
+    let path = dir.join("huge.json");
+    let file = fs::File::create(&path).expect("create huge");
+    file.set_len(MAX_BACKUP_FILE_BYTES + 1)
+        .expect("set sparse length");
+    drop(file);
+
+    let inspect_err = inspect_backup_custom_actions(&path).unwrap_err();
+    assert!(
+        matches!(inspect_err, CoreError::InvalidInput(_)),
+        "unexpected error: {inspect_err:?}"
+    );
+
+    let db = DatabaseService::open(&dir).expect("db");
+    let mut mgr = SettingsManager::load_with_root(dir.to_path_buf());
+    let import_err = import_package(&path, &mut mgr, &db, false).unwrap_err();
+    assert!(
+        matches!(import_err, CoreError::InvalidInput(_)),
+        "unexpected error: {import_err:?}"
+    );
 }

@@ -141,9 +141,23 @@ impl SettingsManager {
         self.save_with_local_data(&get_local_app_data_dir())
     }
 
+    /// Saves settings atomically, transforming `lan_peer_pin` via `protector`
+    /// only on the serialized snapshot so the in-memory plaintext stays intact.
+    pub fn save_with_secret_protector(&self, protector: impl Fn(&str) -> String) -> CoreResult<()> {
+        self.save_with_local_data_and_protector(&get_local_app_data_dir(), protector)
+    }
+
     pub fn save_with_local_data(&self, local_app_data: &Path) -> CoreResult<()> {
+        self.save_with_local_data_and_protector(local_app_data, |pin| pin.to_string())
+    }
+
+    pub fn save_with_local_data_and_protector(
+        &self,
+        local_app_data: &Path,
+        protector: impl Fn(&str) -> String,
+    ) -> CoreResult<()> {
         let portable = self.portable_config_path();
-        match self.save_to(&portable) {
+        match self.save_to_with_secret_protector(&portable, &protector) {
             Ok(()) => Ok(()),
             Err(CoreError::Io(err)) if err.kind() == ErrorKind::PermissionDenied => {
                 let fallback = local_app_data.join("ClipVertex").join("settings.json");
@@ -152,15 +166,26 @@ impl SettingsManager {
                 {
                     return Err(CoreError::Io(err));
                 }
-                self.save_to(&fallback)
+                self.save_to_with_secret_protector(&fallback, &protector)
             }
             Err(err) => Err(err),
         }
     }
 
     pub fn save_to(&self, target: &Path) -> CoreResult<()> {
+        self.save_to_with_secret_protector(target, |pin| pin.to_string())
+    }
+
+    /// Atomically writes settings to `target` while transforming `lan_peer_pin`
+    /// only in the serialized snapshot.
+    pub fn save_to_with_secret_protector(
+        &self,
+        target: &Path,
+        protector: impl Fn(&str) -> String,
+    ) -> CoreResult<()> {
         let mut snapshot = self.settings.clone();
         snapshot.window_opacity = normalize_window_opacity(snapshot.window_opacity);
+        snapshot.lan_peer_pin = protector(&snapshot.lan_peer_pin);
         let bytes = serde_json::to_vec_pretty(&snapshot)?;
         write_atomic(target, &bytes)
     }

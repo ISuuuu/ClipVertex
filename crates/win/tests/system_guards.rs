@@ -10,7 +10,7 @@ use win::clipboard::{
 use win::com::{run_in_mta, Apartment, ComGuard, HGlobalGuard, OleGuard};
 use win::hotkey::{register_hotkey_gesture, try_parse_hotkey_gesture, HotkeyError};
 use win::sys_ctrl::{
-    classify_custom_action, execute_custom_action, is_allowed_http_url, is_uri_like,
+    classify_custom_action, execute_custom_action, is_allowed_http_url, is_unc_path, is_uri_like,
     split_command_args, CustomActionRoute, SystemUri,
 };
 use win::window_fx::get_target_monitor_bounds;
@@ -232,6 +232,9 @@ fn uri_like_and_custom_action_routing_handles_ms_settings_and_rejects_dangerous_
         "javascript:alert(1)",
         "ftp://example.com/file",
         "ms-settings:privacy",
+        r"\\attacker\share\a.exe",
+        r#""\\attacker\share\a.exe" --flag"#,
+        "//attacker/share/a.exe",
     ] {
         let action = CustomActionItem {
             command_or_path: dangerous.to_string(),
@@ -242,6 +245,31 @@ fn uri_like_and_custom_action_routing_handles_ms_settings_and_rejects_dangerous_
             "{dangerous} must be rejected by execute_custom_action"
         );
     }
+}
+
+#[test]
+fn unc_paths_are_rejected_by_custom_action_guards() {
+    for unc in [
+        r"\\attacker\share\a.exe",
+        r#""\\attacker\share\a.exe" --flag"#,
+        "//attacker/share/a.exe",
+        r#"  "  \\attacker\share\b.exe" /quiet"#,
+    ] {
+        assert!(is_unc_path(unc), "{unc} must be detected as UNC");
+        assert_eq!(
+            classify_custom_action(unc),
+            CustomActionRoute::RejectedUri,
+            "{unc} must be rejected"
+        );
+        let action = CustomActionItem {
+            command_or_path: unc.to_string(),
+            ..Default::default()
+        };
+        assert!(!execute_custom_action(&action));
+    }
+
+    assert!(!is_unc_path(r"C:\Windows\notepad.exe"));
+    assert!(!is_unc_path(r#""C:\Program Files\App\app.exe" --arg"#));
 }
 
 #[test]

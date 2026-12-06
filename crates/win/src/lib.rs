@@ -9,6 +9,7 @@ pub mod app_icon;
 pub mod clipboard;
 pub mod com;
 pub mod dialogs;
+pub mod dpapi;
 pub mod hotkey;
 pub mod media;
 pub mod memory;

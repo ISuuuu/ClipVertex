@@ -732,3 +732,45 @@ fn prune_expired_items_batches_over_500_items() {
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].id, fav.id);
 }
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+#[test]
+fn secure_delete_enabled_and_clear_all_scrubs_canary_from_db_and_wal() {
+    let dir = TempDir::new("secure_delete_canary");
+    let db = DatabaseService::open(&dir).expect("open db");
+    assert!(
+        db.secure_delete_enabled().expect("query secure_delete"),
+        "PRAGMA secure_delete must equal 1"
+    );
+
+    const CANARY: &str = "SECRET_CANARY_XYZ_999";
+    let mut item = text_item(CANARY, CANARY);
+    db.insert_item(&mut item).expect("insert canary");
+
+    // Verify the seed welcome card reflects SEC-12 honest offline/update copy.
+    let all = db.get_recent_items("", "all", 50).expect("query all");
+    assert!(all
+        .iter()
+        .any(|it| it.content.contains("核心剪贴板功能 100% 本地离线")
+            && it.content.contains("GitHub")));
+
+    db.clear_all().expect("clear all");
+
+    let db_bytes = std::fs::read(dir.join("clipboard.db")).expect("read clipboard.db");
+    assert!(
+        !contains_bytes(&db_bytes, CANARY.as_bytes()),
+        "clipboard.db still contains deleted canary plaintext"
+    );
+
+    let wal_path = dir.join("clipboard.db-wal");
+    if wal_path.exists() {
+        let wal_bytes = std::fs::read(&wal_path).expect("read clipboard.db-wal");
+        assert!(
+            !contains_bytes(&wal_bytes, CANARY.as_bytes()),
+            "clipboard.db-wal still contains deleted canary plaintext"
+        );
+    }
+}

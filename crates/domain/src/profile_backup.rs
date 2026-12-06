@@ -10,7 +10,7 @@
 //!   counts.
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -223,6 +223,46 @@ pub fn export_package_with_options(
     Ok(counts)
 }
 
+pub const MAX_BACKUP_FILE_BYTES: u64 = 32 * 1024 * 1024; // 32 MiB
+
+fn read_backup_bytes_bounded(file_path: &Path) -> CoreResult<Vec<u8>> {
+    let meta = fs::metadata(file_path)?;
+    if meta.len() > MAX_BACKUP_FILE_BYTES {
+        return Err(CoreError::InvalidInput(format!(
+            "备份文件过大（{} 字节），超过上限 {} 字节",
+            meta.len(),
+            MAX_BACKUP_FILE_BYTES
+        )));
+    }
+    let file = fs::File::open(file_path)?;
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(1024 * 1024));
+    file.take(MAX_BACKUP_FILE_BYTES + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_BACKUP_FILE_BYTES {
+        return Err(CoreError::InvalidInput(format!(
+            "备份文件过大（超过上限 {} 字节）",
+            MAX_BACKUP_FILE_BYTES
+        )));
+    }
+    Ok(buf)
+}
+
+fn load_backup_package_bounded(file_path: &Path) -> CoreResult<ProfileBackupPackage> {
+    let raw = read_backup_bytes_bounded(file_path)?;
+    let text = String::from_utf8_lossy(&raw);
+    let trimmed = text.trim_start_matches('\u{feff}');
+    parse_backup_package_lenient(trimmed)
+}
+
+/// Inspects non-empty custom actions contained in a backup file prior to import.
+pub fn inspect_backup_custom_actions(file_path: &Path) -> CoreResult<Vec<CustomActionItem>> {
+    let package = load_backup_package_bounded(file_path)?;
+    Ok(package
+        .custom_actions
+        .into_iter()
+        .filter(|a| !a.name.trim().is_empty() && !a.command_or_path.trim().is_empty())
+        .collect())
+}
+
 /// Imports a profile backup.
 ///
 /// `allow_custom_actions` must be explicitly granted by the user (or host
@@ -233,10 +273,7 @@ pub fn import_package(
     db: &DatabaseService,
     allow_custom_actions: bool,
 ) -> CoreResult<ImportCounts> {
-    let raw = fs::read(file_path)?;
-    let text = String::from_utf8_lossy(&raw);
-    let trimmed = text.trim_start_matches('\u{feff}');
-    let package = parse_backup_package_lenient(trimmed)?;
+    let package = load_backup_package_bounded(file_path)?;
 
     let MergeResult {
         tags_added,
