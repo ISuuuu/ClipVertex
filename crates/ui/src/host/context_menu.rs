@@ -202,26 +202,6 @@ pub fn show_tag_assign_menu_for_card(
     decode_tag_command(track_at_cursor(&menu, hwnd), tags)
 }
 
-/// Shows the standalone "assign tag" menu and returns the chosen tag name.
-/// Tag names are user data, so `lang` is accepted only for API symmetry with
-/// the other menu entry points.
-pub fn show_tag_assign_menu(hwnd: HWND, _lang: &str, tags: &[CustomTagItem]) -> Option<String> {
-    if tags.is_empty() {
-        return None;
-    }
-    let menu = OwnedMenu::new()?;
-    for (index, tag) in tags.iter().enumerate() {
-        menu.append_item(CMD_TAG_BASE + index as u32, &tag.tag_name, None);
-    }
-
-    let command = track_at_cursor(&menu, hwnd);
-    if command < CMD_TAG_BASE {
-        return None;
-    }
-    let index = (command - CMD_TAG_BASE) as usize;
-    tags.get(index).map(|tag| tag.tag_name.clone())
-}
-
 /// Shows the per-tag delete confirmation menu; `true` when confirmed.
 pub fn show_tag_delete_menu(hwnd: HWND, lang: &str, tag_name: &str) -> bool {
     let Some(menu) = OwnedMenu::new() else {

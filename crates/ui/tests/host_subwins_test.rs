@@ -10,9 +10,10 @@ use domain::models::ThemeKind;
 use domain::theme::Rgba;
 use ui::contracts::RectF;
 use ui::gfx::GfxContext;
-use ui::host::context_menu::show_tag_assign_menu;
+use ui::host::context_menu::show_tag_assign_menu_for_card;
 use ui::host::pin_window::PinWindowManager;
 use ui::host::preview_window::{compute_placement_in_work, PreviewWindow};
+use ui::host::state::card_view_item;
 use ui::host::template_dialog::{
     dialog_dip_size, next_focus_index, show_template_dialog, visible_field_count,
     MAX_VISIBLE_FIELDS,
@@ -127,9 +128,13 @@ fn template_dialog_without_prompts_confirms_an_empty_result() {
 }
 
 #[test]
-fn tag_assign_menu_without_tags_returns_none() {
-    // Early-return path: no popup menu is created for an empty tag list.
-    assert_eq!(show_tag_assign_menu(HWND::default(), "zh-CN", &[]), None);
+fn tag_assign_menu_for_card_without_hwnd_returns_none() {
+    // With a null HWND TrackPopupMenuEx immediately returns 0 without blocking.
+    let card = card_view_item(&domain::models::ClipboardItem::default());
+    assert_eq!(
+        show_tag_assign_menu_for_card(HWND::default(), "zh-CN", &card, &[]),
+        None
+    );
 }
 
 #[test]
