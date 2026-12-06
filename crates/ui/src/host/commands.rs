@@ -14,31 +14,34 @@ use std::rc::Rc;
 use domain::card_meta::{analyze_card_meta, normalize_plain_text, try_format_json};
 use domain::i18n::{tr, tr_fmt1, tr_fmt2};
 use domain::macros::{contains_macro, expand_macros, extract_input_prompts, has_input_prompts};
-use domain::models::{ClipboardItem, CustomActionItem, ThemeKind};
-use domain::profile_backup::{export_package, import_package};
+use domain::models::{ClipboardItem, CustomActionItem, ItemType, ThemeKind};
+use domain::profile_backup::{export_package_with_options, import_package};
 use win::clipboard::{clear_system_clipboard, get_clipboard_text};
 use win::media::{control_media, MediaAction};
 use win::memory::trim_working_set;
 use win::paste::{
-    copy_item_to_clipboard, copy_multiple_items_to_clipboard, merge_items_text,
-    paste_item_to_target, paste_multiple_items_to_target,
+    copy_item_to_clipboard, copy_multiple_items_to_clipboard, paste_item_to_target,
+    paste_multiple_items_to_target,
 };
-use win::sound::{play_copy_cue, play_paste_cue};
+use win::sound::{play_copy_cue, play_pop_cue};
 use win::sys_ctrl::{
     execute_custom_action, open_system_uri, set_start_with_windows, toggle_master_mute,
     toggle_mic_mute, toggle_windows_theme,
 };
 use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
 use windows::Win32::UI::WindowsAndMessaging::{
-    PostMessageW, SendMessageW, HTCAPTION, WM_CLOSE, WM_NCLBUTTONDOWN,
+    PostMessageW, SendMessageW, ShowWindow, HTCAPTION, SW_MINIMIZE, WM_CLOSE, WM_NCLBUTTONDOWN,
 };
 
-use crate::contracts::{CardViewItem, SettingPatch, UiCommand};
+use crate::contracts::{
+    ActiveOverlay, CardViewItem, FocusedField, SettingPatch, SidebarView, UiCommand,
+};
 use crate::host::context_menu::{
     confirm_dialog, pick_folder, pick_open_file, pick_save_file, show_card_context_menu,
     show_tag_assign_menu, show_tag_delete_menu,
 };
-use crate::host::state::HostState;
+use crate::host::state::{card_to_clipboard_item, HostState};
 use crate::host::template_dialog::show_template_dialog;
 use crate::host::types::{CardMenuChoice, LanFlowConfig};
 
@@ -51,14 +54,14 @@ struct ModalScope<'a>(&'a Rc<RefCell<HostState>>);
 impl Drop for ModalScope<'_> {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.0.try_borrow_mut() {
-            guard.in_modal = false;
+            guard.leave_modal();
         }
     }
 }
 
 fn begin_modal(host: &Rc<RefCell<HostState>>) -> ModalScope<'_> {
     if let Ok(mut guard) = host.try_borrow_mut() {
-        guard.in_modal = true;
+        guard.enter_modal();
     }
     ModalScope(host)
 }
@@ -70,6 +73,8 @@ pub fn dispatch(host: &Rc<RefCell<HostState>>, command: UiCommand) {
         UiCommand::CardAssignTagMenu(id) => return open_tag_menu(host, id),
         UiCommand::CardCopy(id) => return copy_card(host, id, false),
         UiCommand::DeleteCustomTag(name) => return delete_custom_tag(host, &name),
+        UiCommand::PasteNextQueue => return paste_next_queue(host),
+        UiCommand::MinimizeWindow => return minimize_window(host),
         UiCommand::ImportBackup => return import_backup(host),
         UiCommand::ExportBackup => return export_backup(host),
         UiCommand::BrowseWallpaper => return browse_wallpaper(host),
@@ -89,23 +94,7 @@ pub fn dispatch(host: &Rc<RefCell<HostState>>, command: UiCommand) {
 // ---------------------------------------------------------------------------
 
 fn to_item(card: &CardViewItem) -> ClipboardItem {
-    ClipboardItem {
-        id: card.id,
-        item_type: card.item_type,
-        content: card.content.clone(),
-        summary: card.summary.clone(),
-        source_app: card.source_app.clone(),
-        source_process: String::new(),
-        created_at: card.created_at.clone(),
-        is_pinned: card.is_pinned,
-        char_count: card.char_count,
-        sha256: domain::lan_crypto::sha256_hex(card.content.as_bytes()),
-        custom_tag: card.custom_tag.clone(),
-        ocr_text: card.ocr_text.clone(),
-        ocr_status: Default::default(),
-        full_image_path: card.full_image_path.clone(),
-        is_ocr_keyword_matched: card.is_ocr_keyword_matched,
-    }
+    card_to_clipboard_item(card)
 }
 
 fn cards_to_items(cards: &[CardViewItem]) -> Vec<ClipboardItem> {
@@ -220,28 +209,91 @@ fn paste_item_direct(
         copy_card_snapshot(host, card, plain, input_values);
         return;
     }
+    let keep_open = {
+        let Ok(mut guard) = host.try_borrow_mut() else {
+            return;
+        };
+        let keep = guard.is_sidebar() && guard.is_pinned;
+        if !keep {
+            guard.hide_window_immediate();
+        }
+        keep
+    };
+    let ok = {
+        let Ok(guard) = host.try_borrow() else {
+            return;
+        };
+        let state = &*guard;
+        let item = to_item(card);
+        paste_item_to_target(
+            &item,
+            target,
+            &state.settings_mgr.settings,
+            state.clip_flow.guard(),
+            input_values,
+            plain,
+            || {},
+        )
+    };
+    if ok && keep_open {
+        if let Ok(mut guard) = host.try_borrow_mut() {
+            let key = if plain {
+                "ToastPlainPasted"
+            } else {
+                "ToastPasted"
+            };
+            let message = tr(&guard.lang, key).to_string();
+            guard.set_toast(message);
+        }
+    }
+}
+
+fn paste_next_queue(host: &Rc<RefCell<HostState>>) {
+    let _modal = begin_modal(host);
+    let snapshot = {
+        let Ok(guard) = host.try_borrow() else {
+            return;
+        };
+        let Some(card) = guard.paste_queue.first().cloned() else {
+            return;
+        };
+        (
+            card,
+            guard.settings_mgr.settings.theme_mode,
+            guard.lang.clone(),
+            guard.target_hwnd,
+        )
+    };
+    let (card, theme, lang, target) = snapshot;
+    let Some(input_values) = prompt_values(&card, theme, &lang) else {
+        return;
+    };
     {
         let Ok(mut guard) = host.try_borrow_mut() else {
             return;
         };
-        guard.hide_window();
+        if !guard.paste_queue.is_empty() {
+            guard.paste_queue.remove(0);
+            guard.invalidate();
+        }
     }
-    let Ok(guard) = host.try_borrow() else {
-        return;
+    paste_item_direct(host, &card, false, input_values.as_ref(), target);
+}
+
+fn minimize_window(host: &Rc<RefCell<HostState>>) {
+    let hwnd = {
+        let Ok(mut guard) = host.try_borrow_mut() else {
+            return;
+        };
+        if guard.is_sidebar() || guard.hwnd.0.is_null() {
+            guard.hide_window();
+            return;
+        }
+        guard.hwnd
     };
-    let state = &*guard;
-    let item = to_item(card);
-    let ok = paste_item_to_target(
-        &item,
-        target,
-        &state.settings_mgr.settings,
-        state.clip_flow.guard(),
-        input_values,
-        plain,
-        || {},
-    );
-    if ok {
-        play_paste_cue(&state.settings_mgr.settings);
+    let _modal = begin_modal(host);
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_MINIMIZE);
     }
 }
 
@@ -296,6 +348,7 @@ fn drag_window(host: &Rc<RefCell<HostState>>) {
         guard.hwnd
     };
     unsafe {
+        let _ = ReleaseCapture();
         let _ = SendMessageW(
             hwnd,
             WM_NCLBUTTONDOWN,
@@ -384,6 +437,14 @@ fn delete_custom_tag(host: &Rc<RefCell<HostState>>, name: &str) {
     };
     let state = &mut *guard;
     let _ = state.db.delete_custom_tag(name);
+    if state
+        .active_category
+        .eq_ignore_ascii_case(&format!("tag:{name}"))
+    {
+        state.active_category = "all".to_string();
+        state.selected_index = 0;
+        state.list_scroll_y = 0.0;
+    }
     state.reload_all();
     state.invalidate();
 }
@@ -444,11 +505,15 @@ fn import_backup(host: &Rc<RefCell<HostState>>) {
 
 fn export_backup(host: &Rc<RefCell<HostState>>) {
     let _modal = begin_modal(host);
-    let hwnd = {
+    let (hwnd, lang, auto_mask) = {
         let Ok(guard) = host.try_borrow() else {
             return;
         };
-        guard.hwnd
+        (
+            guard.hwnd,
+            guard.lang.clone(),
+            guard.settings_mgr.settings.auto_mask_sensitive_data,
+        )
     };
     let default_name = format!(
         "ClipVertex_backup_{}.json",
@@ -457,11 +522,27 @@ fn export_backup(host: &Rc<RefCell<HostState>>) {
     let Some(path) = pick_save_file(hwnd, "ClipVertex Backup", "*.json", &default_name) else {
         return;
     };
+    let mask_sensitive = if auto_mask {
+        let title = tr(&lang, "BtnExportBackup").to_string();
+        let message = if lang == "en-US" {
+            "Mask sensitive items (API keys, passwords, IDs) in the exported backup?"
+        } else {
+            "是否在导出备份中遮罩敏感信息（密钥、密码、身份证等）？"
+        };
+        confirm_dialog(hwnd, &title, message)
+    } else {
+        false
+    };
     let Ok(mut guard) = host.try_borrow_mut() else {
         return;
     };
     let state = &mut *guard;
-    match export_package(&path, &state.settings_mgr, state.db.as_ref()) {
+    match export_package_with_options(
+        &path,
+        &state.settings_mgr,
+        state.db.as_ref(),
+        mask_sensitive,
+    ) {
         Ok(counts) => {
             let message = tr_fmt2(
                 &state.lang,
@@ -477,13 +558,12 @@ fn export_backup(host: &Rc<RefCell<HostState>>) {
 
 fn browse_wallpaper(host: &Rc<RefCell<HostState>>) {
     let _modal = begin_modal(host);
-    let (hwnd, lang) = {
+    let hwnd = {
         let Ok(guard) = host.try_borrow() else {
             return;
         };
-        (guard.hwnd, guard.lang.clone())
+        guard.hwnd
     };
-    let _ = lang;
     let Some(path) = pick_open_file(hwnd, "Image", "*.png;*.jpg;*.jpeg;*.webp;*.bmp") else {
         return;
     };
@@ -492,6 +572,8 @@ fn browse_wallpaper(host: &Rc<RefCell<HostState>>) {
     };
     let state = &mut *guard;
     state.settings_mgr.settings.custom_background_image_path = path.to_string_lossy().to_string();
+    state.settings_mgr.settings.theme_mode = ThemeKind::Custom;
+    state.thumbs.clear();
     state.apply_settings_change();
 }
 
@@ -519,18 +601,29 @@ fn browse_storage_dir(host: &Rc<RefCell<HostState>>) {
         return;
     };
     let state = &mut *guard;
-    let HostState {
-        settings_mgr, db, ..
-    } = state;
+    let prev_follow = state.settings_mgr.settings.follow_app_directory;
+    state.settings_mgr.settings.follow_app_directory = false;
     let target = path.to_string_lossy().to_string();
-    match settings_mgr.update_storage_directory_with_db(&target, true, Some(db.as_ref())) {
+    let result =
+        state
+            .settings_mgr
+            .update_storage_directory_with_db(&target, true, Some(state.db.as_ref()));
+    match result {
         Ok(true) => {
-            let _ = db.switch_storage_directory(&path);
+            let _ = state.db.switch_storage_directory(&path);
+            state.config.database_root = path.clone();
+            state.config.image_root = path.join("images");
+            state.thumbs.clear();
             state.apply_settings_change();
             state.reload_all();
         }
-        Ok(false) => {}
-        Err(err) => state.set_toast(err.to_string()),
+        Ok(false) => {
+            state.apply_settings_change();
+        }
+        Err(err) => {
+            state.settings_mgr.settings.follow_app_directory = prev_follow;
+            state.set_toast(err.to_string());
+        }
     }
 }
 
@@ -551,7 +644,8 @@ fn clear_history(host: &Rc<RefCell<HostState>>) {
         return;
     };
     let state = &mut *guard;
-    let _ = state.db.prune_old_items(0);
+    let _ = state.db.clear_all();
+    state.pool.request_gc();
     state.cascade_clear_all();
     state.invalidate();
 }
@@ -574,22 +668,32 @@ fn simple_dispatch(state: &mut HostState, command: UiCommand) {
             state.invalidate();
         }
         UiCommand::OpenSettings => {
+            state.settings_scroll_y = 0.0;
+            state.focused = FocusedField::None;
             if state.is_sidebar() {
-                state.sidebar_view = crate::contracts::SidebarView::Settings;
-                state.overlay = crate::contracts::ActiveOverlay::None;
+                state.sidebar_view = SidebarView::Settings;
+                state.overlay = ActiveOverlay::None;
+                state.sync_hw_timer();
+            } else if state.overlay == ActiveOverlay::CenteredSettings {
+                state.overlay = ActiveOverlay::None;
             } else {
-                state.overlay = crate::contracts::ActiveOverlay::CenteredSettings;
+                state.overlay = ActiveOverlay::CenteredSettings;
             }
             state.invalidate();
         }
         UiCommand::CloseSettings => {
-            state.sidebar_view = crate::contracts::SidebarView::Clipboard;
-            state.overlay = crate::contracts::ActiveOverlay::None;
+            state.focused = FocusedField::None;
+            if state.is_sidebar() {
+                state.sidebar_view = SidebarView::Clipboard;
+            } else if state.overlay == ActiveOverlay::CenteredSettings {
+                state.overlay = ActiveOverlay::None;
+            }
             state.sync_hw_timer();
             state.invalidate();
         }
         UiCommand::TogglePinWindow => {
             state.is_pinned = !state.is_pinned;
+            state.sync_edge_timer();
             state.invalidate();
         }
         UiCommand::ToggleLanOverlay => toggle_lan(state),
@@ -608,13 +712,11 @@ fn simple_dispatch(state: &mut HostState, command: UiCommand) {
             let message = tr(&lang, key).to_string();
             state.set_toast(message);
         }
-        UiCommand::MinimizeWindow => state.hide_window(),
+        UiCommand::MinimizeWindow => {}
         UiCommand::CloseWindow => {
-            if state
-                .settings_mgr
-                .settings
-                .close_action
-                .eq_ignore_ascii_case("Exit")
+            let close_action = &state.settings_mgr.settings.close_action;
+            if close_action.eq_ignore_ascii_case("Exit")
+                || close_action.eq_ignore_ascii_case("ExitApp")
             {
                 post_close(state);
             } else {
@@ -673,22 +775,24 @@ fn simple_dispatch(state: &mut HostState, command: UiCommand) {
             state.invalidate();
         }
         UiCommand::ToggleMultiSelectMode => {
-            state.multi_select_mode = !state.multi_select_mode;
-            if !state.multi_select_mode {
-                state.selected_card_ids.clear();
+            if state.multi_select_mode || !state.selected_card_ids.is_empty() {
+                state.clear_multi_select();
+            } else {
+                state.multi_select_mode = true;
             }
             state.invalidate();
         }
         UiCommand::ToggleCardMultiSelect(index) => {
-            if let Some(id) = state.cards.get(index).map(|card| card.id) {
-                toggle_multi_id(state, id);
-            }
+            state.toggle_multi_select_card(index);
+            state.invalidate();
         }
         UiCommand::MultiCopyMerged => copy_multi_borrowed(state, false),
         UiCommand::MultiPasteMerged => copy_multi_borrowed(state, true),
         UiCommand::MultiAddToQueue => {
             let cards = state.selected_items();
             enqueue_cards(state, &cards, &lang);
+            state.clear_multi_select();
+            state.invalidate();
         }
         UiCommand::MultiDeleteSelected => {
             let ids = state.selected_ids();
@@ -699,67 +803,62 @@ fn simple_dispatch(state: &mut HostState, command: UiCommand) {
                 let _ = state.db.delete_item(*id);
             }
             state.cascade_remove(&ids);
+            state.pool.request_gc();
             let message = tr_fmt1(&lang, "MultiDeletedToast", ids.len());
             state.set_toast(message);
         }
         UiCommand::ClearMultiSelect => {
-            state.selected_card_ids.clear();
-            state.multi_select_mode = false;
+            state.clear_multi_select();
             state.invalidate();
         }
         UiCommand::CycleMultiCopySeparator => {
             let next = match state.settings_mgr.settings.multi_copy_separator.as_str() {
                 "\n" => " ",
                 " " => ", ",
-                ", " => "\t",
                 _ => "\n",
             };
             state.settings_mgr.settings.multi_copy_separator = next.to_string();
             state.mark_settings_dirty();
             state.invalidate();
         }
-        UiCommand::ToggleExternalBatch => {
-            state.external_batch_active = !state.external_batch_active;
-            if !state.external_batch_active {
-                state.external_batch_items.clear();
-            }
-            let key = if state.external_batch_active {
-                "ExtBatchOnToast"
-            } else {
-                "ExtBatchOffToast"
-            };
-            let message = tr(&lang, key).to_string();
-            state.set_toast(message);
-        }
+        UiCommand::ToggleExternalBatch => toggle_external_batch(state),
         UiCommand::ExternalBatchCopyMerged => {
             if state.external_batch_items.is_empty() {
                 return;
             }
             let items = cards_to_items(&state.external_batch_items);
-            let merged = merge_items_text(&items, &state.settings_mgr.settings);
-            if state.clip_flow.copy_text(&merged) {
+            let (ok, as_files) = copy_multiple_items_to_clipboard(
+                &items,
+                &state.settings_mgr.settings,
+                state.clip_flow.guard(),
+            );
+            if ok {
                 play_copy_cue(&state.settings_mgr.settings);
-                let message = tr_fmt1(&lang, "ExtBatchMergedToast", items.len());
+                let key = if as_files {
+                    "MultiFilesCopiedToast"
+                } else {
+                    "MultiCopiedToast"
+                };
+                let message = tr_fmt1(&lang, key, items.len());
                 state.set_toast(message);
             }
         }
         UiCommand::ExternalBatchQueue => {
             let cards = state.external_batch_items.clone();
             enqueue_cards(state, &cards, &lang);
+            state.external_batch_active = false;
+            state.external_batch_items.clear();
+            state.update_tray_tooltip();
+            state.invalidate();
         }
         UiCommand::ExternalBatchStop => {
             state.external_batch_active = false;
             state.external_batch_items.clear();
-            state.invalidate();
+            state.update_tray_tooltip();
+            let message = tr(&lang, "ExtBatchOffToast").to_string();
+            state.set_toast(message);
         }
-        UiCommand::PasteNextQueue => {
-            if state.paste_queue.is_empty() {
-                return;
-            }
-            let card = state.paste_queue.remove(0);
-            let target = state.target_hwnd;
-            paste_item_direct_borrowed(state, &card, target);
-        }
+        UiCommand::PasteNextQueue => {}
         UiCommand::ClearQueue => {
             state.paste_queue.clear();
             state.invalidate();
@@ -767,10 +866,12 @@ fn simple_dispatch(state: &mut HostState, command: UiCommand) {
 
         UiCommand::SelectCard(index) => {
             state.selected_index = index;
+            state.focused = FocusedField::None;
             state.invalidate();
         }
         UiCommand::CardToggleMask(id) => {
             toggle_mask(state, id);
+            state.invalidate();
         }
         UiCommand::CardRequestOcr(id) => request_ocr(state, id),
         UiCommand::CardPinScreen(id) => pin_card(state, id),
@@ -785,6 +886,7 @@ fn simple_dispatch(state: &mut HostState, command: UiCommand) {
         UiCommand::CardDelete(id) => {
             let _ = state.db.delete_item(id);
             state.cascade_remove(&[id]);
+            state.pool.request_gc();
             state.invalidate();
         }
 
@@ -802,14 +904,17 @@ fn simple_dispatch(state: &mut HostState, command: UiCommand) {
             state.invalidate();
         }
         UiCommand::OpenSystemUri(uri) => {
+            if uri == crate::contracts::SystemUri::ScreenClip && !state.is_pinned {
+                state.hide_window_immediate();
+            }
             open_system_uri(map_system_uri(uri));
         }
         UiCommand::SysToggleWinTheme => {
-            if let Some(light) = toggle_windows_theme() {
-                let key = if light {
-                    "ToastThemeToggledLight"
-                } else {
+            if let Some(is_dark) = toggle_windows_theme() {
+                let key = if is_dark {
                     "ToastThemeToggledDark"
+                } else {
+                    "ToastThemeToggledLight"
                 };
                 let message = tr(&lang, key).to_string();
                 state.set_toast(message);
@@ -840,7 +945,17 @@ fn simple_dispatch(state: &mut HostState, command: UiCommand) {
                 .get(index)
                 .cloned()
             {
-                let _ = execute_custom_action(&action);
+                if !state.is_pinned {
+                    state.hide_window_immediate();
+                }
+                if !execute_custom_action(&action) {
+                    let message = if lang == "en-US" {
+                        format!("Failed to launch: {}", action.name)
+                    } else {
+                        format!("启动失败：{}", action.name)
+                    };
+                    state.set_toast(message);
+                }
             }
         }
         UiCommand::DeleteCustomAction(index) => {
@@ -853,7 +968,7 @@ fn simple_dispatch(state: &mut HostState, command: UiCommand) {
             state.add_action_name.clear();
             state.add_action_cmd.clear();
             state.add_action_hotkey.clear();
-            state.add_action_activate = false;
+            state.add_action_activate = true;
             state.overlay = crate::contracts::ActiveOverlay::AddAction;
             state.focused = crate::contracts::FocusedField::AddActionName;
             state.invalidate();
@@ -870,7 +985,7 @@ fn simple_dispatch(state: &mut HostState, command: UiCommand) {
         }
 
         UiCommand::UpdateSetting(patch) => {
-            apply_patch(state, patch);
+            apply_setting_patch(state, patch);
             state.apply_settings_change();
         }
         UiCommand::BrowseWallpaper
@@ -880,9 +995,22 @@ fn simple_dispatch(state: &mut HostState, command: UiCommand) {
         | UiCommand::ClearHistoryConfirm => {}
         UiCommand::ExitApp => post_close(state),
         UiCommand::StartBackfillOcr => {
-            state.ocr_backfill_progress = Some((0, 0));
-            state.pool.request_backfill(50);
-            state.invalidate();
+            if state.ocr_backfill_progress.is_some() {
+                state.pool.cancel_backfill();
+                return;
+            }
+            let missing = state.db.count_images_missing_ocr();
+            if missing <= 0 {
+                let message = tr(&lang, "BackfillOcrNone").to_string();
+                state.set_toast(message);
+            } else {
+                let total = missing as usize;
+                state.ocr_backfill_progress = Some((0, total));
+                if !state.pool.request_backfill(total) {
+                    state.ocr_backfill_progress = None;
+                }
+                state.invalidate();
+            }
         }
 
         UiCommand::LanCopyUrl => {
@@ -917,11 +1045,31 @@ fn simple_dispatch(state: &mut HostState, command: UiCommand) {
         UiCommand::AddActionSave => save_action(state),
 
         UiCommand::TrimMemoryNow => {
+            state.thumbs.clear();
             trim_working_set();
             state.memory_text = win::memory::get_formatted_memory_usage();
-            state.invalidate();
+            let message = state.memory_text.clone();
+            state.set_toast(message);
         }
     }
+}
+
+pub(crate) fn toggle_external_batch(state: &mut HostState) {
+    let lang = state.lang.clone();
+    if state.external_batch_active {
+        state.external_batch_active = false;
+        state.external_batch_items.clear();
+        play_copy_cue(&state.settings_mgr.settings);
+        let message = tr(&lang, "ExtBatchOffToast").to_string();
+        state.set_toast(message);
+    } else {
+        state.external_batch_items.clear();
+        state.external_batch_active = true;
+        play_pop_cue(&state.settings_mgr.settings);
+        let message = tr(&lang, "ExtBatchOnToast").to_string();
+        state.set_toast(message);
+    }
+    state.update_tray_tooltip();
 }
 
 fn post_close(state: &HostState) {
@@ -941,12 +1089,20 @@ fn toggle_lan(state: &mut HostState) {
     }
     if !state.lan_flow.is_running() {
         let settings = &state.settings_mgr.settings;
+        let peer_pin = {
+            let trimmed = settings.lan_peer_pin.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
         let config = LanFlowConfig {
-            bind_ip: win::sys_ctrl::get_best_lan_ip(),
-            advertise_ip: String::new(),
+            bind_ip: "0.0.0.0".to_string(),
+            advertise_ip: win::sys_ctrl::get_best_lan_ip(),
             preferred_port: domain::lan_sync::DEFAULT_HTTP_PORT,
             auto_mask: settings.auto_mask_sensitive_data,
-            peer_pin: None,
+            peer_pin,
             request_timeout_ms: 3_000,
         };
         if let Err(err) = state.lan_flow.start(state.db.clone(), state.hwnd, config) {
@@ -957,20 +1113,6 @@ fn toggle_lan(state: &mut HostState) {
     state.lan_flow.set_paused(state.clip_flow.is_paused());
     state.sync_lan_view();
     state.overlay = crate::contracts::ActiveOverlay::LanSync;
-    state.invalidate();
-}
-
-fn toggle_multi_id(state: &mut HostState, id: i64) {
-    state.multi_select_mode = true;
-    if let Some(position) = state
-        .selected_card_ids
-        .iter()
-        .position(|value| *value == id)
-    {
-        state.selected_card_ids.remove(position);
-    } else {
-        state.selected_card_ids.push(id);
-    }
     state.invalidate();
 }
 
@@ -991,14 +1133,23 @@ fn safe_card_image_path(state: &HostState, card: &CardViewItem) -> Option<std::p
 }
 
 fn request_ocr(state: &mut HostState, id: i64) {
-    let Some(path) = state
-        .card(id)
-        .filter(|card| card.is_image())
-        .and_then(|card| safe_card_image_path(state, card))
-    else {
+    let Some(card) = state.card(id).filter(|card| card.is_image()).cloned() else {
         return;
     };
-    state.pool.request_ocr(id, &path, true);
+    if !card.ocr_text.trim().is_empty() {
+        let _ = state.clip_flow.copy_text(&card.ocr_text);
+        play_copy_cue(&state.settings_mgr.settings);
+        let message = tr_fmt1(
+            &state.lang,
+            "OcrCopiedToast",
+            card.ocr_text.trim().chars().count(),
+        );
+        state.set_toast(message);
+        return;
+    }
+    if let Some(path) = safe_card_image_path(state, &card) {
+        state.pool.request_ocr(id, &path, true);
+    }
 }
 
 fn pin_card(state: &mut HostState, id: i64) {
@@ -1056,8 +1207,11 @@ fn copy_multi_borrowed(state: &mut HostState, paste: bool) {
     let items = cards_to_items(&cards);
     let target = state.target_hwnd;
     if paste && !target.0.is_null() {
-        state.hide_window();
-        let (ok, _) = paste_multiple_items_to_target(
+        let keep_open = state.is_sidebar() && state.is_pinned;
+        if !keep_open {
+            state.hide_window_immediate();
+        }
+        let (ok, as_files) = paste_multiple_items_to_target(
             &items,
             target,
             &state.settings_mgr.settings,
@@ -1065,7 +1219,18 @@ fn copy_multi_borrowed(state: &mut HostState, paste: bool) {
             || {},
         );
         if ok {
-            play_paste_cue(&state.settings_mgr.settings);
+            state.clear_multi_select();
+            if keep_open {
+                let lang = state.lang.clone();
+                let message = if as_files {
+                    tr_fmt1(&lang, "MultiFilesCopiedToast", items.len())
+                } else {
+                    tr_fmt1(&lang, "MultiCopiedToast", items.len())
+                };
+                state.set_toast(message);
+            } else {
+                state.invalidate();
+            }
         }
         return;
     }
@@ -1075,6 +1240,9 @@ fn copy_multi_borrowed(state: &mut HostState, paste: bool) {
         state.clip_flow.guard(),
     );
     if ok {
+        if paste {
+            state.clear_multi_select();
+        }
         play_copy_cue(&state.settings_mgr.settings);
         let lang = state.lang.clone();
         let message = if as_files {
@@ -1083,39 +1251,6 @@ fn copy_multi_borrowed(state: &mut HostState, paste: bool) {
             tr_fmt1(&lang, "MultiCopiedToast", items.len())
         };
         state.set_toast(message);
-    }
-}
-
-fn paste_item_direct_borrowed(
-    state: &mut HostState,
-    card: &CardViewItem,
-    target: windows::Win32::Foundation::HWND,
-) {
-    let item = to_item(card);
-    if target.0.is_null() {
-        if copy_item_to_clipboard(
-            &item,
-            &state.settings_mgr.settings,
-            state.clip_flow.guard(),
-            None,
-            false,
-        ) {
-            play_copy_cue(&state.settings_mgr.settings);
-        }
-        return;
-    }
-    state.hide_window();
-    let ok = paste_item_to_target(
-        &item,
-        target,
-        &state.settings_mgr.settings,
-        state.clip_flow.guard(),
-        None,
-        false,
-        || {},
-    );
-    if ok {
-        play_paste_cue(&state.settings_mgr.settings);
     }
 }
 
@@ -1161,6 +1296,7 @@ fn apply_card_choice(state: &mut HostState, id: i64, choice: CardMenuChoice) {
         CardMenuChoice::Delete => {
             let _ = state.db.delete_item(id);
             state.cascade_remove(&[id]);
+            state.pool.request_gc();
         }
     }
     state.invalidate();
@@ -1179,10 +1315,32 @@ fn toggle_queue(state: &mut HostState, id: i64) {
 fn save_tag(state: &mut HostState) {
     let name = state.add_tag_name.text.trim().to_string();
     let icon = state.add_tag_icon.text.trim().to_string();
+    let template = state.add_tag_template.text.trim().to_string();
     if name.is_empty() {
         return;
     }
     let _ = state.db.add_custom_tag(&name, &icon);
+    if !template.is_empty() {
+        let summary = template
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or(&template)
+            .chars()
+            .take(60)
+            .collect();
+        let mut item = ClipboardItem {
+            item_type: ItemType::Text,
+            content: template.clone(),
+            summary,
+            source_app: "Template".to_string(),
+            custom_tag: name.clone(),
+            char_count: template.chars().count() as i64,
+            sha256: domain::models::sha256_hex(template.as_bytes()),
+            ..Default::default()
+        };
+        let _ = state.db.insert_item(&mut item);
+    }
     state.add_tag_name.clear();
     state.add_tag_template.clear();
     state.overlay = crate::contracts::ActiveOverlay::None;
@@ -1200,12 +1358,15 @@ fn save_action(state: &mut HostState) {
     let action = CustomActionItem {
         name,
         command_or_path: command,
-        icon: "\u{26A1}".to_string(),
+        icon: String::new(),
         hotkey: state.add_action_hotkey.text.trim().to_string(),
         activate_existing_instance: state.add_action_activate,
         ..Default::default()
     };
     state.settings_mgr.settings.custom_actions.push(action);
+    state.add_action_name.clear();
+    state.add_action_cmd.clear();
+    state.add_action_hotkey.clear();
     state.overlay = crate::contracts::ActiveOverlay::None;
     state.focused = crate::contracts::FocusedField::None;
     state.apply_settings_change();
@@ -1222,45 +1383,92 @@ fn map_system_uri(uri: crate::contracts::SystemUri) -> win::sys_ctrl::SystemUri 
     }
 }
 
-fn apply_patch(state: &mut HostState, patch: SettingPatch) {
-    if let SettingPatch::ManualDnd(enabled) = &patch {
-        state.apply_pause(*enabled);
-    }
-    let settings = &mut state.settings_mgr.settings;
+fn apply_setting_patch(state: &mut HostState, patch: SettingPatch) {
     match patch {
-        SettingPatch::Theme(value) => settings.theme_mode = value,
-        SettingPatch::WindowMode(value) => settings.window_mode = value,
-        SettingPatch::Backdrop(value) => settings.backdrop_material = value,
-        SettingPatch::MonitorStrategy(value) => settings.monitor_strategy = value,
-        SettingPatch::Language(value) => settings.language = value,
-        SettingPatch::DockEdge(value) => settings.dock_edge = value,
-        SettingPatch::SidebarHeight(value) => {
-            settings.sidebar_height_percent = value.clamp(45, 100)
+        SettingPatch::Theme(value) => state.settings_mgr.settings.theme_mode = value,
+        SettingPatch::WindowMode(value) => state.settings_mgr.settings.window_mode = value,
+        SettingPatch::Backdrop(value) => state.settings_mgr.settings.backdrop_material = value,
+        SettingPatch::MonitorStrategy(value) => {
+            state.settings_mgr.settings.monitor_strategy = value
         }
-        SettingPatch::SidebarVerticalAlign(value) => settings.sidebar_vertical_align = value,
-        SettingPatch::HoverPreview(value) => settings.enable_hover_preview = value,
+        SettingPatch::Language(value) => state.settings_mgr.settings.language = value,
+        SettingPatch::DockEdge(value) => state.settings_mgr.settings.dock_edge = value,
+        SettingPatch::SidebarHeight(value) => {
+            state.settings_mgr.settings.sidebar_height_percent = value.clamp(45, 100);
+        }
+        SettingPatch::SidebarVerticalAlign(value) => {
+            state.settings_mgr.settings.sidebar_vertical_align = value;
+        }
+        SettingPatch::HoverPreview(value) => {
+            state.settings_mgr.settings.enable_hover_preview = value
+        }
         SettingPatch::StartWithWindows(value) => {
             if set_start_with_windows(value) {
-                settings.start_with_windows = value;
+                state.settings_mgr.settings.start_with_windows = value;
             }
         }
-        SettingPatch::SoundEffects(value) => settings.enable_sound_effects = value,
-        SettingPatch::FullscreenDnd(value) => settings.enable_fullscreen_dnd = value,
-        SettingPatch::ManualDnd(value) => settings.is_manual_dnd_mode = value,
-        SettingPatch::AutoMask(value) => settings.auto_mask_sensitive_data = value,
-        SettingPatch::IgnorePasswordManagers(value) => settings.ignore_password_managers = value,
-        SettingPatch::Deduplicate(value) => settings.deduplicate_on_copy = value,
-        SettingPatch::MaxHistory(value) => settings.max_history_count = value.clamp(20, 200_000),
-        SettingPatch::CloseAction(value) => settings.close_action = value,
-        SettingPatch::DoubleClickAction(value) => settings.double_click_action = value,
-        SettingPatch::HideOnDeactivate(value) => settings.hide_on_deactivate = value,
-        SettingPatch::FollowAppDir(value) => settings.follow_app_directory = value,
+        SettingPatch::SoundEffects(value) => {
+            state.settings_mgr.settings.enable_sound_effects = value
+        }
+        SettingPatch::FullscreenDnd(value) => {
+            state.settings_mgr.settings.enable_fullscreen_dnd = value;
+        }
+        SettingPatch::ManualDnd(value) => state.settings_mgr.settings.is_manual_dnd_mode = value,
+        SettingPatch::AutoMask(value) => {
+            state.settings_mgr.settings.auto_mask_sensitive_data = value
+        }
+        SettingPatch::IgnorePasswordManagers(value) => {
+            state.settings_mgr.settings.ignore_password_managers = value;
+        }
+        SettingPatch::Deduplicate(value) => state.settings_mgr.settings.deduplicate_on_copy = value,
+        SettingPatch::MaxHistory(value) => {
+            let normalized = if value <= 0 {
+                0
+            } else {
+                value.clamp(20, 200_000)
+            };
+            state.settings_mgr.settings.max_history_count = normalized;
+            if normalized > 0 {
+                let _ = state.db.prune_old_items(normalized);
+                state.pool.request_gc();
+                state.reload_all();
+            }
+        }
+        SettingPatch::CloseAction(value) => state.settings_mgr.settings.close_action = value,
+        SettingPatch::DoubleClickAction(value) => {
+            state.settings_mgr.settings.double_click_action = value;
+        }
+        SettingPatch::HideOnDeactivate(value) => {
+            state.settings_mgr.settings.hide_on_deactivate = value;
+        }
+        SettingPatch::FollowAppDir(follow) => {
+            match state.settings_mgr.set_follow_app_directory_with_db(
+                follow,
+                true,
+                Some(state.db.as_ref()),
+            ) {
+                Ok(true) => {
+                    let dir = state.settings_mgr.storage_dir();
+                    if let Err(err) = state.db.switch_storage_directory(&dir) {
+                        state.set_toast(err.to_string());
+                    } else {
+                        state.config.database_root = dir.clone();
+                        state.config.image_root = dir.join("images");
+                        state.thumbs.clear();
+                        state.reload_all();
+                    }
+                }
+                Ok(false) => {}
+                Err(err) => state.set_toast(err.to_string()),
+            }
+        }
         SettingPatch::Hotkey { modifiers, key } => {
-            settings.hotkey_modifiers = modifiers;
-            settings.hotkey_key = key;
+            state.settings_mgr.settings.hotkey_modifiers = modifiers;
+            state.settings_mgr.settings.hotkey_key = key;
         }
         SettingPatch::Opacity(value) => {
-            settings.window_opacity = domain::theme::normalize_window_opacity(value);
+            state.settings_mgr.settings.window_opacity =
+                domain::theme::normalize_window_opacity(value);
         }
     }
 }

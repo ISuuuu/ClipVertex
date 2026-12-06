@@ -7,6 +7,7 @@
 //! failed borrow (we are inside our own modal call) simply skips the message.
 
 use std::cell::RefCell;
+use std::path::Path;
 use std::rc::Rc;
 
 use win::tray::{
@@ -14,25 +15,27 @@ use win::tray::{
     TRAY_CMD_EXIT, TRAY_CMD_EXT_BATCH, TRAY_CMD_PAUSE, TRAY_CMD_SETTINGS, TRAY_CMD_SHOW,
     WM_TRAY_ICON,
 };
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
 use windows::Win32::Graphics::Direct2D::ID2D1RenderTarget;
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, ScreenToClient, PAINTSTRUCT};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-    VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F, VK_HOME, VK_RETURN, VK_UP,
+    GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_A,
+    VK_C, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F, VK_HOME, VK_LEFT, VK_MENU,
+    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, DestroyWindow, GetClientRect, IsIconic, KillTimer, PostQuitMessage,
-    SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, WA_INACTIVE, WM_ACTIVATE,
+    DefWindowProcW, DestroyWindow, GetClassNameW, GetClientRect, GetCursorPos, IsIconic, KillTimer,
+    LoadCursorW, PostQuitMessage, SetCursor, SetWindowPos, HTCLIENT, HWND_NOTOPMOST, HWND_TOPMOST,
+    IDC_ARROW, IDC_HAND, SIZE_MINIMIZED, SWP_NOACTIVATE, WA_INACTIVE, WM_ACTIVATE,
     WM_CAPTURECHANGED, WM_CHAR, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
     WM_ERASEBKGND, WM_HOTKEY, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT,
-    WM_RBUTTONUP, WM_SIZE, WM_TIMER,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER,
 };
 
-use crate::contracts::{DraggingSlider, UiCommand};
+use crate::contracts::{ActiveOverlay, DraggingSlider, FocusedField, SidebarView, UiCommand};
 use crate::gfx::{Canvas, GfxContext};
 use crate::host::commands;
 use crate::host::state::{HostState, TIMER_SETTINGS_FLUSH, TIMER_TOAST_EXPIRE};
@@ -42,9 +45,9 @@ use crate::host::types::{
     WM_APP_BACKFILL_PROGRESS, WM_APP_HARDWARE_SYNC, WM_APP_LAN_EVENT, WM_APP_OCR_DONE,
     WM_APP_OUTSIDE_CLICK, WM_APP_TRAY_EVENT, WM_APP_WORKER_EVENT,
 };
-use crate::host::{host_from, take_host_slot};
+use crate::host::{host_from, show_window_host, take_host_slot, toggle_window_host};
 use crate::views::centered_view::render_centered;
-use crate::views::sidebar_view::render_sidebar;
+use crate::views::sidebar_view::{card_height_sidebar, render_sidebar};
 
 /// Paints one full frame from the frozen view layer.
 pub(crate) fn paint(state: &mut HostState) {
@@ -78,6 +81,7 @@ pub(crate) fn paint(state: &mut HostState) {
     let mut layered = state.layered.take();
     let mut rt = state.rt.take();
     let caret = layout.caret_anchor_dip;
+    let mut device_lost = false;
 
     if !is_sidebar {
         if rt.is_some() {
@@ -97,6 +101,7 @@ pub(crate) fn paint(state: &mut HostState) {
                 if result.is_err() {
                     thumbs.clear();
                     layered = None;
+                    device_lost = true;
                 }
             }
         }
@@ -138,6 +143,7 @@ pub(crate) fn paint(state: &mut HostState) {
                 if target.EndDraw(None, None).is_err() {
                     thumbs.clear();
                     rt = None;
+                    device_lost = true;
                 }
             }
         }
@@ -158,6 +164,9 @@ pub(crate) fn paint(state: &mut HostState) {
             state.hovered_card_idx = Some(index);
         }
     }
+    if device_lost {
+        state.invalidate();
+    }
     state.sync_hover_preview();
 }
 
@@ -171,11 +180,7 @@ fn high_word(value: LPARAM) -> i32 {
 }
 
 /// Top-most hit zone at a pixel position.
-fn hit_zone_at(
-    state: &HostState,
-    px: i32,
-    py: i32,
-) -> Option<(UiCommand, crate::contracts::RectF)> {
+fn hit_zone_at_zone(state: &HostState, px: i32, py: i32) -> Option<&crate::contracts::HitZone> {
     let dpi = state.dpi_scale.max(0.5);
     let x = px as f32 / dpi;
     let y = py as f32 / dpi;
@@ -185,7 +190,14 @@ fn hit_zone_at(
         .iter()
         .rev()
         .find(|zone| zone.rect.contains(x, y))
-        .map(|zone| (zone.command.clone(), zone.rect))
+}
+
+fn hit_zone_at(
+    state: &HostState,
+    px: i32,
+    py: i32,
+) -> Option<(UiCommand, crate::contracts::RectF)> {
+    hit_zone_at_zone(state, px, py).map(|zone| (zone.command.clone(), zone.rect))
 }
 
 /// Card under the cursor, ignoring top-right action buttons.
@@ -218,18 +230,22 @@ fn apply_slider(state: &mut HostState, kind: DraggingSlider, px: i32) {
             let value = (ratio * 100.0).round() as i32;
             if value != state.brightness {
                 state.brightness = value;
-                let _ = win::sys_ctrl::set_screen_brightness(value);
-                state.pool.submit(WorkerRequest::HardwarePoll);
+                state.pool.submit(WorkerRequest::SetHardware {
+                    brightness: Some(value),
+                    volume: None,
+                });
                 state.invalidate();
             }
         }
         DraggingSlider::Volume => {
             let value = (ratio * 100.0).round() as i32;
-            if value != state.volume {
+            if value != state.volume || state.vol_muted {
                 state.volume = value;
                 state.vol_muted = false;
-                let _ = win::sys_ctrl::set_master_volume(value);
-                state.pool.submit(WorkerRequest::HardwarePoll);
+                state.pool.submit(WorkerRequest::SetHardware {
+                    brightness: None,
+                    volume: Some(value),
+                });
                 state.invalidate();
             }
         }
@@ -253,78 +269,187 @@ fn apply_slider(state: &mut HostState, kind: DraggingSlider, px: i32) {
     }
 }
 
-/// Handles mouse movement: hover hit-testing and slider dragging.
-fn on_mouse_move(state: &mut HostState, lparam: LPARAM) {
+/// Handles mouse movement: hover hit-testing, slider dragging, and OLE drag start.
+fn on_mouse_move(host: &Rc<RefCell<HostState>>, wparam: WPARAM, lparam: LPARAM) {
     let (px, py) = (low_word(lparam), high_word(lparam));
-    let dpi = state.dpi_scale.max(0.5);
-    let previous_hover = state.hover_pt;
-    state.hover_pt = Some((px as f32 / dpi, py as f32 / dpi));
-
-    if let Some(kind) = state.dragging_slider {
-        apply_slider(state, kind, px);
-    }
-
-    if !state.tracking_mouse {
-        state.tracking_mouse = true;
-        let mut track = TRACKMOUSEEVENT {
-            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-            dwFlags: TME_LEAVE,
-            hwndTrack: state.hwnd,
-            dwHoverTime: 0,
-        };
-        unsafe {
-            let _ = TrackMouseEvent(&mut track);
-        }
-    }
-
-    let command = hit_zone_at(state, px, py).map(|(command, _)| command);
-    let card_index = card_index_at(state, px, py);
-    let visual_change = command != state.hover_command
-        || card_index != state.hovered_card_idx
-        || previous_hover.is_none()
-        || state.dragging_slider.is_some();
-    state.hover_command = command;
-    state.hovered_card_idx = card_index;
-    if card_index.is_none() {
-        state.hovered_card_rect = None;
-    }
-    if visual_change {
-        state.invalidate();
-        state.sync_hover_preview();
-    }
-}
-
-fn on_left_button_down(host: &Rc<RefCell<HostState>>, lparam: LPARAM) {
-    let (px, py) = (low_word(lparam), high_word(lparam));
-    let mut pending: Option<UiCommand> = None;
-    let mut use_capture = false;
+    let mut pending_drag: Option<(Option<String>, Option<Vec<String>>)> = None;
     {
         let Ok(mut guard) = host.try_borrow_mut() else {
             return;
         };
         let state = &mut *guard;
-        if let Some((command, rect)) = hit_zone_at(state, px, py) {
-            match command {
-                UiCommand::SliderBrightness => {
-                    state.slider_track_rect = rect;
-                    state.dragging_slider = Some(DraggingSlider::Brightness);
-                    use_capture = true;
-                    apply_slider(state, DraggingSlider::Brightness, px);
+        if state.slide_anim.is_some() {
+            return;
+        }
+        let dpi = state.dpi_scale.max(0.5);
+        let previous_hover = state.hover_pt;
+        state.hover_pt = Some((px as f32 / dpi, py as f32 / dpi));
+
+        if let Some(kind) = state.dragging_slider {
+            apply_slider(state, kind, px);
+            return;
+        }
+
+        if let Some((sx, sy, card_id)) = state.drag_start {
+            let lbtn = (wparam.0 & 0x0001) != 0;
+            if !lbtn {
+                state.drag_start = None;
+            } else if ((px - sx) as f64).hypot((py - sy) as f64) > 6.0 {
+                state.drag_start = None;
+                if let Some(card) = state.card(card_id).cloned() {
+                    state.cancel_hover_preview();
+                    let payload = if card.is_image() {
+                        if !card.full_image_path.is_empty()
+                            && Path::new(&card.full_image_path).exists()
+                        {
+                            Some((None, Some(vec![card.full_image_path])))
+                        } else {
+                            None
+                        }
+                    } else if card.is_file() {
+                        let files: Vec<String> = card
+                            .content
+                            .lines()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect();
+                        Some((Some(card.content), (!files.is_empty()).then_some(files)))
+                    } else {
+                        let prior = if domain::macros::contains_macro(&card.content) {
+                            win::clipboard::get_clipboard_text()
+                        } else {
+                            None
+                        };
+                        let expanded = domain::macros::expand_macros(
+                            &card.content,
+                            prior.as_deref(),
+                            None,
+                            &state.lang,
+                        );
+                        Some((Some(expanded), None))
+                    };
+                    if payload.is_some() {
+                        state.enter_modal();
+                        pending_drag = payload;
+                    }
                 }
-                UiCommand::SliderVolume => {
-                    state.slider_track_rect = rect;
-                    state.dragging_slider = Some(DraggingSlider::Volume);
-                    use_capture = true;
-                    apply_slider(state, DraggingSlider::Volume, px);
+            }
+        }
+
+        if pending_drag.is_none() {
+            if !state.tracking_mouse {
+                state.tracking_mouse = true;
+                let mut track = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: state.hwnd,
+                    dwHoverTime: 0,
+                };
+                unsafe {
+                    let _ = TrackMouseEvent(&mut track);
                 }
-                other => pending = Some(other),
+            }
+
+            let command = hit_zone_at(state, px, py).map(|(command, _)| command);
+            let card_index = card_index_at(state, px, py);
+            let visual_change = command != state.hover_command
+                || card_index != state.hovered_card_idx
+                || previous_hover.is_none();
+            state.hover_command = command;
+            state.hovered_card_idx = card_index;
+            if card_index.is_none() {
+                state.hovered_card_rect = None;
+            }
+            if visual_change {
+                state.invalidate();
+                state.sync_hover_preview();
             }
         }
     }
-    if use_capture {
-        if let Ok(guard) = host.try_borrow() {
+
+    if let Some((text, files)) = pending_drag {
+        let _ = win::ole_dnd::start_ole_drag(text.as_deref(), files.as_deref());
+        if let Ok(mut guard) = host.try_borrow_mut() {
+            guard.leave_modal();
+            guard.drag_start = None;
+        }
+    }
+}
+
+fn on_left_button_down(host: &Rc<RefCell<HostState>>, lparam: LPARAM) {
+    let (px, py) = (low_word(lparam), high_word(lparam));
+    let ctrl = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
+    let shift = unsafe { (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 };
+    let mut pending: Option<UiCommand> = None;
+    let mut capture_hwnd: Option<HWND> = None;
+    {
+        let Ok(mut guard) = host.try_borrow_mut() else {
+            return;
+        };
+        let state = &mut *guard;
+        state.cancel_hover_preview();
+        state.drag_start = None;
+
+        if let Some(zone) = hit_zone_at_zone(state, px, py).cloned() {
+            match zone.command {
+                UiCommand::SliderBrightness => {
+                    state.slider_track_rect = zone.rect;
+                    state.dragging_slider = Some(DraggingSlider::Brightness);
+                    capture_hwnd = Some(state.hwnd);
+                    apply_slider(state, DraggingSlider::Brightness, px);
+                }
+                UiCommand::SliderVolume => {
+                    state.slider_track_rect = zone.rect;
+                    state.dragging_slider = Some(DraggingSlider::Volume);
+                    capture_hwnd = Some(state.hwnd);
+                    apply_slider(state, DraggingSlider::Volume, px);
+                }
+                UiCommand::SliderSidebarHeight => {
+                    state.slider_track_rect = zone.rect;
+                    state.dragging_slider = Some(DraggingSlider::SidebarHeight);
+                    capture_hwnd = Some(state.hwnd);
+                    apply_slider(state, DraggingSlider::SidebarHeight, px);
+                }
+                UiCommand::SliderOpacity => {
+                    state.slider_track_rect = zone.rect;
+                    state.dragging_slider = Some(DraggingSlider::Opacity);
+                    capture_hwnd = Some(state.hwnd);
+                    apply_slider(state, DraggingSlider::Opacity, px);
+                }
+                UiCommand::SelectCard(idx)
+                    if shift
+                        && state.overlay == ActiveOverlay::None
+                        && (!state.is_sidebar()
+                            || state.sidebar_view == SidebarView::Clipboard) =>
+                {
+                    state.focused = FocusedField::None;
+                    state.range_multi_select_cards(idx);
+                    state.invalidate();
+                }
+                UiCommand::SelectCard(idx) if ctrl || state.multi_select_mode => {
+                    state.focused = FocusedField::None;
+                    state.toggle_multi_select_card(idx);
+                    state.invalidate();
+                }
+                other => {
+                    if let Some(ci) = zone.card_idx {
+                        if let Some(card_id) = state.cards.get(ci).map(|card| card.id) {
+                            state.drag_start = Some((px, py, card_id));
+                        }
+                    }
+                    pending = Some(other);
+                }
+            }
+        } else {
+            state.focused = FocusedField::None;
+            state.invalidate();
+        }
+    }
+    if let Some(hwnd) = capture_hwnd {
+        if !hwnd.0.is_null() {
             unsafe {
-                SetCapture(guard.hwnd);
+                SetCapture(hwnd);
             }
         }
     }
@@ -336,39 +461,75 @@ fn on_left_button_down(host: &Rc<RefCell<HostState>>, lparam: LPARAM) {
 }
 
 fn on_left_button_up(host: &Rc<RefCell<HostState>>) {
-    let Ok(mut guard) = host.try_borrow_mut() else {
-        return;
+    let released_slider = {
+        let Ok(mut guard) = host.try_borrow_mut() else {
+            return;
+        };
+        let state = &mut *guard;
+        state.drag_start = None;
+        let kind = state.dragging_slider.take();
+        if let Some(kind) = kind {
+            match kind {
+                DraggingSlider::Brightness | DraggingSlider::Volume => {
+                    state.pool.submit(WorkerRequest::HardwarePoll);
+                }
+                DraggingSlider::SidebarHeight | DraggingSlider::Opacity => {
+                    state.flush_settings_now();
+                }
+            }
+            state.invalidate();
+        }
+        kind.is_some()
     };
-    let state = &mut *guard;
-    if state.dragging_slider.take().is_some() {
-        state.pool.submit(WorkerRequest::HardwarePoll);
+    if released_slider {
         unsafe {
             let _ = ReleaseCapture();
         }
-        state.invalidate();
     }
 }
 
 fn on_right_button_up(host: &Rc<RefCell<HostState>>, lparam: LPARAM) {
     let (px, py) = (low_word(lparam), high_word(lparam));
-    let card_id = {
-        let Ok(guard) = host.try_borrow() else {
+    let pending = {
+        let Ok(mut guard) = host.try_borrow_mut() else {
             return;
         };
-        card_index_at(&guard, px, py).and_then(|index| guard.cards.get(index).map(|card| card.id))
+        if guard.overlay != ActiveOverlay::None {
+            return;
+        }
+        guard.cancel_hover_preview();
+        if let Some(zone) = hit_zone_at_zone(&guard, px, py) {
+            if let UiCommand::SelectCategory(ref cat) = zone.command {
+                cat.strip_prefix("tag:")
+                    .map(|tag| UiCommand::DeleteCustomTag(tag.to_string()))
+            } else {
+                card_index_at(&guard, px, py)
+                    .and_then(|index| guard.cards.get(index).map(|card| card.id))
+                    .map(UiCommand::CardContextMenu)
+            }
+        } else {
+            card_index_at(&guard, px, py)
+                .and_then(|index| guard.cards.get(index).map(|card| card.id))
+                .map(UiCommand::CardContextMenu)
+        }
     };
-    if let Some(id) = card_id {
-        commands::dispatch(host, UiCommand::CardContextMenu(id));
+    if let Some(command) = pending {
+        commands::dispatch(host, command);
     }
 }
 
 fn on_double_click(host: &Rc<RefCell<HostState>>, lparam: LPARAM) {
     let (px, py) = (low_word(lparam), high_word(lparam));
     let (card_id, paste) = {
-        let Ok(guard) = host.try_borrow() else {
+        let Ok(mut guard) = host.try_borrow_mut() else {
             return;
         };
-        let id = card_index_at(&guard, px, py)
+        if guard.overlay != ActiveOverlay::None {
+            return;
+        }
+        guard.cancel_hover_preview();
+        let id = hit_zone_at_zone(&guard, px, py)
+            .and_then(|zone| zone.card_idx)
             .and_then(|index| guard.cards.get(index).map(|card| card.id));
         let paste = guard
             .settings_mgr
@@ -386,10 +547,14 @@ fn on_double_click(host: &Rc<RefCell<HostState>>, lparam: LPARAM) {
 }
 
 fn on_mouse_wheel(state: &mut HostState, wparam: WPARAM) {
+    if state.overlay != ActiveOverlay::None && state.overlay != ActiveOverlay::CenteredSettings {
+        return;
+    }
     let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
     if delta == 0 {
         return;
     }
+    state.cancel_hover_preview();
     let step = (delta as f32 / 120.0) * 60.0;
     let before = (
         state.list_scroll_y,
@@ -397,21 +562,23 @@ fn on_mouse_wheel(state: &mut HostState, wparam: WPARAM) {
         state.actions_scroll_y,
         state.pills_scroll_x,
     );
-    let in_settings = (state.is_sidebar()
-        && state.sidebar_view == crate::contracts::SidebarView::Settings)
-        || (!state.is_sidebar()
-            && state.overlay == crate::contracts::ActiveOverlay::CenteredSettings);
-    let in_actions =
-        state.is_sidebar() && state.sidebar_view == crate::contracts::SidebarView::Actions;
+    let in_settings = (state.is_sidebar() && state.sidebar_view == SidebarView::Settings)
+        || (!state.is_sidebar() && state.overlay == ActiveOverlay::CenteredSettings);
+    let in_actions = state.is_sidebar() && state.sidebar_view == SidebarView::Actions;
     if in_settings {
         state.settings_scroll_y =
             clamp_scroll(state.settings_scroll_y - step, state.settings_max_scroll);
     } else if in_actions {
         state.actions_scroll_y =
             clamp_scroll(state.actions_scroll_y - step, state.actions_max_scroll);
+    } else if state.pills_max_scroll_x > 0.0
+        && state
+            .hover_pt
+            .is_some_and(|(dx, dy)| state.layout.pills_bar_rect.contains(dx, dy))
+    {
+        state.pills_scroll_x = clamp_scroll(state.pills_scroll_x - step, state.pills_max_scroll_x);
     } else {
         state.list_scroll_y = clamp_scroll(state.list_scroll_y - step, state.list_max_scroll);
-        state.pills_scroll_x = clamp_scroll(state.pills_scroll_x - step, state.pills_max_scroll_x);
     }
     let after = (
         state.list_scroll_y,
@@ -424,103 +591,366 @@ fn on_mouse_wheel(state: &mut HostState, wparam: WPARAM) {
     }
 }
 
+fn sync_focused_text_change(state: &mut HostState) {
+    match state.focused {
+        FocusedField::Search => {
+            state.selected_index = 0;
+            state.list_scroll_y = 0.0;
+            state.refresh_cards();
+        }
+        FocusedField::Scratchpad => {
+            state.settings_mgr.settings.scratchpad_content = state.scratchpad.text.clone();
+            state.mark_settings_dirty();
+        }
+        FocusedField::Blacklist => {
+            state.settings_mgr.settings.custom_privacy_blacklist = state.blacklist.text.clone();
+            state.mark_settings_dirty();
+        }
+        _ => {}
+    }
+}
+
+fn ensure_selected_card_in_view(state: &mut HostState) {
+    let n = state.cards.len();
+    if n == 0 || state.selected_index >= n {
+        return;
+    }
+    if state.is_sidebar() {
+        const GAP: f32 = 7.0;
+        let mut cur_y = 2.0f32;
+        let mut card_top = 2.0f32;
+        let mut card_h = 66.0f32;
+        let mut total_h = 10.0f32;
+        for (i, card) in state.cards.iter().enumerate() {
+            let h = card_height_sidebar(card);
+            if i == state.selected_index {
+                card_top = cur_y;
+                card_h = h;
+            }
+            cur_y += h + GAP;
+            total_h += h + GAP;
+        }
+        let view_h = (total_h - state.list_max_scroll).max(card_h);
+        if card_top < state.list_scroll_y {
+            state.list_scroll_y = clamp_scroll(card_top, state.list_max_scroll);
+        } else if card_top + card_h > state.list_scroll_y + view_h {
+            state.list_scroll_y = clamp_scroll(card_top + card_h - view_h, state.list_max_scroll);
+        }
+    } else {
+        const COLS: usize = 2;
+        const CARD_H: f32 = 122.0;
+        const GAP: f32 = 10.0;
+        let row = state.selected_index / COLS;
+        let card_top = 2.0 + row as f32 * (CARD_H + GAP);
+        let total_rows = n.div_ceil(COLS);
+        let total_h = total_rows as f32 * (CARD_H + GAP) + 12.0;
+        let view_h = (total_h - state.list_max_scroll).max(CARD_H);
+        if card_top < state.list_scroll_y {
+            state.list_scroll_y = clamp_scroll(card_top, state.list_max_scroll);
+        } else if card_top + CARD_H > state.list_scroll_y + view_h {
+            state.list_scroll_y = clamp_scroll(card_top + CARD_H - view_h, state.list_max_scroll);
+        }
+    }
+}
+
+enum KeyPostAction {
+    None,
+    Dispatch(UiCommand),
+    CopyCard(i64, bool),
+    PasteCard(i64, bool),
+}
+
 fn on_key_down(host: &Rc<RefCell<HostState>>, wparam: WPARAM) {
     let key = wparam.0 as u16;
     let control = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
+    let shift = unsafe { (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 };
+    let alt = unsafe { (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 };
 
-    if control && key == VK_F.0 {
+    let post_action = {
         let Ok(mut guard) = host.try_borrow_mut() else {
             return;
         };
-        guard.focused = crate::contracts::FocusedField::Search;
-        guard.invalidate();
-        return;
-    }
+        let state = &mut *guard;
 
-    match key {
-        k if k == VK_ESCAPE.0 => {
-            let Ok(mut guard) = host.try_borrow_mut() else {
-                return;
-            };
-            if guard.overlay != crate::contracts::ActiveOverlay::None {
-                guard.overlay = crate::contracts::ActiveOverlay::None;
-                guard.focused = crate::contracts::FocusedField::None;
-                guard.invalidate();
+        if key == VK_ESCAPE.0 {
+            state.cancel_hover_preview();
+            if state.overlay != ActiveOverlay::None {
+                state.overlay = ActiveOverlay::None;
+                state.focused = FocusedField::None;
+                state.invalidate();
+                KeyPostAction::None
+            } else if state.focused != FocusedField::None {
+                state.focused = FocusedField::None;
+                state.invalidate();
+                KeyPostAction::None
+            } else if state.is_sidebar() && state.sidebar_view != SidebarView::Clipboard {
+                KeyPostAction::Dispatch(UiCommand::SwitchTab(SidebarView::Clipboard))
+            } else if state.multi_select_mode || !state.selected_card_ids.is_empty() {
+                KeyPostAction::Dispatch(UiCommand::ClearMultiSelect)
+            } else if !state.search.text.is_empty() {
+                KeyPostAction::Dispatch(UiCommand::ClearSearch)
             } else {
-                guard.hide_window();
+                state.hide_window();
+                KeyPostAction::None
             }
-        }
-        k if k == VK_RETURN.0 => {
-            let pending = {
-                let Ok(guard) = host.try_borrow_mut() else {
-                    return;
-                };
-                if guard.focused != crate::contracts::FocusedField::None {
-                    return;
+        } else if control && !alt && key == VK_F.0 {
+            if state.overlay == ActiveOverlay::CenteredSettings {
+                state.overlay = ActiveOverlay::None;
+            }
+            if state.overlay == ActiveOverlay::None {
+                if state.is_sidebar() && state.sidebar_view != SidebarView::Clipboard {
+                    state.sidebar_view = SidebarView::Clipboard;
+                    state.sync_hw_timer();
                 }
-                match guard.overlay {
-                    crate::contracts::ActiveOverlay::AddTag => Some(UiCommand::AddTagSave),
-                    crate::contracts::ActiveOverlay::AddAction => Some(UiCommand::AddActionSave),
+                state.focused = FocusedField::Search;
+                state.invalidate();
+            }
+            KeyPostAction::None
+        } else if state.focused != FocusedField::None {
+            if control && !alt && key == VK_V.0 {
+                if let Some(clip) = win::clipboard::get_clipboard_text() {
+                    let multiline = matches!(
+                        state.focused,
+                        FocusedField::Scratchpad | FocusedField::AddTagTemplate
+                    );
+                    let text = if multiline {
+                        clip
+                    } else {
+                        clip.replace(['\r', '\n'], " ")
+                    };
+                    if let Some(buf) = state.focused_buffer_mut() {
+                        buf.insert_str(&text);
+                    }
+                    sync_focused_text_change(state);
+                    state.invalidate();
+                }
+                KeyPostAction::None
+            } else if key == VK_TAB.0 {
+                state.focused = match (state.overlay, state.focused, shift) {
+                    (ActiveOverlay::AddTag, FocusedField::AddTagName, false) => {
+                        FocusedField::AddTagIcon
+                    }
+                    (ActiveOverlay::AddTag, FocusedField::AddTagIcon, false) => {
+                        FocusedField::AddTagTemplate
+                    }
+                    (ActiveOverlay::AddTag, FocusedField::AddTagTemplate, false) => {
+                        FocusedField::AddTagName
+                    }
+                    (ActiveOverlay::AddTag, FocusedField::AddTagName, true) => {
+                        FocusedField::AddTagTemplate
+                    }
+                    (ActiveOverlay::AddTag, FocusedField::AddTagIcon, true) => {
+                        FocusedField::AddTagName
+                    }
+                    (ActiveOverlay::AddTag, FocusedField::AddTagTemplate, true) => {
+                        FocusedField::AddTagIcon
+                    }
+                    (ActiveOverlay::AddAction, FocusedField::AddActionName, false) => {
+                        FocusedField::AddActionCmd
+                    }
+                    (ActiveOverlay::AddAction, FocusedField::AddActionCmd, false) => {
+                        FocusedField::AddActionHotkey
+                    }
+                    (ActiveOverlay::AddAction, FocusedField::AddActionHotkey, false) => {
+                        FocusedField::AddActionName
+                    }
+                    (ActiveOverlay::AddAction, FocusedField::AddActionName, true) => {
+                        FocusedField::AddActionHotkey
+                    }
+                    (ActiveOverlay::AddAction, FocusedField::AddActionCmd, true) => {
+                        FocusedField::AddActionName
+                    }
+                    (ActiveOverlay::AddAction, FocusedField::AddActionHotkey, true) => {
+                        FocusedField::AddActionCmd
+                    }
+                    (_, other, _) => other,
+                };
+                state.invalidate();
+                KeyPostAction::None
+            } else if key == VK_RETURN.0 {
+                match state.focused {
+                    FocusedField::Search => state
+                        .cards
+                        .get(state.selected_index)
+                        .map(|card| KeyPostAction::PasteCard(card.id, shift))
+                        .unwrap_or(KeyPostAction::None),
+                    FocusedField::Scratchpad | FocusedField::AddTagTemplate => {
+                        if let Some(buf) = state.focused_buffer_mut() {
+                            buf.insert_char('\n');
+                        }
+                        sync_focused_text_change(state);
+                        state.invalidate();
+                        KeyPostAction::None
+                    }
+                    FocusedField::AddTagName | FocusedField::AddTagIcon => {
+                        KeyPostAction::Dispatch(UiCommand::AddTagSave)
+                    }
+                    FocusedField::AddActionName
+                    | FocusedField::AddActionCmd
+                    | FocusedField::AddActionHotkey => {
+                        KeyPostAction::Dispatch(UiCommand::AddActionSave)
+                    }
                     _ => {
-                        let id = guard.cards.get(guard.selected_index).map(|card| card.id);
-                        id.map(UiCommand::CardCopy)
+                        state.focused = FocusedField::None;
+                        state.invalidate();
+                        KeyPostAction::None
                     }
                 }
-            };
-            if let Some(command) = pending {
-                commands::dispatch(host, command);
-            }
-        }
-        k if k == VK_UP.0 => {
-            let Ok(mut guard) = host.try_borrow_mut() else {
-                return;
-            };
-            guard.selected_index = guard.selected_index.saturating_sub(1);
-            guard.invalidate();
-        }
-        k if k == VK_DOWN.0 => {
-            let Ok(mut guard) = host.try_borrow_mut() else {
-                return;
-            };
-            let last = guard.cards.len().saturating_sub(1);
-            guard.selected_index = (guard.selected_index + 1).min(last);
-            guard.invalidate();
-        }
-        k if k == VK_DELETE.0 => {
-            let pending = {
-                let Ok(guard) = host.try_borrow() else {
-                    return;
-                };
-                if guard.multi_select_mode {
-                    Some(UiCommand::MultiDeleteSelected)
-                } else {
-                    guard
-                        .cards
-                        .get(guard.selected_index)
-                        .map(|card| UiCommand::CardDelete(card.id))
+            } else {
+                let mut edited = false;
+                let mut moved = false;
+                if let Some(buf) = state.focused_buffer_mut() {
+                    if key == VK_LEFT.0 {
+                        moved = buf.move_left();
+                    } else if key == VK_RIGHT.0 {
+                        moved = buf.move_right();
+                    } else if key == VK_HOME.0 {
+                        moved = buf.move_home();
+                    } else if key == VK_END.0 {
+                        moved = buf.move_end();
+                    } else if key == VK_DELETE.0 {
+                        edited = buf.delete_forward();
+                    }
                 }
-            };
-            if let Some(command) = pending {
-                commands::dispatch(host, command);
+                if edited {
+                    sync_focused_text_change(state);
+                }
+                if edited || moved {
+                    state.invalidate();
+                }
+                KeyPostAction::None
+            }
+        } else if key == VK_RETURN.0 && state.overlay == ActiveOverlay::AddTag {
+            KeyPostAction::Dispatch(UiCommand::AddTagSave)
+        } else if key == VK_RETURN.0 && state.overlay == ActiveOverlay::AddAction {
+            KeyPostAction::Dispatch(UiCommand::AddActionSave)
+        } else {
+            let on_clipboard_view = state.overlay == ActiveOverlay::None
+                && (!state.is_sidebar() || state.sidebar_view == SidebarView::Clipboard);
+            if !on_clipboard_view {
+                return;
+            }
+            let n = state.cards.len();
+            if n == 0 {
+                return;
+            }
+            let cols = if state.is_sidebar() { 1 } else { 2 };
+            if control && !alt && key == VK_A.0 {
+                state.select_all_visible_cards();
+                state.invalidate();
+                KeyPostAction::None
+            } else if control && !alt && key == VK_C.0 {
+                if state.multi_select_mode && !state.selected_card_ids.is_empty() {
+                    KeyPostAction::Dispatch(UiCommand::MultiCopyMerged)
+                } else {
+                    state
+                        .cards
+                        .get(state.selected_index)
+                        .map(|card| KeyPostAction::CopyCard(card.id, false))
+                        .unwrap_or(KeyPostAction::None)
+                }
+            } else if !control && !alt && key == b'P' as u16 {
+                state
+                    .cards
+                    .get(state.selected_index)
+                    .map(|card| KeyPostAction::Dispatch(UiCommand::CardTogglePin(card.id)))
+                    .unwrap_or(KeyPostAction::None)
+            } else if !control && !alt && (b'1' as u16..=b'9' as u16).contains(&key) {
+                let idx = (key - b'1' as u16) as usize;
+                state
+                    .cards
+                    .get(idx)
+                    .map(|card| KeyPostAction::PasteCard(card.id, shift))
+                    .unwrap_or(KeyPostAction::None)
+            } else if !control && !alt && key == VK_RETURN.0 {
+                if state.multi_select_mode && !state.selected_card_ids.is_empty() {
+                    KeyPostAction::Dispatch(UiCommand::MultiPasteMerged)
+                } else {
+                    state
+                        .cards
+                        .get(state.selected_index)
+                        .map(|card| KeyPostAction::PasteCard(card.id, shift))
+                        .unwrap_or(KeyPostAction::None)
+                }
+            } else if !control && !alt && key == VK_DELETE.0 {
+                if state.multi_select_mode && !state.selected_card_ids.is_empty() {
+                    KeyPostAction::Dispatch(UiCommand::MultiDeleteSelected)
+                } else {
+                    state
+                        .cards
+                        .get(state.selected_index)
+                        .map(|card| KeyPostAction::Dispatch(UiCommand::CardDelete(card.id)))
+                        .unwrap_or(KeyPostAction::None)
+                }
+            } else if key == VK_DOWN.0 {
+                state.selected_index = (state.selected_index + cols).min(n - 1);
+                ensure_selected_card_in_view(state);
+                state.invalidate();
+                KeyPostAction::None
+            } else if key == VK_UP.0 {
+                state.selected_index = state.selected_index.saturating_sub(cols);
+                ensure_selected_card_in_view(state);
+                state.invalidate();
+                KeyPostAction::None
+            } else if key == VK_RIGHT.0 && cols > 1 {
+                state.selected_index = (state.selected_index + 1).min(n - 1);
+                ensure_selected_card_in_view(state);
+                state.invalidate();
+                KeyPostAction::None
+            } else if key == VK_LEFT.0 && cols > 1 {
+                state.selected_index = state.selected_index.saturating_sub(1);
+                ensure_selected_card_in_view(state);
+                state.invalidate();
+                KeyPostAction::None
+            } else if key == VK_HOME.0 {
+                state.selected_index = 0;
+                state.list_scroll_y = 0.0;
+                state.invalidate();
+                KeyPostAction::None
+            } else if key == VK_END.0 {
+                state.selected_index = n - 1;
+                state.list_scroll_y = state.list_max_scroll;
+                state.invalidate();
+                KeyPostAction::None
+            } else {
+                KeyPostAction::None
             }
         }
-        k if k == VK_HOME.0 => {
-            let Ok(mut guard) = host.try_borrow_mut() else {
-                return;
-            };
-            guard.list_scroll_y = 0.0;
-            guard.selected_index = 0;
-            guard.invalidate();
+    };
+
+    match post_action {
+        KeyPostAction::None => {}
+        KeyPostAction::Dispatch(command) => commands::dispatch(host, command),
+        KeyPostAction::CopyCard(id, plain) => commands::copy_card(host, id, plain),
+        KeyPostAction::PasteCard(id, plain) => commands::paste_card(host, id, plain),
+    }
+}
+
+fn on_sys_key_down(host: &Rc<RefCell<HostState>>, wparam: WPARAM) -> bool {
+    let key = wparam.0 as u16;
+    let control = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
+    if control || !(b'1' as u16..=b'9' as u16).contains(&key) {
+        return false;
+    }
+    let shift = unsafe { (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 };
+    let idx = (key - b'1' as u16) as usize;
+    let card_id = {
+        let Ok(guard) = host.try_borrow() else {
+            return false;
+        };
+        if guard.overlay != ActiveOverlay::None {
+            return false;
         }
-        k if k == VK_END.0 => {
-            let Ok(mut guard) = host.try_borrow_mut() else {
-                return;
-            };
-            guard.list_scroll_y = guard.list_max_scroll;
-            guard.selected_index = guard.cards.len().saturating_sub(1);
-            guard.invalidate();
+        if guard.is_sidebar() && guard.sidebar_view != SidebarView::Clipboard {
+            return false;
         }
-        _ => {}
+        guard.cards.get(idx).map(|card| card.id)
+    };
+    if let Some(id) = card_id {
+        commands::paste_card(host, id, shift);
+        true
+    } else {
+        false
     }
 }
 
@@ -529,7 +959,7 @@ fn on_char(host: &Rc<RefCell<HostState>>, code: u32) {
         return;
     };
     let state = &mut *guard;
-    if state.focused == crate::contracts::FocusedField::None {
+    if state.focused == FocusedField::None {
         return;
     }
     let Some(buffer) = state.focused_buffer_mut() else {
@@ -553,22 +983,7 @@ fn on_char(host: &Rc<RefCell<HostState>>, code: u32) {
     if !changed {
         return;
     }
-    match state.focused {
-        crate::contracts::FocusedField::Search => {
-            state.selected_index = 0;
-            state.list_scroll_y = 0.0;
-            state.refresh_cards();
-        }
-        crate::contracts::FocusedField::Scratchpad => {
-            state.settings_mgr.settings.scratchpad_content = state.scratchpad.text.clone();
-            state.mark_settings_dirty();
-        }
-        crate::contracts::FocusedField::Blacklist => {
-            state.settings_mgr.settings.custom_privacy_blacklist = state.blacklist.text.clone();
-            state.mark_settings_dirty();
-        }
-        _ => {}
-    }
+    sync_focused_text_change(state);
     state.invalidate();
 }
 
@@ -581,9 +996,7 @@ fn on_timer(host: &Rc<RefCell<HostState>>, timer: usize) {
         TIMER_EDGE_POLL => state.poll_edge_wake(),
         TIMER_MEM_REFRESH => {
             state.memory_text = win::memory::get_formatted_memory_usage();
-            if state.sidebar_view == crate::contracts::SidebarView::Settings
-                || state.overlay == crate::contracts::ActiveOverlay::CenteredSettings
-            {
+            if state.visible {
                 state.invalidate();
             }
         }
@@ -633,6 +1046,7 @@ fn drain_lan(state: &mut HostState) {
             LanInboundEvent::Text { text, peer } => {
                 if !text.is_empty() {
                     state.clip_flow.copy_text(&text);
+                    state.reload_all();
                     let message = if state.lang == "en-US" {
                         format!("Received from {peer}")
                     } else {
@@ -642,11 +1056,26 @@ fn drain_lan(state: &mut HostState) {
                     changed = true;
                 }
             }
-            LanInboundEvent::Image {
-                item_id: _,
-                peer: _,
-            } => {
+            LanInboundEvent::Image { item_id, peer } => {
                 state.reload_all();
+                if let Ok(Some(item)) = state.db.get_item_by_id(item_id) {
+                    if let Some(name) = Path::new(&item.full_image_path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                    {
+                        if let Some(path) =
+                            crate::host::types::safe_image_path(&state.image_root(), name)
+                        {
+                            state.pool.request_ocr(item_id, &path, false);
+                        }
+                    }
+                }
+                let message = if state.lang == "en-US" {
+                    format!("Image from {peer}")
+                } else {
+                    format!("来自 {peer} 的图片")
+                };
+                state.set_toast(message);
                 changed = true;
             }
             LanInboundEvent::PairingReady { url } => {
@@ -694,7 +1123,7 @@ fn open_tray_menu(host: &Rc<RefCell<HostState>>) {
         };
         // A tracked popup menu runs its own message loop: mark the state as
         // modal so `WM_ACTIVATE` cannot hide the window beneath the menu.
-        guard.in_modal = true;
+        guard.enter_modal();
         guard.tray.take()
     };
     let command = tray
@@ -706,28 +1135,19 @@ fn open_tray_menu(host: &Rc<RefCell<HostState>>) {
             return;
         };
         guard.tray = tray;
-        guard.in_modal = false;
+        guard.leave_modal();
     }
 
     match command {
-        TRAY_CMD_SHOW => {
-            let Ok(mut guard) = host.try_borrow_mut() else {
-                return;
-            };
-            guard.show_window(false);
-        }
-        TRAY_CMD_SETTINGS => {
-            let Ok(mut guard) = host.try_borrow_mut() else {
-                return;
-            };
-            guard.show_window(true);
-        }
+        TRAY_CMD_SHOW => show_window_host(host, false),
+        TRAY_CMD_SETTINGS => show_window_host(host, true),
         TRAY_CMD_PAUSE => {
             let Ok(mut guard) = host.try_borrow_mut() else {
                 return;
             };
             let paused = !guard.clip_flow.is_paused();
             guard.apply_pause(paused);
+            guard.update_tray_tooltip();
             guard.invalidate();
         }
         TRAY_CMD_DND => {
@@ -736,7 +1156,6 @@ fn open_tray_menu(host: &Rc<RefCell<HostState>>) {
             };
             let enabled = !guard.settings_mgr.settings.is_manual_dnd_mode;
             guard.settings_mgr.settings.is_manual_dnd_mode = enabled;
-            guard.apply_pause(enabled);
             guard.apply_settings_change();
         }
         TRAY_CMD_CLEAR => commands::dispatch(host, UiCommand::ClearHistoryConfirm),
@@ -764,11 +1183,8 @@ fn open_tray_menu(host: &Rc<RefCell<HostState>>) {
 fn handle_tray_click(host: &Rc<RefCell<HostState>>, lparam: LPARAM) {
     let event = (lparam.0 & 0xFFFF) as u32;
     if event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK {
-        let Ok(mut guard) = host.try_borrow_mut() else {
-            return;
-        };
-        guard.toggle_window();
-    } else {
+        toggle_window_host(host);
+    } else if event == WM_RBUTTONUP {
         open_tray_menu(host);
     }
 }
@@ -779,18 +1195,44 @@ fn on_taskbar_created(host: &Rc<RefCell<HostState>>) {
     }
 }
 
-fn on_activate(host: &Rc<RefCell<HostState>>, wparam: WPARAM) {
+fn is_taskbar_window(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let mut buf = [0u16; 64];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
+    if len == 0 {
+        return false;
+    }
+    let class = String::from_utf16_lossy(&buf[..len]);
+    class.eq_ignore_ascii_case("Shell_TrayWnd")
+        || class.eq_ignore_ascii_case("Shell_SecondaryTrayWnd")
+}
+
+fn on_activate(host: &Rc<RefCell<HostState>>, wparam: WPARAM, lparam: LPARAM) {
     if (wparam.0 & 0xFFFF) as u32 != WA_INACTIVE {
         return;
     }
+    let other_hwnd = HWND(lparam.0 as *mut std::ffi::c_void);
     let Ok(mut guard) = host.try_borrow_mut() else {
         return;
     };
     let state = &mut *guard;
-    if state.settings_mgr.settings.hide_on_deactivate
-        && !state.in_modal
-        && state.overlay == crate::contracts::ActiveOverlay::None
-        && state.dragging_slider.is_none()
+    if state.in_modal
+        || state.dragging_slider.is_some()
+        || state.slide_anim.is_some()
+        || state.overlay != ActiveOverlay::None
+        || state.shown_at.elapsed().as_millis() < 350
+    {
+        return;
+    }
+    if state.is_sidebar() {
+        if !state.is_pinned {
+            state.hide_window();
+        }
+    } else if state.settings_mgr.settings.hide_on_deactivate
+        && !unsafe { IsIconic(state.hwnd).as_bool() }
+        && !is_taskbar_window(other_hwnd)
     {
         state.hide_window();
     }
@@ -798,7 +1240,7 @@ fn on_activate(host: &Rc<RefCell<HostState>>, wparam: WPARAM) {
 
 fn on_dpi_changed(host: &Rc<RefCell<HostState>>, wparam: WPARAM, lparam: LPARAM) {
     let new_dpi = (wparam.0 & 0xFFFF) as u32;
-    if new_dpi < 96 {
+    if new_dpi < 96 || lparam.0 == 0 {
         return;
     }
     let suggested = unsafe { *(lparam.0 as *const RECT) };
@@ -808,6 +1250,7 @@ fn on_dpi_changed(host: &Rc<RefCell<HostState>>, wparam: WPARAM, lparam: LPARAM)
     let state = &mut *guard;
     state.dpi_scale = new_dpi as f32 / 96.0;
     state.rt = None;
+    state.layered = None;
     state.thumbs.clear();
     let width = suggested.right - suggested.left;
     let height = suggested.bottom - suggested.top;
@@ -830,13 +1273,55 @@ fn on_dpi_changed(host: &Rc<RefCell<HostState>>, wparam: WPARAM, lparam: LPARAM)
     state.invalidate();
 }
 
-fn on_size(host: &Rc<RefCell<HostState>>) {
+fn on_size(host: &Rc<RefCell<HostState>>, wparam: WPARAM) {
+    if wparam.0 as u32 == SIZE_MINIMIZED {
+        return;
+    }
     let Ok(mut guard) = host.try_borrow_mut() else {
         return;
     };
-    guard.rt = None;
+    if !guard.is_sidebar() {
+        guard.layered = None;
+    }
     guard.thumbs.clear();
     guard.invalidate();
+}
+
+fn on_set_cursor(host: &Rc<RefCell<HostState>>, lparam: LPARAM) -> bool {
+    if (low_word(lparam) as u32) != HTCLIENT {
+        return false;
+    }
+    let hand = {
+        let Ok(guard) = host.try_borrow() else {
+            return false;
+        };
+        let mut pt = POINT::default();
+        let dip_pt = if unsafe { GetCursorPos(&mut pt) }.is_ok()
+            && unsafe { ScreenToClient(guard.hwnd, &mut pt) }.as_bool()
+        {
+            let dpi = guard.dpi_scale.max(0.5);
+            Some((pt.x as f32 / dpi, pt.y as f32 / dpi))
+        } else {
+            guard.hover_pt
+        };
+        dip_pt
+            .and_then(|(x, y)| {
+                guard
+                    .layout
+                    .hit_zones
+                    .iter()
+                    .rev()
+                    .find(|zone| zone.rect.contains(x, y))
+                    .map(|zone| zone.hand_cursor)
+            })
+            .unwrap_or(false)
+    };
+    unsafe {
+        if let Ok(cursor) = LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW }) {
+            let _ = SetCursor(cursor);
+        }
+    }
+    true
 }
 
 fn on_close(host: &Rc<RefCell<HostState>>) {
@@ -882,9 +1367,7 @@ pub(crate) unsafe extern "system" fn main_wnd_proc(
     }
     if message == activate_existing_message() {
         if let Some(host) = host_from(hwnd) {
-            if let Ok(mut guard) = host.try_borrow_mut() {
-                guard.show_window(false);
-            }
+            show_window_host(&host, false);
         }
         return LRESULT(0);
     }
@@ -904,6 +1387,14 @@ pub(crate) unsafe extern "system" fn main_wnd_proc(
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
+        WM_SETCURSOR => {
+            if let Some(host) = host_from(hwnd) {
+                if on_set_cursor(&host, lparam) {
+                    return LRESULT(1);
+                }
+            }
+            DefWindowProcW(hwnd, message, wparam, lparam)
+        }
         WM_DPICHANGED => {
             if let Some(host) = host_from(hwnd) {
                 on_dpi_changed(&host, wparam, lparam);
@@ -912,7 +1403,7 @@ pub(crate) unsafe extern "system" fn main_wnd_proc(
         }
         WM_SIZE => {
             if let Some(host) = host_from(hwnd) {
-                on_size(&host);
+                on_size(&host, wparam);
             }
             LRESULT(0)
         }
@@ -974,15 +1465,13 @@ pub(crate) unsafe extern "system" fn main_wnd_proc(
         }
         WM_ACTIVATE => {
             if let Some(host) = host_from(hwnd) {
-                on_activate(&host, wparam);
+                on_activate(&host, wparam, lparam);
             }
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
             if let Some(host) = host_from(hwnd) {
-                if let Ok(mut guard) = host.try_borrow_mut() {
-                    on_mouse_move(&mut guard, lparam);
-                }
+                on_mouse_move(&host, wparam, lparam);
             }
             LRESULT(0)
         }
@@ -1032,6 +1521,14 @@ pub(crate) unsafe extern "system" fn main_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_SYSKEYDOWN => {
+            if let Some(host) = host_from(hwnd) {
+                if on_sys_key_down(&host, wparam) {
+                    return LRESULT(0);
+                }
+            }
+            DefWindowProcW(hwnd, message, wparam, lparam)
+        }
         WM_CHAR => {
             if let Some(host) = host_from(hwnd) {
                 on_char(&host, wparam.0 as u32);
@@ -1045,7 +1542,7 @@ pub(crate) unsafe extern "system" fn main_wnd_proc(
                     crate::views::text_input::position_ime_window(hwnd, x, y, guard.dpi_scale);
                 }
             }
-            LRESULT(0)
+            DefWindowProcW(hwnd, message, wparam, lparam)
         }
         WM_APP_WORKER_EVENT
         | WM_APP_OCR_DONE
@@ -1077,8 +1574,8 @@ pub(crate) unsafe extern "system" fn main_wnd_proc(
         }
         WM_APP_ANIM_TICK => {
             if let Some(host) = host_from(hwnd) {
-                if let Ok(guard) = host.try_borrow() {
-                    guard.invalidate();
+                if let Ok(mut guard) = host.try_borrow_mut() {
+                    guard.step_slide_anim(wparam.0);
                 }
             }
             LRESULT(0)

@@ -90,6 +90,15 @@ impl TextBuffer {
         self.cursor += 1;
     }
 
+    pub fn insert_str(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let index = self.byte_index();
+        self.text.insert_str(index, text);
+        self.cursor += text.chars().count();
+    }
+
     pub fn backspace(&mut self) -> bool {
         if self.cursor == 0 {
             return false;
@@ -166,6 +175,17 @@ pub struct MediaViewData {
     pub source_app_id: String,
 }
 
+/// Active sidebar slide-in / slide-out animation state.
+#[derive(Debug, Clone, Copy)]
+pub struct SlideAnim {
+    pub start_x: i32,
+    pub target_x: i32,
+    pub y: i32,
+    pub started_at: Instant,
+    pub duration_ms: f32,
+    pub hide_on_finish: bool,
+}
+
 /// Everything the UI thread owns.
 pub struct HostState {
     pub config: HostRuntimeConfig,
@@ -187,6 +207,7 @@ pub struct HostState {
     pub selected_index: usize,
     pub multi_select_mode: bool,
     pub selected_card_ids: Vec<i64>,
+    pub multi_select_anchor: Option<usize>,
     pub revealed_masks: Vec<i64>,
 
     // Navigation.
@@ -268,13 +289,20 @@ pub struct HostState {
     pub hover_command: Option<crate::contracts::UiCommand>,
     pub tracking_mouse: bool,
     pub edge_dwell_ticks: u8,
+    pub auto_retract_ticks: u8,
+    pub mouse_entered_after_show: bool,
     pub outside_armed: bool,
+    pub shown_at: Instant,
     pub last_hide_at: Instant,
+    pub drag_start: Option<(i32, i32, i64)>,
+    pub slide_anim: Option<SlideAnim>,
+    pub slide_pacer_gen: Arc<AtomicU64>,
     pub pending_preview: Option<(i64, usize)>,
     pub pending_preview_generation: u64,
     pub dock_left: bool,
     pub target_hwnd: HWND,
     pub registered_custom_hotkeys: usize,
+    pub modal_depth: u32,
     /// `true` while a menu/dialog/modal loop owns the UI thread (audit M-01).
     pub in_modal: bool,
 
@@ -299,9 +327,9 @@ impl HostState {
 
         let lang = settings_mgr.settings.language.clone();
         let initial_window_mode = settings_mgr.settings.window_mode;
+        let initial_dock_left = settings_mgr.settings.dock_edge.eq_ignore_ascii_case("Left");
         let scratchpad = settings_mgr.settings.scratchpad_content.clone();
         let blacklist = settings_mgr.settings.custom_privacy_blacklist.clone();
-        let paused_at_start = settings_mgr.settings.is_manual_dnd_mode;
 
         let mut clip_flow = ClipboardFlow::new();
         clip_flow.set_settings(settings_mgr.settings.clone());
@@ -322,6 +350,7 @@ impl HostState {
             selected_index: 0,
             multi_select_mode: false,
             selected_card_ids: Vec::new(),
+            multi_select_anchor: None,
             revealed_masks: Vec::new(),
             sidebar_view: SidebarView::Clipboard,
             overlay: ActiveOverlay::None,
@@ -352,7 +381,7 @@ impl HostState {
             volume: 50,
             vol_muted: false,
             media: MediaViewData::default(),
-            memory_text: String::new(),
+            memory_text: win::memory::get_formatted_memory_usage(),
             toast: None,
             lan: LanViewState::default(),
             lan_port: 0,
@@ -380,13 +409,20 @@ impl HostState {
             hover_command: None,
             tracking_mouse: false,
             edge_dwell_ticks: 0,
+            auto_retract_ticks: 0,
+            mouse_entered_after_show: false,
             outside_armed: false,
+            shown_at: Instant::now() - Duration::from_secs(10),
             last_hide_at: Instant::now() - Duration::from_secs(10),
+            drag_start: None,
+            slide_anim: None,
+            slide_pacer_gen: Arc::new(AtomicU64::new(0)),
             pending_preview: None,
             pending_preview_generation: 0,
-            dock_left: false,
+            dock_left: initial_dock_left,
             target_hwnd: HWND::default(),
             registered_custom_hotkeys: 0,
+            modal_depth: 0,
             in_modal: false,
             settings_dirty_at: None,
             anim_generation: AtomicU64::new(0),
@@ -395,7 +431,6 @@ impl HostState {
         state
             .pool
             .set_deduplicate_on_copy(state.settings_mgr.settings.deduplicate_on_copy);
-        state.apply_pause(paused_at_start);
         state.reload_all();
         Ok(state)
     }
@@ -473,12 +508,105 @@ impl HostState {
         ordered
     }
 
+    pub fn enter_modal(&mut self) {
+        self.modal_depth = self.modal_depth.saturating_add(1);
+        self.in_modal = self.modal_depth > 0;
+    }
+
+    pub fn leave_modal(&mut self) {
+        self.modal_depth = self.modal_depth.saturating_sub(1);
+        self.in_modal = self.modal_depth > 0;
+    }
+
+    pub fn toggle_multi_select_card(&mut self, index: usize) {
+        let Some(id) = self.cards.get(index).map(|card| card.id) else {
+            return;
+        };
+        self.multi_select_mode = true;
+        if let Some(pos) = self.selected_card_ids.iter().position(|&x| x == id) {
+            self.selected_card_ids.remove(pos);
+        } else {
+            self.selected_card_ids.push(id);
+        }
+        self.multi_select_anchor = Some(index);
+        self.selected_index = index;
+    }
+
+    pub fn range_multi_select_cards(&mut self, index: usize) {
+        if index >= self.cards.len() {
+            return;
+        }
+        self.multi_select_mode = true;
+        let anchor = self
+            .multi_select_anchor
+            .unwrap_or(self.selected_index)
+            .min(self.cards.len().saturating_sub(1));
+        let (lo, hi) = if anchor <= index {
+            (anchor, index)
+        } else {
+            (index, anchor)
+        };
+        for i in lo..=hi {
+            let id = self.cards[i].id;
+            if !self.selected_card_ids.contains(&id) {
+                self.selected_card_ids.push(id);
+            }
+        }
+        self.selected_index = index;
+    }
+
+    pub fn select_all_visible_cards(&mut self) {
+        self.multi_select_mode = true;
+        for card in &self.cards {
+            if !self.selected_card_ids.contains(&card.id) {
+                self.selected_card_ids.push(card.id);
+            }
+        }
+    }
+
+    pub fn clear_multi_select(&mut self) {
+        self.selected_card_ids.clear();
+        self.multi_select_anchor = None;
+        self.multi_select_mode = false;
+    }
+
+    pub fn formatted_tray_tooltip(&self) -> String {
+        if self.external_batch_active {
+            format!(
+                "ClipVertex · {}",
+                domain::i18n::tr_fmt1(&self.lang, "ExtBatchTitle", self.external_batch_items.len(),)
+            )
+        } else {
+            let s = &self.settings_mgr.settings;
+            if s.hotkey_modifiers.trim().is_empty() || s.hotkey_key.trim().is_empty() {
+                domain::i18n::tr(&self.lang, "TrayTooltip").to_string()
+            } else {
+                format!("ClipVertex ({}+{})", s.hotkey_modifiers, s.hotkey_key)
+            }
+        }
+    }
+
+    pub fn update_tray_tooltip(&self) {
+        if let Some(tray) = self.tray.as_ref() {
+            tray.update_tooltip(&self.formatted_tray_tooltip());
+        }
+    }
+
     /// Drops every per-card piece of state for deleted rows (audit R-11).
     pub fn cascade_remove(&mut self, removed: &[i64]) {
         if removed.is_empty() {
             return;
         }
         self.selected_card_ids.retain(|id| !removed.contains(id));
+        if self.selected_card_ids.is_empty() {
+            self.multi_select_anchor = None;
+        }
+        if self
+            .drag_start
+            .is_some_and(|(_, _, id)| removed.contains(&id))
+        {
+            self.drag_start = None;
+        }
         self.revealed_masks.retain(|id| !removed.contains(id));
         self.paste_queue.retain(|card| !removed.contains(&card.id));
         self.external_batch_items
@@ -503,10 +631,14 @@ impl HostState {
     /// Clears all transient per-card state after a full history wipe.
     pub fn cascade_clear_all(&mut self) {
         self.selected_card_ids.clear();
+        self.multi_select_anchor = None;
+        self.multi_select_mode = false;
+        self.drag_start = None;
         self.revealed_masks.clear();
         self.paste_queue.clear();
         self.external_batch_items.clear();
         self.external_batch_active = false;
+        self.update_tray_tooltip();
         self.hovered_card_idx = None;
         self.hovered_card_rect = None;
         self.pending_preview = None;
@@ -620,24 +752,85 @@ impl HostState {
         match response {
             WorkerResponse::ClipboardStored {
                 request_id: _,
-                item_id: _,
+                item_id,
                 deduplicated,
             } => {
-                if !deduplicated {
-                    self.reload_all();
+                self.reload_all();
+                if let Ok(Some(item)) = self.db.get_item_by_id(item_id) {
+                    let card = card_view_item(&item);
+                    let mut played_cue = false;
+                    if self.external_batch_active {
+                        let is_consecutive_dup =
+                            self.external_batch_items.last().is_some_and(|prev| {
+                                (!prev.sha256.is_empty() && prev.sha256 == card.sha256)
+                                    || prev.id == card.id
+                            });
+                        if !is_consecutive_dup {
+                            self.external_batch_items.push(card.clone());
+                            let count = self.external_batch_items.len();
+                            if count >= 2 {
+                                let items: Vec<domain::models::ClipboardItem> = self
+                                    .external_batch_items
+                                    .iter()
+                                    .map(card_to_clipboard_item)
+                                    .collect();
+                                let (ok, _) = win::paste::copy_multiple_items_to_clipboard(
+                                    &items,
+                                    &self.settings_mgr.settings,
+                                    self.clip_flow.guard(),
+                                );
+                                if ok {
+                                    win::sound::play_copy_cue(&self.settings_mgr.settings);
+                                    played_cue = true;
+                                }
+                            }
+                            self.update_tray_tooltip();
+                            let message =
+                                domain::i18n::tr_fmt1(&self.lang, "ExtBatchMergedToast", count);
+                            self.set_toast(message);
+                        }
+                    }
+                    if !deduplicated {
+                        if !played_cue {
+                            win::sound::play_copy_cue(&self.settings_mgr.settings);
+                        }
+                        if self.lan_flow.is_running()
+                            && !item.is_image()
+                            && !item.is_file()
+                            && !item.content.trim().is_empty()
+                            && card.sensitive.is_none()
+                        {
+                            self.lan_flow.broadcast_text(&item.content);
+                        }
+                    }
+                } else if !deduplicated {
+                    win::sound::play_copy_cue(&self.settings_mgr.settings);
                 }
                 true
             }
             WorkerResponse::OcrFinished {
-                item_id,
-                status,
+                item_id: _,
+                status: _,
                 text,
-                manual: _,
+                manual,
             } => {
-                if status != domain::models::OcrStatus::Failed {
-                    let _ = self.db.update_item_ocr_text(item_id, &text);
-                }
                 self.reload_all();
+                if manual {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        let _ = self.clip_flow.copy_text(&text);
+                        win::sound::play_copy_cue(&self.settings_mgr.settings);
+                        let message = domain::i18n::tr_fmt1(
+                            &self.lang,
+                            "OcrCopiedToast",
+                            trimmed.chars().count(),
+                        );
+                        self.set_toast(message);
+                    } else {
+                        let message = domain::i18n::tr(&self.lang, "BackfillOcrNone").to_string();
+                        self.set_toast(message);
+                    }
+                }
                 true
             }
             WorkerResponse::BackfillProgress { processed, total } => {
@@ -646,6 +839,7 @@ impl HostState {
             }
             WorkerResponse::BackfillFinished { processed } => {
                 self.ocr_backfill_progress = None;
+                self.reload_all();
                 let key = if processed > 0 {
                     "BackfillOcrDone"
                 } else {
@@ -663,16 +857,40 @@ impl HostState {
                 muted,
                 media,
             } => {
-                let changed = self.brightness != brightness
-                    || self.volume != volume
-                    || self.vol_muted != muted
+                let next_brightness = if brightness >= 0
+                    && self.dragging_slider != Some(DraggingSlider::Brightness)
+                {
+                    brightness
+                } else {
+                    self.brightness
+                };
+                let next_volume =
+                    if volume >= 0 && self.dragging_slider != Some(DraggingSlider::Volume) {
+                        volume
+                    } else {
+                        self.volume
+                    };
+                let next_muted = if self.dragging_slider != Some(DraggingSlider::Volume) {
+                    muted
+                } else {
+                    self.vol_muted
+                };
+                let changed = self.brightness != next_brightness
+                    || self.volume != next_volume
+                    || self.vol_muted != next_muted
                     || self.media.has_media != media.has_media
-                    || self.media.is_playing != media.is_playing;
-                self.brightness = brightness;
-                self.volume = volume;
-                self.vol_muted = muted;
+                    || self.media.is_playing != media.is_playing
+                    || self.media.title != media.title
+                    || self.media.artist != media.artist
+                    || self.media.source_app_id != media.source_app_id;
+                self.brightness = next_brightness;
+                self.volume = next_volume;
+                self.vol_muted = next_muted;
                 self.media.has_media = media.has_media;
                 self.media.is_playing = media.is_playing;
+                self.media.title = media.title;
+                self.media.artist = media.artist;
+                self.media.source_app_id = media.source_app_id;
                 changed
             }
             WorkerResponse::Failed {
@@ -806,6 +1024,7 @@ impl HostState {
 
 impl Drop for HostState {
     fn drop(&mut self) {
+        self.slide_pacer_gen.store(0, Ordering::SeqCst);
         self.flush_settings_now();
         self.preview.destroy();
         self.pins.destroy_all();
@@ -817,13 +1036,38 @@ impl Drop for HostState {
     }
 }
 
+/// Converts a view card back to a `ClipboardItem` while preserving `sha256` and `ocr_status`.
+pub fn card_to_clipboard_item(card: &CardViewItem) -> domain::models::ClipboardItem {
+    domain::models::ClipboardItem {
+        id: card.id,
+        item_type: card.item_type,
+        content: card.content.clone(),
+        summary: card.summary.clone(),
+        source_app: card.source_app.clone(),
+        source_process: String::new(),
+        created_at: card.created_at.clone(),
+        is_pinned: card.is_pinned,
+        char_count: card.char_count,
+        sha256: card.sha256.clone(),
+        custom_tag: card.custom_tag.clone(),
+        ocr_text: card.ocr_text.clone(),
+        ocr_status: card.ocr_status,
+        full_image_path: card.full_image_path.clone(),
+        is_ocr_keyword_matched: card.is_ocr_keyword_matched,
+    }
+}
+
 /// Converts a database row into the pre-computed immutable card view.
 pub fn card_view_item(item: &domain::models::ClipboardItem) -> CardViewItem {
-    let inspection = domain::sensitive::inspect_and_mask(&item.content);
-    let sensitive = inspection.is_sensitive.then(|| SensitiveView {
-        badge_key: inspection.badge_key.to_string(),
-        masked_text: inspection.masked_text,
-    });
+    let sensitive = if !item.is_image() && !item.is_file() {
+        let inspection = domain::sensitive::inspect_and_mask(&item.content);
+        inspection.is_sensitive.then(|| SensitiveView {
+            badge_key: inspection.badge_key.to_string(),
+            masked_text: inspection.masked_text,
+        })
+    } else {
+        None
+    };
     let summary = if item.summary.trim().is_empty() {
         summarize(&item.content)
     } else {
