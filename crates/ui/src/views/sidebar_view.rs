@@ -1784,7 +1784,8 @@ pub fn draw_settings_content(
     } else {
         tr(&lang, "BtnCheckUpdate").to_string()
     };
-    let upd_r = RectF::new(area.x + pad, y, w, 28.0);
+    let upd_r = RectF::new(area.x + pad, y, half, 28.0);
+    let rel_r = RectF::new(area.x + pad + half + 8.0, y, half, 28.0);
     draw_pill_btn(
         c,
         st,
@@ -1800,11 +1801,23 @@ pub fn draw_settings_content(
     if st.update.has_available {
         draw_update_blink_dot(
             c,
-            upd_r.x + upd_r.w - 12.0,
+            upd_r.x + upd_r.w - 10.0,
             upd_r.y + 14.0,
             st.update.blink_on,
         );
     }
+    draw_pill_btn(
+        c,
+        st,
+        th,
+        rel_r,
+        tr(&lang, "BtnGithubReleases"),
+        false,
+        false,
+        false,
+        hover_in.map(|(x, y)| rel_r.contains(x, y)).unwrap_or(false),
+        UiCommand::OpenUpdateInBrowser,
+    );
     y += 36.0;
 
     let stats_str = tr_fmt3(
@@ -2421,7 +2434,21 @@ fn draw_update_overlay(
     let hov = |r: RectF| hover_pt.map(|(x, y)| r.contains(x, y)).unwrap_or(false);
     match upd.phase {
         UpdateUiPhase::Checking => {
-            let close_r = RectF::new(mr.x + mw - 92.0, btn_y, 76.0, 28.0);
+            let bw2 = (mw - 40.0) * 0.5;
+            let rel_r = RectF::new(mr.x + 16.0, btn_y, bw2, 28.0);
+            let close_r = RectF::new(rel_r.x + bw2 + 8.0, btn_y, bw2, 28.0);
+            draw_pill_btn(
+                c,
+                st,
+                th,
+                rel_r,
+                tr(lang, "BtnGithubReleases"),
+                false,
+                false,
+                false,
+                hov(rel_r),
+                UiCommand::OpenUpdateInBrowser,
+            );
             draw_pill_btn(
                 c,
                 st,
@@ -2579,8 +2606,10 @@ fn draw_update_overlay(
             );
         }
         UpdateUiPhase::Idle | UpdateUiPhase::UpToDate => {
-            let later_r = RectF::new(mr.x + 16.0, btn_y, 76.0, 28.0);
-            let check_r = RectF::new(mr.x + 100.0, btn_y, mw - 116.0, 28.0);
+            let bw3 = (mw - 48.0) / 3.0;
+            let later_r = RectF::new(mr.x + 16.0, btn_y, bw3, 28.0);
+            let rel_r = RectF::new(later_r.x + bw3 + 8.0, btn_y, bw3, 28.0);
+            let check_r = RectF::new(rel_r.x + bw3 + 8.0, btn_y, bw3, 28.0);
             draw_pill_btn(
                 c,
                 st,
@@ -2592,6 +2621,18 @@ fn draw_update_overlay(
                 false,
                 hov(later_r),
                 UiCommand::OverlayCancel,
+            );
+            draw_pill_btn(
+                c,
+                st,
+                th,
+                rel_r,
+                tr(lang, "BtnGithubReleases"),
+                false,
+                false,
+                false,
+                hov(rel_r),
+                UiCommand::OpenUpdateInBrowser,
             );
             draw_pill_btn(
                 c,
@@ -2926,5 +2967,60 @@ mod tests {
             .hit_zones
             .iter()
             .any(|z| z.command == UiCommand::CancelUpdateDownload));
+
+        let mut model_settings = model;
+        model_settings.sidebar_view = SidebarView::Settings;
+        model_settings.overlay = ActiveOverlay::None;
+        let mut out_settings_top = FrameLayoutOutput::default();
+        gfx.render_offscreen_rgba(360, 620, 1.0, |c| {
+            render_sidebar(
+                c,
+                &model_settings,
+                &mut out_settings_top,
+                360.0,
+                620.0,
+                None,
+            );
+        })
+        .expect("render settings top");
+        model_settings.settings_scroll_y = out_settings_top.settings_max_scroll;
+        let mut out_settings = FrameLayoutOutput::default();
+        gfx.render_offscreen_rgba(360, 620, 1.0, |c| {
+            render_sidebar(c, &model_settings, &mut out_settings, 360.0, 620.0, None);
+        })
+        .expect("render settings scrolled");
+        assert!(out_settings
+            .hit_zones
+            .iter()
+            .any(|z| z.command == UiCommand::OpenUpdateInBrowser));
+
+        let mut model_up_to_date = model_settings;
+        model_up_to_date.sidebar_view = SidebarView::Clipboard;
+        model_up_to_date.overlay = ActiveOverlay::Update;
+        model_up_to_date.update = crate::contracts::UpdateView {
+            phase: UpdateUiPhase::UpToDate,
+            status_message: "Up to date",
+            ..crate::contracts::UpdateView::default()
+        };
+        let mut out_up_to_date = FrameLayoutOutput::default();
+        gfx.render_offscreen_rgba(360, 620, 1.0, |c| {
+            render_sidebar(
+                c,
+                &model_up_to_date,
+                &mut out_up_to_date,
+                360.0,
+                620.0,
+                None,
+            );
+        })
+        .expect("render up-to-date update overlay");
+        assert!(out_up_to_date
+            .hit_zones
+            .iter()
+            .any(|z| z.command == UiCommand::OpenUpdateInBrowser));
+        assert!(out_up_to_date
+            .hit_zones
+            .iter()
+            .any(|z| z.command == UiCommand::CheckForUpdates));
     }
 }

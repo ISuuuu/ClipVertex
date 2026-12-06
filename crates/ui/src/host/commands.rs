@@ -1035,10 +1035,7 @@ fn simple_dispatch(state: &mut HostState, command: UiCommand) {
         UiCommand::CancelUpdateDownload => state.cancel_update_download(),
         UiCommand::InstallUpdateAndRestart => state.install_downloaded_update(),
         UiCommand::OpenUpdateInBrowser => {
-            let fallback = format!(
-                "https://github.com/{}/releases/latest",
-                win::updater::GITHUB_REPO
-            );
+            let fallback = format!("https://github.com/{}/releases", win::updater::GITHUB_REPO);
             let url = state
                 .update
                 .release
