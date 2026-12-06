@@ -2,13 +2,13 @@
 
 # ClipVertex 📦
 
-**纯 Rust 原生实现的 Windows 10 / 11 极简贴边效率抽屉 & 100% 本地离线隐私剪贴板管理器。**  
+**纯 Rust 原生实现的 Windows 10 / 11 极简贴边效率抽屉 & 核心剪贴板 100% 本地离线的隐私剪贴板管理器。**  
 *基于 Win32 / Direct2D 1.1 / DirectWrite 的原生实现，零 WebView2、零 .NET、零重型 UI 框架。*
 
 [![Rust](https://img.shields.io/badge/Rust-Native%20Win32%20%2F%20Direct2D-DEA584?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D4?logo=windows&logoColor=white)](https://microsoft.com/windows)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Offline First](https://img.shields.io/badge/Privacy-100%25%20Offline-success.svg)](#)
+[![Local First](https://img.shields.io/badge/Privacy-Local%20First%20%7C%20Zero%20Telemetry-success.svg)](#)
 
 简体中文 | [English](README.en.md)
 
@@ -40,7 +40,7 @@
 
 ### 📱 局域网快传与隐私
 - **扫码双向快传**：纯算法生成二维码，手机免安装网页扫码互传文本与图片，网页端纯 DOM 渲染防 XSS。
-- **端到端加密同步**：跨电脑局域网同步采用带盐 `PBKDF2-HMAC-SHA256` + `AES-256-GCM` 加密与时间窗/Nonce 防重放校验；尊重系统剪贴板隐私标记，100% 本地离线、零遥测。
+- **端到端加密同步**：跨电脑局域网同步采用带盐 `PBKDF2-HMAC-SHA256` + `AES-256-GCM` 加密与时间窗/Nonce 防重放校验；尊重系统剪贴板隐私标记，核心剪贴板功能 100% 本地离线、零遥测，默认每日检查 GitHub 更新（可在设置中关闭）。
 
 ---
 

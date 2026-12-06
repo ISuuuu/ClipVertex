@@ -15,7 +15,9 @@ use domain::card_meta::{analyze_card_meta, normalize_plain_text, try_format_json
 use domain::i18n::{tr, tr_fmt1, tr_fmt2};
 use domain::macros::{contains_macro, expand_macros, extract_input_prompts, has_input_prompts};
 use domain::models::{ClipboardItem, CustomActionItem, ItemType, ThemeKind};
-use domain::profile_backup::{export_package_with_options, import_package};
+use domain::profile_backup::{
+    export_package_with_options, import_package, inspect_backup_custom_actions,
+};
 use win::clipboard::{clear_system_clipboard, get_clipboard_text};
 use win::media::{control_media, MediaAction};
 use win::memory::trim_working_set;
@@ -484,13 +486,48 @@ fn import_backup(host: &Rc<RefCell<HostState>>) {
         return;
     }
     // Second confirmation is mandatory because imported custom actions can run
-    // arbitrary local commands (plan §4.6, process 2-A item 2).
-    let actions_message = if lang == "en-US" {
-        "The backup may contain custom quick commands. Import them too?"
-    } else {
-        "备份可能包含自定义快捷命令（可在本机执行），是否一并导入？"
+    // arbitrary local commands (plan §4.6, process 2-A item 2 / SEC-08).
+    let actions = match inspect_backup_custom_actions(&path) {
+        Ok(list) => list,
+        Err(err) => {
+            if let Ok(mut guard) = host.try_borrow_mut() {
+                guard.set_toast(err.to_string());
+            }
+            return;
+        }
     };
-    let allow_actions = confirm_dialog(hwnd, &title, actions_message);
+    let allow_actions = if actions.is_empty() {
+        false
+    } else {
+        let preview_lines: Vec<String> = actions
+            .iter()
+            .take(8)
+            .map(|a| format!("• {} -> {}", a.name.trim(), a.command_or_path.trim()))
+            .collect();
+        let extra = if actions.len() > 8 {
+            if lang == "en-US" {
+                format!("\n... ({} commands total)", actions.len())
+            } else {
+                format!("\n... 等共 {} 条命令", actions.len())
+            }
+        } else {
+            String::new()
+        };
+        let actions_message = if lang == "en-US" {
+            format!(
+                "This backup contains custom quick commands (executable on this PC). Import them?\n\n{}{}",
+                preview_lines.join("\n"),
+                extra
+            )
+        } else {
+            format!(
+                "备份包含以下自定义快捷命令（可在本机执行），请确认是否导入：\n\n{}{}",
+                preview_lines.join("\n"),
+                extra
+            )
+        };
+        confirm_dialog(hwnd, &title, &actions_message)
+    };
 
     let Ok(mut guard) = host.try_borrow_mut() else {
         return;
@@ -519,15 +556,11 @@ fn import_backup(host: &Rc<RefCell<HostState>>) {
 
 fn export_backup(host: &Rc<RefCell<HostState>>) {
     let _modal = begin_modal(host);
-    let (hwnd, lang, auto_mask) = {
+    let (hwnd, lang) = {
         let Ok(guard) = host.try_borrow() else {
             return;
         };
-        (
-            guard.hwnd,
-            guard.lang.clone(),
-            guard.settings_mgr.settings.auto_mask_sensitive_data,
-        )
+        (guard.hwnd, guard.lang.clone())
     };
     let default_name = format!(
         "ClipVertex_backup_{}.json",
@@ -536,17 +569,13 @@ fn export_backup(host: &Rc<RefCell<HostState>>) {
     let Some(path) = pick_save_file(hwnd, "ClipVertex Backup", "*.json", &default_name) else {
         return;
     };
-    let mask_sensitive = if auto_mask {
-        let title = tr(&lang, "BtnExportBackup").to_string();
-        let message = if lang == "en-US" {
-            "Mask sensitive items (API keys, passwords, IDs) in the exported backup?"
-        } else {
-            "是否在导出备份中遮罩敏感信息（密钥、密码、身份证等）？"
-        };
-        confirm_dialog(hwnd, &title, message)
+    let title = tr(&lang, "BtnExportBackup").to_string();
+    let message = if lang == "en-US" {
+        "Mask sensitive items (API keys, passwords, IDs) in the exported backup?"
     } else {
-        false
+        "是否在导出备份中遮罩敏感信息（密钥、密码、身份证等）？"
     };
+    let mask_sensitive = confirm_dialog(hwnd, &title, message);
     let Ok(mut guard) = host.try_borrow_mut() else {
         return;
     };

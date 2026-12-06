@@ -361,6 +361,13 @@ pub fn is_uri_like(raw: &str) -> bool {
     uri_scheme(raw).is_some()
 }
 
+/// Returns `true` when `raw` starts with a UNC network path prefix (`\\` or
+/// `//`), including when wrapped in leading quotes.
+pub fn is_unc_path(raw: &str) -> bool {
+    let unquoted = raw.trim().trim_start_matches('"').trim_start();
+    unquoted.starts_with(r"\\") || unquoted.starts_with("//")
+}
+
 /// Resolved routing target for [`execute_custom_action`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CustomActionRoute<'a> {
@@ -374,6 +381,9 @@ pub enum CustomActionRoute<'a> {
 /// URI scheme, or a local command/executable.
 pub fn classify_custom_action(raw: &str) -> CustomActionRoute<'_> {
     let trimmed = raw.trim();
+    if is_unc_path(trimmed) {
+        return CustomActionRoute::RejectedUri;
+    }
     if let Some(scheme) = uri_scheme(trimmed) {
         if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
             return CustomActionRoute::HttpUrl(trimmed);
@@ -405,7 +415,7 @@ pub fn execute_custom_action(action: &CustomActionItem) -> bool {
     }
 
     let (target, args) = split_command_args(raw);
-    if target.is_empty() {
+    if target.is_empty() || is_unc_path(&target) {
         return false;
     }
     let wide_target: Vec<u16> = target.encode_utf16().chain(Some(0)).collect();

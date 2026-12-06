@@ -108,6 +108,15 @@ impl DatabaseService {
         self.lock().db_path.clone()
     }
 
+    /// Returns whether `PRAGMA secure_delete` is enabled on this connection.
+    pub fn secure_delete_enabled(&self) -> CoreResult<bool> {
+        let guard = self.lock();
+        let enabled: i64 = guard
+            .conn
+            .query_row("PRAGMA secure_delete", [], |r| r.get(0))?;
+        Ok(enabled != 0)
+    }
+
     pub fn insert_item(&self, item: &mut ClipboardItem) -> CoreResult<i64> {
         let guard = self.lock();
         if item.created_at.trim().is_empty() {
@@ -395,6 +404,10 @@ impl DatabaseService {
             "DELETE FROM ClipboardItems WHERE IsPinned = 0 AND COALESCE(IsFavorite, 0) = 0 AND (CustomTag IS NULL OR CustomTag = '')",
             [],
         )?;
+        // SEC-06: scrub free pages and truncate the WAL so deleted plaintext cannot linger on disk.
+        guard
+            .conn
+            .execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
         Ok(())
     }
 
@@ -413,6 +426,11 @@ impl DatabaseService {
              )",
             params![max_non_protected],
         )?;
+        if deleted > 0 {
+            guard
+                .conn
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        }
         Ok(deleted)
     }
 
@@ -456,6 +474,11 @@ impl DatabaseService {
             total_deleted += tx.execute(&sql, params_from_iter(chunk.iter()))?;
         }
         tx.commit()?;
+        if total_deleted > 0 {
+            guard
+                .conn
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        }
         Ok(total_deleted)
     }
 
@@ -825,7 +848,8 @@ fn open_inner(storage_dir: &Path) -> CoreResult<DbInner> {
     let db_path = storage_dir.join("clipboard.db");
     let conn = Connection::open(&db_path)?;
     conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
+        "PRAGMA secure_delete = ON;
+         PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
          PRAGMA busy_timeout = 3000;
          PRAGMA cache_size = -2000;
@@ -993,8 +1017,8 @@ fn insert_seed_items(conn: &Connection) -> CoreResult<()> {
         ),
         (
             ItemType::Text,
-            "欢迎使用 ClipVertex v0.1 纯 Rust 原生版：极速启动、零运行时依赖、100% 本地离线。",
-            "欢迎使用 ClipVertex v0.1 纯 Rust 原生版",
+            "欢迎使用 ClipVertex 纯 Rust 原生版：极速启动、零运行时依赖；核心剪贴板功能 100% 本地离线，默认每日检查 GitHub 更新（可在设置中关闭）。",
+            "欢迎使用 ClipVertex 纯 Rust 原生版",
             "ClipVertex",
             "ClipVertex.exe",
         ),
@@ -1151,6 +1175,11 @@ mod tests {
                 .query_row("PRAGMA journal_mode", [], |r| r.get(0))
                 .expect("journal_mode");
             assert_eq!(mode.to_ascii_lowercase(), "wal");
+            let secure_delete: i64 = guard
+                .conn
+                .query_row("PRAGMA secure_delete", [], |r| r.get(0))
+                .expect("secure_delete");
+            assert_eq!(secure_delete, 1);
         }
         let _ = fs::remove_dir_all(&dir);
     }

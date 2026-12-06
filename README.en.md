@@ -2,13 +2,13 @@
 
 # ClipVertex 📦
 
-**A pure-Rust native Windows 10 / 11 edge-docked productivity drawer & 100% offline privacy clipboard manager.**  
+**A pure-Rust native Windows 10 / 11 edge-docked productivity drawer & privacy-first clipboard manager (100% local offline core).**  
 *Built directly on Win32 / Direct2D 1.1 / DirectWrite — zero WebView2, zero .NET, zero heavy UI frameworks.*
 
 [![Rust](https://img.shields.io/badge/Rust-Native%20Win32%20%2F%20Direct2D-DEA584?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D4?logo=windows&logoColor=white)](https://microsoft.com/windows)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Offline First](https://img.shields.io/badge/Privacy-100%25%20Offline-success.svg)](#)
+[![Local First](https://img.shields.io/badge/Privacy-Local%20First%20%7C%20Zero%20Telemetry-success.svg)](#)
 
 [简体中文](README.md) | English
 
@@ -40,7 +40,7 @@
 
 ### 📱 Encrypted LAN Transfer & Privacy
 - **QR-Code Web Transfer**: Pure-Rust QR code generation for zero-install mobile web text/image sharing with DOM-safe rendering.
-- **End-to-End Encrypted Sync**: Cross-PC LAN sync secured by salted `PBKDF2-HMAC-SHA256` + `AES-256-GCM` with timestamp window and nonce replay protection; honors Windows clipboard privacy formats and stays 100% offline with zero telemetry.
+- **End-to-End Encrypted Sync**: Cross-PC LAN sync secured by salted `PBKDF2-HMAC-SHA256` + `AES-256-GCM` with timestamp window and nonce replay protection; honors Windows clipboard privacy formats with zero telemetry — core clipboard features run 100% locally offline, while daily GitHub update checks are enabled by default and can be disabled in Settings.
 
 ---
 

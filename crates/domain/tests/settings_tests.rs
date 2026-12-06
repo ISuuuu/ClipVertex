@@ -419,3 +419,30 @@ fn v02_settings_fields_default_for_legacy_and_persist_across_reload() {
     assert!(!reloaded.settings.auto_check_update);
     assert_eq!(reloaded.settings.last_update_check_ts, 1_765_000_000);
 }
+
+#[test]
+fn save_with_secret_protector_encrypts_on_disk_without_mutating_memory() {
+    let dir = TempDir::new("secret_protector");
+    let data = data_dir(&dir);
+    let mut mgr = SettingsManager::load_with_root(dir.to_path_buf());
+    mgr.settings.lan_peer_pin = "ClipVertex-Secret-99".to_string();
+
+    mgr.save_with_secret_protector(|plain| format!("dpapi-mock:{plain}"))
+        .expect("save with secret protector");
+
+    assert_eq!(
+        mgr.settings.lan_peer_pin, "ClipVertex-Secret-99",
+        "in-memory plaintext pin must remain untouched"
+    );
+
+    let saved = fs::read_to_string(data.join("settings.json")).expect("read saved");
+    assert!(saved.contains("\"LanPeerPin\": \"dpapi-mock:ClipVertex-Secret-99\""));
+    assert!(!saved.contains("\"LanPeerPin\": \"ClipVertex-Secret-99\""));
+
+    let custom_target = dir.join("custom_settings.json");
+    mgr.save_to_with_secret_protector(&custom_target, |plain| format!("enc2:{plain}"))
+        .expect("save_to with secret protector");
+    assert_eq!(mgr.settings.lan_peer_pin, "ClipVertex-Secret-99");
+    let saved_custom = fs::read_to_string(&custom_target).expect("read custom");
+    assert!(saved_custom.contains("\"LanPeerPin\": \"enc2:ClipVertex-Secret-99\""));
+}
