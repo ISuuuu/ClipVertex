@@ -23,12 +23,12 @@ use win::tray::TrayIcon;
 use win::updater::{detect_install_kind, InstallKind, UpdateReleaseInfo};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget;
-use windows::Win32::UI::WindowsAndMessaging::HICON;
+use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, IsWindow, HICON};
 
 use crate::contracts::{
     ActiveOverlay, CardViewItem, DraggingSlider, FocusedField, FrameLayoutOutput, LanView,
-    MediaView, RectF, SensitiveView, SidebarView, TextBufferView, UiRenderModel, UpdateUiPhase,
-    UpdateView,
+    MediaView, RectF, SensitiveView, SettingsTab, SidebarView, TextBufferView, UiRenderModel,
+    UpdateUiPhase, UpdateView,
 };
 use crate::gfx::{GfxContext, LayeredSurface, ThumbCache};
 use crate::host::clipboard_flow::ClipboardFlow;
@@ -290,6 +290,39 @@ impl UpdateRuntimeState {
     }
 }
 
+/// Runtime state for the standalone QQ-style two-column Settings window.
+pub struct SettingsWindowState {
+    pub hwnd: HWND,
+    pub dpi_scale: f32,
+    pub surface: Option<LayeredSurface>,
+    pub layout: FrameLayoutOutput,
+    pub hover_pt: Option<(f32, f32)>,
+    pub tracking_mouse: bool,
+    pub dragging_slider: Option<DraggingSlider>,
+    pub slider_track_rect: RectF,
+}
+
+impl Default for SettingsWindowState {
+    fn default() -> Self {
+        Self {
+            hwnd: HWND::default(),
+            dpi_scale: 1.0,
+            surface: None,
+            layout: FrameLayoutOutput::default(),
+            hover_pt: None,
+            tracking_mouse: false,
+            dragging_slider: None,
+            slider_track_rect: RectF::default(),
+        }
+    }
+}
+
+impl SettingsWindowState {
+    pub fn is_open(&self) -> bool {
+        !self.hwnd.0.is_null() && unsafe { IsWindow(self.hwnd).as_bool() }
+    }
+}
+
 /// Everything the UI thread owns.
 pub struct HostState {
     pub config: HostRuntimeConfig,
@@ -316,6 +349,7 @@ pub struct HostState {
 
     // Navigation.
     pub sidebar_view: SidebarView,
+    pub settings_tab: SettingsTab,
     pub overlay: ActiveOverlay,
     pub focused: FocusedField,
     pub is_pinned: bool,
@@ -369,6 +403,7 @@ pub struct HostState {
     pub lan_flow: LanFlow,
     pub preview: PreviewWindow,
     pub pins: PinWindowManager,
+    pub settings_win: SettingsWindowState,
     pub tray: Option<TrayIcon>,
     pub app_icon: Option<HICON>,
 
@@ -482,6 +517,7 @@ impl HostState {
             multi_select_anchor: None,
             revealed_masks: Vec::new(),
             sidebar_view: SidebarView::Clipboard,
+            settings_tab: SettingsTab::General,
             overlay: ActiveOverlay::None,
             focused: FocusedField::None,
             is_pinned: false,
@@ -520,6 +556,7 @@ impl HostState {
             lan_flow: LanFlow::new(),
             preview: PreviewWindow::new(),
             pins: PinWindowManager::new(),
+            settings_win: SettingsWindowState::default(),
             tray: None,
             app_icon: None,
             gfx: None,
@@ -804,12 +841,28 @@ impl HostState {
         self.toast.take().is_some()
     }
 
-    pub fn invalidate(&self) {
-        if self.hwnd.0.is_null() {
-            return;
+    pub fn settings_dialog_owner_hwnd(&self) -> HWND {
+        if self.settings_win.is_open() {
+            self.settings_win.hwnd
+        } else {
+            self.hwnd
         }
-        unsafe {
-            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(self.hwnd, None, false);
+    }
+
+    pub fn invalidate(&self) {
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(self.hwnd, None, false);
+            }
+        }
+        if self.settings_win.is_open() {
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(
+                    self.settings_win.hwnd,
+                    None,
+                    false,
+                );
+            }
         }
     }
 
@@ -1102,6 +1155,7 @@ impl HostState {
             selected_card_ids: &self.selected_card_ids,
             external_batch_active: self.external_batch_active,
             sidebar_view: self.sidebar_view,
+            settings_tab: self.settings_tab,
             overlay: self.overlay,
             focused: self.focused,
             is_pinned: self.is_pinned,
@@ -1191,6 +1245,14 @@ impl Drop for HostState {
         self.flush_settings_now();
         self.preview.destroy();
         self.pins.destroy_all();
+        if self.settings_win.is_open() {
+            let hwnd = self.settings_win.hwnd;
+            self.settings_win.hwnd = HWND::default();
+            self.settings_win.surface = None;
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+        }
         self.lan_flow.stop();
         self.clip_flow.shutdown();
         self.pool.shutdown();

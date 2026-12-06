@@ -47,6 +47,16 @@ pub enum SidebarView {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsTab {
+    #[default]
+    General,
+    Appearance,
+    Privacy,
+    Data,
+    About,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ActiveOverlay {
     #[default]
     None,
@@ -225,6 +235,7 @@ pub struct UiRenderModel<'a> {
     pub external_batch_active: bool,
 
     pub sidebar_view: SidebarView,
+    pub settings_tab: SettingsTab,
     pub overlay: ActiveOverlay,
     pub focused: FocusedField,
     pub is_pinned: bool,
@@ -398,6 +409,7 @@ pub enum UiCommand {
 
     // Navigation & window chrome
     SwitchTab(SidebarView),
+    SelectSettingsTab(SettingsTab),
     OpenSettings,
     CloseSettings,
     TogglePinWindow,

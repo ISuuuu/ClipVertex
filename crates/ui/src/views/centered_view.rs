@@ -4,7 +4,8 @@ use domain::theme::Rgba;
 use crate::contracts::{ActiveOverlay, FocusedField, UiCommand};
 use crate::gfx::{Canvas, FontRole, RectF, TextAlign};
 use crate::views::icons::IconKind;
-use crate::views::sidebar_view::{draw_active_overlay, draw_category_pills, draw_settings_content};
+use crate::views::settings_view::{draw_settings_back_button, draw_settings_view};
+use crate::views::sidebar_view::{draw_active_overlay, draw_category_pills};
 use crate::views::widgets::{
     draw_card, draw_external_batch_bar, draw_icon_btn, draw_multi_select_bar, draw_pill_btn,
     draw_scrollbar, draw_search_input, draw_text_input, draw_toast, draw_update_blink_dot,
@@ -62,6 +63,97 @@ fn render_centered_inner(
     let header_h = 46.0;
     c.fill_rect(RectF::new(0.0, 0.0, dip_w, header_h), th.header_bg);
     c.draw_line(0.0, header_h - 0.5, dip_w, header_h - 0.5, 1.0, th.border);
+
+    if st.overlay == ActiveOverlay::CenteredSettings {
+        let by = 10.0;
+        let bs = 26.0;
+        let close_r = RectF::new(dip_w - 12.0 - bs, by, bs, bs);
+        let min_r = RectF::new(close_r.x - 4.0 - bs, by, bs, bs);
+        let ver_badge = format!("v{}", domain::APP_VERSION);
+        let ver_r = RectF::new(min_r.x - 80.0, 9.0, 74.0, 28.0);
+        let drag_r = RectF::new(86.0, 0.0, (ver_r.x - 92.0).max(40.0), header_h);
+        st.push_hit(drag_r, UiCommand::DragWindowHeader, false);
+
+        draw_settings_back_button(
+            c,
+            st,
+            &th,
+            RectF::new(12.0, 9.0, 68.0, 28.0),
+            &lang,
+            hover_pt,
+        );
+        c.draw_text(
+            tr(&lang, "SettingsTitle"),
+            RectF::new(90.0, 0.0, (ver_r.x - 96.0).max(60.0), header_h),
+            FontRole::Title13Semi,
+            th.text_primary,
+            TextAlign::Left,
+            true,
+        );
+
+        let ver_hov = hover_pt.map(|(x, y)| ver_r.contains(x, y)).unwrap_or(false);
+        if ver_hov {
+            c.fill_rounded(ver_r, 6.0, th.card_hover);
+        }
+        c.draw_text(
+            &ver_badge,
+            RectF::new(ver_r.x, ver_r.y, ver_r.w - 12.0, ver_r.h),
+            FontRole::Mono10,
+            if ver_hov {
+                th.accent
+            } else {
+                th.text_secondary
+            },
+            TextAlign::Right,
+            true,
+        );
+        if st.update.has_available {
+            draw_update_blink_dot(
+                c,
+                ver_r.x + ver_r.w - 5.0,
+                ver_r.y + ver_r.h * 0.5,
+                st.update.blink_on,
+            );
+        }
+        st.push_hit(ver_r, UiCommand::OpenUpdateOverlay, true);
+
+        draw_icon_btn(
+            c,
+            st,
+            &th,
+            min_r,
+            IconKind::Minimize,
+            false,
+            false,
+            hover_pt.map(|(x, y)| min_r.contains(x, y)).unwrap_or(false),
+            UiCommand::MinimizeWindow,
+        );
+        draw_icon_btn(
+            c,
+            st,
+            &th,
+            close_r,
+            IconKind::Close,
+            false,
+            true,
+            hover_pt
+                .map(|(x, y)| close_r.contains(x, y))
+                .unwrap_or(false),
+            UiCommand::CloseWindow,
+        );
+
+        let settings_area = RectF::new(0.0, header_h, dip_w, (dip_h - header_h).max(40.0));
+        draw_settings_view(c, st, &th, settings_area, hover_pt);
+
+        draw_active_overlay(c, st, &th, bounds, hover_pt);
+        draw_toast(c, st, &th, bounds);
+
+        if masked {
+            c.pop_rounded_clip();
+        }
+        c.stroke_rounded(bounds.inset(0.5), corner_r - 0.5, 1.0, th.border);
+        return;
+    }
 
     // Right controls: Pin, LAN, Quick Theme, Settings, Minimize, Close
     let by = 10.0;
@@ -527,80 +619,6 @@ fn render_centered_inner(
         true,
     );
 
-    // 5. Centered Settings Drawer Overlay (shares 100% of settings state & live preview!)
-    if st.overlay == ActiveOverlay::CenteredSettings {
-        c.fill_rounded(bounds, 12.0, Rgba::new(0, 0, 0, 115));
-        st.push_hit(bounds, UiCommand::CloseSettings, false);
-
-        let dw = (dip_w - 20.0).clamp(260.0, 386.0);
-        let dr = RectF::new(dip_w - dw - 10.0, 10.0, dw, dip_h - 20.0);
-        c.fill_rounded(dr, 10.0, th.spec.canvas.with_alpha(250));
-        c.stroke_rounded(dr.inset(0.5), 10.0, 1.0, th.border);
-        st.push_hit(dr, UiCommand::FocusField(FocusedField::None), false);
-
-        // Drawer header
-        let dh = 42.0;
-        c.draw_text(
-            tr(&lang, "SettingsTitle"),
-            RectF::new(dr.x + 16.0, dr.y, 140.0, dh),
-            FontRole::Title13Semi,
-            th.text_primary,
-            TextAlign::Left,
-            true,
-        );
-        let ver_badge = format!("v{}", domain::APP_VERSION);
-        let ver_r = RectF::new(dr.x + dw - 144.0, dr.y + 8.0, 70.0, 26.0);
-        let ver_hov = hover_pt.map(|(x, y)| ver_r.contains(x, y)).unwrap_or(false);
-        if ver_hov {
-            c.fill_rounded(ver_r, 6.0, th.card_hover);
-        }
-        c.draw_text(
-            &ver_badge,
-            RectF::new(ver_r.x, ver_r.y, ver_r.w - 12.0, ver_r.h),
-            FontRole::Mono10,
-            if ver_hov {
-                th.accent
-            } else {
-                th.text_secondary
-            },
-            TextAlign::Right,
-            true,
-        );
-        if st.update.has_available {
-            draw_update_blink_dot(
-                c,
-                ver_r.x + ver_r.w - 5.0,
-                ver_r.y + ver_r.h * 0.5,
-                st.update.blink_on,
-            );
-        }
-        st.push_hit(ver_r, UiCommand::OpenUpdateOverlay, true);
-        let done_r = RectF::new(dr.x + dw - 66.0, dr.y + 8.0, 54.0, 26.0);
-        draw_pill_btn(
-            c,
-            st,
-            &th,
-            done_r,
-            tr(&lang, "BtnDone"),
-            false,
-            true,
-            false,
-            hover_pt
-                .map(|(x, y)| done_r.contains(x, y))
-                .unwrap_or(false),
-            UiCommand::CloseSettings,
-        );
-        c.draw_line(dr.x, dr.y + dh, dr.x + dw, dr.y + dh, 1.0, th.border);
-
-        draw_settings_content(
-            c,
-            st,
-            &th,
-            RectF::new(dr.x, dr.y + dh, dw, dr.h - dh),
-            hover_pt,
-        );
-    }
-
     draw_active_overlay(c, st, &th, bounds, hover_pt);
     draw_toast(c, st, &th, bounds);
 
@@ -669,6 +687,7 @@ mod tests {
             selected_card_ids: &[],
             external_batch_active: false,
             sidebar_view: SidebarView::Clipboard,
+            settings_tab: crate::contracts::SettingsTab::General,
             overlay: ActiveOverlay::None,
             focused: FocusedField::None,
             is_pinned: false,
@@ -817,6 +836,109 @@ mod tests {
             assert!(theme.x < settings.x);
             assert!(settings.x < minimize.x);
             assert!(minimize.x < close.x);
+        }
+    }
+
+    #[test]
+    fn centered_settings_renders_full_page_with_responsive_tabs() {
+        let _com = win::com::ComGuard::sta();
+        let gfx = GfxContext::new().expect("gfx");
+        let settings = AppSettings {
+            window_mode: domain::models::WindowMode::Centered,
+            ..Default::default()
+        };
+        let stats = DbStats::default();
+        let empty = TextBufferView::default();
+        let model = UiRenderModel {
+            settings: &settings,
+            lang: "zh-CN",
+            cards: &[],
+            custom_tags: &[],
+            stats: &stats,
+            paste_queue: &[],
+            external_batch_items: &[],
+            revealed_masks: &[],
+            active_category: "all",
+            selected_index: 0,
+            hovered_card_idx: None,
+            hovered_card_rect: None,
+            multi_select_mode: false,
+            selected_card_ids: &[],
+            external_batch_active: false,
+            sidebar_view: SidebarView::Clipboard,
+            settings_tab: crate::contracts::SettingsTab::General,
+            overlay: ActiveOverlay::CenteredSettings,
+            focused: FocusedField::None,
+            is_pinned: false,
+            search_input: empty,
+            scratchpad_input: empty,
+            scratchpad_expanded: false,
+            blacklist_input: empty,
+            add_tag_name: empty,
+            add_tag_icon: empty,
+            add_tag_template: empty,
+            list_scroll_y: 0.0,
+            list_max_scroll: 0.0,
+            settings_scroll_y: 0.0,
+            settings_max_scroll: 0.0,
+            actions_scroll_y: 0.0,
+            actions_max_scroll: 0.0,
+            pills_scroll_x: 0.0,
+            pills_max_scroll_x: 0.0,
+            dragging_slider: None,
+            slider_track_rect: RectF::default(),
+            brightness: 100,
+            volume: 50,
+            vol_muted: false,
+            media: MediaView::default(),
+            memory_text: "12 MB",
+            toast: None,
+            lan: None,
+            ocr_backfill_progress: None,
+            update: UpdateView::default(),
+            caret_anchor_dip: (0.0, 0.0),
+        };
+
+        for dip_w in [460.0_f32, 860.0_f32] {
+            let mut out = FrameLayoutOutput::default();
+            gfx.render_offscreen_rgba(dip_w as u32, 600, 1.0, |c| {
+                render_centered(c, &model, &mut out, dip_w, 600.0, None);
+            })
+            .expect("render centered settings");
+            assert!(out
+                .hit_zones
+                .iter()
+                .any(|z| z.command == UiCommand::CloseSettings));
+            assert!(out
+                .hit_zones
+                .iter()
+                .any(|z| z.command == UiCommand::DragWindowHeader));
+            assert!(out
+                .hit_zones
+                .iter()
+                .any(|z| z.command == UiCommand::MinimizeWindow));
+            assert!(out
+                .hit_zones
+                .iter()
+                .any(|z| z.command == UiCommand::CloseWindow));
+            assert!(
+                !out.hit_zones
+                    .iter()
+                    .any(|z| z.command == UiCommand::OpenSettings),
+                "clipboard header gear must not appear in full-page centered settings"
+            );
+            let tabs: Vec<RectF> = out
+                .hit_zones
+                .iter()
+                .filter(|z| matches!(z.command, UiCommand::SelectSettingsTab(_)))
+                .map(|z| z.rect)
+                .collect();
+            assert_eq!(tabs.len(), 5);
+            if dip_w < 640.0 {
+                assert!(tabs.windows(2).all(|w| (w[0].y - w[1].y).abs() < 0.5));
+            } else {
+                assert!(tabs.windows(2).all(|w| (w[0].x - w[1].x).abs() < 0.5));
+            }
         }
     }
 }

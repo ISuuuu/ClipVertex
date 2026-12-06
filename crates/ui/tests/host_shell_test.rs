@@ -510,7 +510,9 @@ fn text_buffer_insert_str_and_cursor_navigation() {
 
 #[test]
 fn window_mode_switch_syncs_settings_view_and_clears_transient_state() {
+    let _com = win::com::ComGuard::sta();
     let mut state = build_state("window_mode_sync");
+    state.config.self_test = true;
     state.hover_pt = Some((20.0, 30.0));
     state.focused = FocusedField::Blacklist;
     state.outside_armed = true;
@@ -520,12 +522,13 @@ fn window_mode_switch_syncs_settings_view_and_clears_transient_state() {
     {
         let state = host.borrow();
         assert!(state.is_sidebar());
-        assert_eq!(state.sidebar_view, SidebarView::Settings);
+        assert!(state.settings_win.is_open());
+        assert_eq!(state.sidebar_view, SidebarView::Clipboard);
         assert_eq!(state.overlay, ActiveOverlay::None);
     }
 
-    // Switching Sidebar(Settings) -> Centered must leave SidebarView on
-    // Clipboard, carry settings into CenteredSettings, and clear transient UI state.
+    // Switching Sidebar -> Centered keeps the standalone Settings window open,
+    // keeps the main window on Clipboard/None, and clears transient UI state.
     commands::dispatch(
         &host,
         UiCommand::UpdateSetting(SettingPatch::WindowMode(WindowMode::Centered)),
@@ -534,26 +537,27 @@ fn window_mode_switch_syncs_settings_view_and_clears_transient_state() {
         let state = host.borrow();
         assert!(!state.is_sidebar());
         assert_eq!(state.presented_window_mode, WindowMode::Centered);
+        assert!(state.settings_win.is_open());
         assert_eq!(state.sidebar_view, SidebarView::Clipboard);
-        assert_eq!(state.overlay, ActiveOverlay::CenteredSettings);
+        assert_eq!(state.overlay, ActiveOverlay::None);
         assert!(state.hover_pt.is_none());
         assert_eq!(state.focused, FocusedField::None);
         assert!(!state.outside_armed);
     }
 
-    // Re-applying the same mode must be idempotent and keep CenteredSettings open.
+    // Re-applying the same mode must be idempotent and keep the standalone window open.
     commands::dispatch(
         &host,
         UiCommand::UpdateSetting(SettingPatch::WindowMode(WindowMode::Centered)),
     );
     {
         let state = host.borrow();
+        assert!(state.settings_win.is_open());
         assert_eq!(state.sidebar_view, SidebarView::Clipboard);
-        assert_eq!(state.overlay, ActiveOverlay::CenteredSettings);
+        assert_eq!(state.overlay, ActiveOverlay::None);
     }
 
-    // Switching Centered(CenteredSettings) -> Sidebar must move settings back
-    // into SidebarView::Settings and clear the centered overlay.
+    // Switching Centered -> Sidebar keeps the standalone Settings window open.
     commands::dispatch(
         &host,
         UiCommand::UpdateSetting(SettingPatch::WindowMode(WindowMode::Sidebar)),
@@ -562,8 +566,63 @@ fn window_mode_switch_syncs_settings_view_and_clears_transient_state() {
         let state = host.borrow();
         assert!(state.is_sidebar());
         assert_eq!(state.presented_window_mode, WindowMode::Sidebar);
-        assert_eq!(state.sidebar_view, SidebarView::Settings);
+        assert!(state.settings_win.is_open());
+        assert_eq!(state.sidebar_view, SidebarView::Clipboard);
         assert_eq!(state.overlay, ActiveOverlay::None);
+    }
+
+    commands::dispatch(&host, UiCommand::CloseSettings);
+    assert!(!host.borrow().settings_win.is_open());
+}
+
+#[test]
+fn settings_tab_is_remembered_across_close_reopen_and_resets_scroll() {
+    let _com = win::com::ComGuard::sta();
+    let mut state = build_state("settings_tab_memory");
+    state.config.self_test = true;
+    state.settings_scroll_y = 120.0;
+    let host = Rc::new(RefCell::new(state));
+
+    commands::dispatch(&host, UiCommand::OpenSettings);
+    assert!(host.borrow().settings_win.is_open());
+    assert_eq!(
+        host.borrow().settings_tab,
+        ui::contracts::SettingsTab::General
+    );
+
+    host.borrow_mut().settings_scroll_y = 85.0;
+    commands::dispatch(
+        &host,
+        UiCommand::SelectSettingsTab(ui::contracts::SettingsTab::Appearance),
+    );
+    {
+        let st = host.borrow();
+        assert_eq!(st.settings_tab, ui::contracts::SettingsTab::Appearance);
+        assert_eq!(st.settings_scroll_y, 0.0);
+    }
+
+    commands::dispatch(&host, UiCommand::CloseSettings);
+    assert!(!host.borrow().settings_win.is_open());
+    assert_eq!(host.borrow().sidebar_view, SidebarView::Clipboard);
+
+    commands::dispatch(&host, UiCommand::OpenSettings);
+    assert!(host.borrow().settings_win.is_open());
+    assert_eq!(
+        host.borrow().settings_tab,
+        ui::contracts::SettingsTab::Appearance
+    );
+
+    // Clicking the version badge switches to About inside the standalone Settings
+    // window without opening an ActiveOverlay::Update modal.
+    host.borrow_mut().settings_scroll_y = 42.0;
+    host.borrow_mut().update.check_in_flight = true;
+    commands::dispatch(&host, UiCommand::OpenUpdateOverlay);
+    {
+        let st = host.borrow();
+        assert!(st.settings_win.is_open());
+        assert_eq!(st.settings_tab, ui::contracts::SettingsTab::About);
+        assert_eq!(st.settings_scroll_y, 0.0);
+        assert_eq!(st.overlay, ActiveOverlay::None);
     }
 }
 
@@ -754,6 +813,157 @@ fn hide_tray_and_taskbar_switches_centered_ex_style() {
         assert_ne!(ex_style & WS_EX_TOOLWINDOW.0, 0);
     }
 
+    drop(host);
+}
+
+#[test]
+fn hide_tray_and_taskbar_keeps_settings_window_in_front_of_main() {
+    use windows::core::w;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, GetWindow, GetWindowLongPtrW, IsWindowVisible, GWL_EXSTYLE,
+        GW_HWNDNEXT, HMENU, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    };
+
+    struct DummyHwndGuard(HWND);
+    impl Drop for DummyHwndGuard {
+        fn drop(&mut self) {
+            if !self.0 .0.is_null() {
+                unsafe {
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
+    }
+
+    fn is_window_above(upper: HWND, lower: HWND) -> bool {
+        let mut cursor = upper;
+        for _ in 0..4096 {
+            let Ok(next) = (unsafe { GetWindow(cursor, GW_HWNDNEXT) }) else {
+                return false;
+            };
+            if next.0.is_null() {
+                return false;
+            }
+            if next == lower {
+                return true;
+            }
+            cursor = next;
+        }
+        false
+    }
+
+    let _com = win::com::ComGuard::sta();
+    let main_hwnd = unsafe {
+        let instance = GetModuleHandleW(None).expect("module");
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("STATIC"),
+            w!("ClipVertexZOrderMainTest"),
+            WS_POPUP,
+            -32000,
+            0,
+            240,
+            180,
+            HWND::default(),
+            HMENU::default(),
+            instance,
+            None,
+        )
+        .expect("CreateWindowExW")
+    };
+    let _hwnd_guard = DummyHwndGuard(main_hwnd);
+
+    let root = temp_root("hide_tray_zorder");
+    let config = HostRuntimeConfig::new(root.clone(), root);
+    let mut state = HostState::try_new(config, main_hwnd).expect("host state");
+    state.visible = true;
+    let host = Rc::new(RefCell::new(state));
+
+    commands::dispatch(
+        &host,
+        UiCommand::UpdateSetting(SettingPatch::WindowMode(WindowMode::Centered)),
+    );
+    commands::dispatch(&host, UiCommand::OpenSettings);
+
+    let settings_hwnd = host.borrow().settings_win.hwnd;
+    assert!(!settings_hwnd.0.is_null());
+    assert!(unsafe { IsWindowVisible(main_hwnd).as_bool() });
+    assert!(unsafe { IsWindowVisible(settings_hwnd).as_bool() });
+    assert!(
+        host.borrow().layered.is_some(),
+        "centered mode should have an active layered surface before toggling tray/taskbar"
+    );
+    assert!(
+        is_window_above(settings_hwnd, main_hwnd),
+        "settings window should initially be above main window"
+    );
+
+    commands::dispatch(
+        &host,
+        UiCommand::UpdateSetting(SettingPatch::HideTrayAndTaskbar(true)),
+    );
+    {
+        let ex_style = unsafe { GetWindowLongPtrW(main_hwnd, GWL_EXSTYLE) as u32 };
+        assert_eq!(ex_style & WS_EX_APPWINDOW.0, 0);
+        assert_ne!(ex_style & WS_EX_TOOLWINDOW.0, 0);
+        assert!(unsafe { IsWindowVisible(main_hwnd).as_bool() });
+        assert!(
+            host.borrow().layered.is_some(),
+            "hiding tray/taskbar must update in-place without tearing down layered surface"
+        );
+        assert!(
+            is_window_above(settings_hwnd, main_hwnd),
+            "settings window must remain above main window after hiding tray/taskbar"
+        );
+    }
+
+    commands::dispatch(
+        &host,
+        UiCommand::UpdateSetting(SettingPatch::HideTrayAndTaskbar(false)),
+    );
+    {
+        let ex_style = unsafe { GetWindowLongPtrW(main_hwnd, GWL_EXSTYLE) as u32 };
+        assert_ne!(ex_style & WS_EX_APPWINDOW.0, 0);
+        assert_eq!(ex_style & WS_EX_TOOLWINDOW.0, 0);
+        assert!(unsafe { IsWindowVisible(main_hwnd).as_bool() });
+        assert!(
+            host.borrow().layered.is_some(),
+            "restoring tray/taskbar must update in-place without tearing down layered surface"
+        );
+        assert!(
+            is_window_above(settings_hwnd, main_hwnd),
+            "settings window must remain above main window after restoring tray/taskbar"
+        );
+    }
+
+    commands::dispatch(
+        &host,
+        UiCommand::UpdateSetting(SettingPatch::WindowMode(WindowMode::Sidebar)),
+    );
+    {
+        let settings_ex = unsafe { GetWindowLongPtrW(settings_hwnd, GWL_EXSTYLE) as u32 };
+        assert_ne!(settings_ex & WS_EX_TOPMOST.0, 0);
+        assert!(
+            is_window_above(settings_hwnd, main_hwnd),
+            "settings window must sync topmost band and stay above sidebar main window"
+        );
+    }
+
+    commands::dispatch(
+        &host,
+        UiCommand::UpdateSetting(SettingPatch::WindowMode(WindowMode::Centered)),
+    );
+    {
+        let settings_ex = unsafe { GetWindowLongPtrW(settings_hwnd, GWL_EXSTYLE) as u32 };
+        assert_eq!(settings_ex & WS_EX_TOPMOST.0, 0);
+        assert!(
+            is_window_above(settings_hwnd, main_hwnd),
+            "settings window must sync non-topmost band and stay above centered main window"
+        );
+    }
+
+    commands::dispatch(&host, UiCommand::CloseSettings);
     drop(host);
 }
 
