@@ -11,8 +11,8 @@
 //! and live services, and printing it would be meaningless.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use domain::database::DatabaseService;
@@ -20,20 +20,22 @@ use domain::models::{AppSettings, CustomTagItem, DbStats, ThemeKind, WindowMode}
 use domain::settings::SettingsManager;
 use domain::theme::normalize_window_opacity;
 use win::tray::TrayIcon;
+use win::updater::{detect_install_kind, InstallKind, UpdateReleaseInfo};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget;
 use windows::Win32::UI::WindowsAndMessaging::HICON;
 
 use crate::contracts::{
     ActiveOverlay, CardViewItem, DraggingSlider, FocusedField, FrameLayoutOutput, LanView,
-    MediaView, RectF, SensitiveView, SidebarView, TextBufferView, UiRenderModel,
+    MediaView, RectF, SensitiveView, SidebarView, TextBufferView, UiRenderModel, UpdateUiPhase,
+    UpdateView,
 };
 use crate::gfx::{GfxContext, LayeredSurface, ThumbCache};
 use crate::host::clipboard_flow::ClipboardFlow;
 use crate::host::lan_flow::LanFlow;
 use crate::host::pin_window::PinWindowManager;
 use crate::host::preview_window::PreviewWindow;
-use crate::host::types::{HostRuntimeConfig, LanViewState, WorkerResponse};
+use crate::host::types::{HostRuntimeConfig, LanViewState, UpdateWorkerEvent, WorkerResponse};
 use crate::host::workers::WorkerPool;
 
 /// Debounce window for `settings.json` writes (audit R-11).
@@ -186,6 +188,108 @@ pub struct SlideAnim {
     pub hide_on_finish: bool,
 }
 
+/// UI-thread state for in-app update checking, resumable download, and installation.
+pub struct UpdateRuntimeState {
+    pub phase: UpdateUiPhase,
+    pub release: Option<UpdateReleaseInfo>,
+    pub install_kind: InstallKind,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub speed_bps: u64,
+    pub reconnect_attempt: u32,
+    pub reconnect_max: u32,
+    pub status_message: String,
+    pub can_resume: bool,
+    pub ready_path: Option<PathBuf>,
+    pub blink_on: bool,
+    pub cancel_flag: Option<Arc<AtomicBool>>,
+    pub events: Arc<Mutex<Vec<UpdateWorkerEvent>>>,
+    pub check_in_flight: bool,
+    pub download_in_flight: bool,
+}
+
+impl UpdateRuntimeState {
+    pub fn new(install_kind: InstallKind) -> Self {
+        Self {
+            phase: UpdateUiPhase::Idle,
+            release: None,
+            install_kind,
+            downloaded_bytes: 0,
+            total_bytes: None,
+            speed_bps: 0,
+            reconnect_attempt: 0,
+            reconnect_max: win::updater::DEFAULT_RETRY_DELAYS.len() as u32,
+            status_message: String::new(),
+            can_resume: false,
+            ready_path: None,
+            blink_on: true,
+            cancel_flag: None,
+            events: Arc::new(Mutex::new(Vec::new())),
+            check_in_flight: false,
+            download_in_flight: false,
+        }
+    }
+
+    pub fn has_available(&self) -> bool {
+        self.release.is_some()
+    }
+
+    pub fn install_kind_key(&self) -> &'static str {
+        let kind = self
+            .release
+            .as_ref()
+            .map(|r| r.install_kind)
+            .unwrap_or(self.install_kind);
+        match kind {
+            InstallKind::Installer => "UpdateInstallKindInstaller",
+            InstallKind::Portable => "UpdateInstallKindPortable",
+        }
+    }
+
+    pub fn push_event(events: &Mutex<Vec<UpdateWorkerEvent>>, event: UpdateWorkerEvent) {
+        let mut guard = match events.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.push(event);
+    }
+
+    pub fn drain_events(&self) -> Vec<UpdateWorkerEvent> {
+        let mut guard = match self.events.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        std::mem::take(&mut *guard)
+    }
+
+    pub fn view(&self) -> UpdateView<'_> {
+        let (version, notes, html_url) = match self.release.as_ref() {
+            Some(rel) => (
+                rel.version.as_str(),
+                rel.notes.as_str(),
+                rel.html_url.as_str(),
+            ),
+            None => ("", "", ""),
+        };
+        UpdateView {
+            phase: self.phase,
+            has_available: self.has_available(),
+            blink_on: self.blink_on,
+            version,
+            install_kind_key: self.install_kind_key(),
+            notes,
+            downloaded_bytes: self.downloaded_bytes,
+            total_bytes: self.total_bytes,
+            speed_bps: self.speed_bps,
+            reconnect_attempt: self.reconnect_attempt,
+            reconnect_max: self.reconnect_max,
+            status_message: &self.status_message,
+            can_resume: self.can_resume,
+            html_url,
+        }
+    }
+}
+
 /// Everything the UI thread owns.
 pub struct HostState {
     pub config: HostRuntimeConfig,
@@ -256,6 +360,7 @@ pub struct HostState {
     pub lan_token: String,
 
     pub ocr_backfill_progress: Option<(usize, usize)>,
+    pub update: UpdateRuntimeState,
 
     /// Layout produced by the frozen view layer for the last painted frame.
     pub layout: FrameLayoutOutput,
@@ -334,6 +439,10 @@ impl HostState {
         let mut clip_flow = ClipboardFlow::new();
         clip_flow.set_settings(settings_mgr.settings.clone());
         clip_flow.set_image_root(config.image_root.clone());
+        let install_kind = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(detect_install_kind))
+            .unwrap_or(InstallKind::Portable);
 
         let mut state = Self {
             config,
@@ -387,6 +496,7 @@ impl HostState {
             lan_port: 0,
             lan_token: String::new(),
             ocr_backfill_progress: None,
+            update: UpdateRuntimeState::new(install_kind),
             layout: FrameLayoutOutput::default(),
             pool: WorkerPool::with_database(hwnd, db),
             clip_flow,
@@ -854,6 +964,14 @@ impl HostState {
             }
             WorkerResponse::ThumbnailReady { .. } => true,
             WorkerResponse::GcFinished { .. } => false,
+            WorkerResponse::ExpiredPruned { removed } => {
+                if removed > 0 {
+                    self.reload_all();
+                    true
+                } else {
+                    false
+                }
+            }
             WorkerResponse::HardwareSynced {
                 brightness,
                 volume,
@@ -974,6 +1092,7 @@ impl HostState {
             toast: self.toast.as_deref(),
             lan,
             ocr_backfill_progress: self.ocr_backfill_progress,
+            update: self.update.view(),
             caret_anchor_dip,
         }
     }
@@ -1051,6 +1170,7 @@ pub fn card_to_clipboard_item(card: &CardViewItem) -> domain::models::ClipboardI
         source_icon: String::new(),
         created_at: card.created_at.clone(),
         is_pinned: card.is_pinned,
+        is_favorite: card.is_favorite,
         char_count: card.char_count,
         sha256: card.sha256.clone(),
         custom_tag: card.custom_tag.clone(),
@@ -1086,6 +1206,7 @@ pub fn card_view_item(item: &domain::models::ClipboardItem) -> CardViewItem {
         source_app: item.source_app.clone(),
         created_at: item.created_at.clone(),
         is_pinned: item.is_pinned,
+        is_favorite: item.is_favorite,
         char_count: item.char_count,
         custom_tag: item.custom_tag.clone(),
         ocr_text: item.ocr_text.clone(),

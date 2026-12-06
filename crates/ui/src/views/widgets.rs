@@ -158,6 +158,18 @@ pub fn draw_icon_btn(
     st.push_hit(rect, action, true);
 }
 
+pub fn draw_update_blink_dot(c: &Canvas<'_>, cx: f32, cy: f32, blink_on: bool) {
+    let fill = if blink_on {
+        Rgba::new(0xEF, 0x44, 0x44, 255)
+    } else {
+        Rgba::new(0xEF, 0x44, 0x44, 95)
+    };
+    c.fill_circle(cx, cy, 3.2, fill);
+    if blink_on {
+        c.stroke_circle(cx, cy, 4.4, 1.0, Rgba::new(0xEF, 0x44, 0x44, 110));
+    }
+}
+
 pub fn draw_pill_btn(
     c: &Canvas<'_>,
     st: &mut ViewCtx<'_, '_>,
@@ -623,12 +635,13 @@ pub fn draw_card(
         } else {
             0
         };
+    let heart_btn_w = 21.0;
     let right_limit_x = if is_hovered {
-        rect.x + rect.w - 8.0 - (hover_btn_count as f32) * 23.0 - 4.0
+        rect.x + rect.w - 8.0 - heart_btn_w - 2.0 - (hover_btn_count as f32) * 23.0 - 4.0
     } else if !item.full_source_icon_path.is_empty() && idx >= 9 {
-        rect.x + rect.w - 64.0
+        rect.x + rect.w - 64.0 - heart_btn_w - 4.0
     } else {
-        rect.x + rect.w - 86.0
+        rect.x + rect.w - 86.0 - heart_btn_w - 4.0
     };
 
     // Multi-select numbered badge or checkbox
@@ -755,9 +768,51 @@ pub fn draw_card(
         }
     }
 
-    // Right side of top row: either hover action bar or quiet timestamp + [1..9] shortcut badge
+    // Right side of top row: permanent favorite heart on far right + hover bar or timestamp + [1..9]
+    let heart_r = RectF::new(
+        rect.x + rect.w - 8.0 - heart_btn_w,
+        top_y - 2.0,
+        heart_btn_w,
+        heart_btn_w,
+    );
+    let heart_h = hover_pt
+        .map(|(x, y)| heart_r.contains(x, y))
+        .unwrap_or(false);
+    if item.is_favorite {
+        c.fill_rounded(
+            heart_r,
+            6.0,
+            Rgba::new(0xF4, 0x3F, 0x5E, if heart_h { 44 } else { 24 }),
+        );
+    } else if heart_h {
+        c.fill_rounded(heart_r, 6.0, th.card_hover);
+    }
+    let heart_col = if item.is_favorite {
+        Rgba::new(0xF4, 0x3F, 0x5E, 255)
+    } else if heart_h {
+        Rgba::new(0xF4, 0x3F, 0x5E, 215)
+    } else {
+        th.text_secondary.with_alpha_override(125)
+    };
+    draw_icon(
+        c,
+        if item.is_favorite {
+            IconKind::HeartFilled
+        } else {
+            IconKind::Heart
+        },
+        RectF::new(
+            heart_r.x + (heart_r.w - 13.0) * 0.5,
+            heart_r.y + (heart_r.h - 13.0) * 0.5,
+            13.0,
+            13.0,
+        ),
+        heart_col,
+    );
+    st.push_hit(heart_r, UiCommand::CardToggleFavorite(item.id), true);
+
     if is_hovered {
-        let mut bx = rect.x + rect.w - 8.0;
+        let mut bx = heart_r.x - 2.0;
         let btn_s = 21.0;
         let by = top_y - 2.0;
 
@@ -852,7 +907,7 @@ pub fn draw_card(
             );
         }
     } else {
-        let mut rx = rect.x + rect.w - 10.0;
+        let mut rx = heart_r.x - 4.0;
         if idx < 9 {
             let bw = 16.0;
             let br = RectF::new(rx - bw, top_y + 1.0, bw, 16.0);
@@ -1403,7 +1458,7 @@ mod tests {
     use super::*;
     use crate::contracts::{
         ActiveOverlay, FrameLayoutOutput, MediaView, SensitiveView, SidebarView, TextBufferView,
-        UiRenderModel,
+        UiRenderModel, UpdateView,
     };
     use crate::gfx::GfxContext;
 
@@ -1440,6 +1495,7 @@ mod tests {
             source_app: "Very Long Application Window Title That Must Truncate".to_string(),
             created_at: "2026-01-01T00:00:00Z".to_string(),
             is_pinned: true,
+            is_favorite: false,
             char_count: 39,
             custom_tag: "非常长的自定义标签名称测试".to_string(),
             ocr_text: String::new(),
@@ -1502,6 +1558,7 @@ mod tests {
             toast: None,
             lan: None,
             ocr_backfill_progress: None,
+            update: UpdateView::default(),
             caret_anchor_dip: (0.0, 0.0),
         };
 

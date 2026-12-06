@@ -178,6 +178,7 @@ impl OcrStatus {
 pub enum CategoryFilter {
     #[default]
     All,
+    Favorite,
     Pinned,
     Text,
     Code,
@@ -187,8 +188,8 @@ pub enum CategoryFilter {
 }
 
 impl CategoryFilter {
-    /// Parses the legacy `active_category` string (`"all"` / `"pinned"` /
-    /// `"text"` / `"code"` / `"image"` / `"file"` / `"tag:<name>"` / `"<tag>"`).
+    /// Parses the legacy `active_category` string (`"all"` / `"favorite"` /
+    /// `"pinned"` / `"text"` / `"code"` / `"image"` / `"file"` / `"tag:<name>"` / `"<tag>"`).
     pub fn from_legacy(raw: &str) -> Self {
         let trimmed = raw.trim();
         if trimmed
@@ -199,6 +200,7 @@ impl CategoryFilter {
         }
         match trimmed.to_ascii_lowercase().as_str() {
             "" | "all" => CategoryFilter::All,
+            "favorite" | "favorites" => CategoryFilter::Favorite,
             "pinned" => CategoryFilter::Pinned,
             "text" => CategoryFilter::Text,
             "code" => CategoryFilter::Code,
@@ -207,6 +209,14 @@ impl CategoryFilter {
             _ => CategoryFilter::Custom(trimmed.to_string()),
         }
     }
+}
+
+fn default_history_retention_days() -> i32 {
+    180
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -261,6 +271,14 @@ pub struct AppSettings {
     pub scratchpad_content: String,
     #[serde(default)]
     pub lan_peer_pin: String,
+    #[serde(default)]
+    pub hide_tray_and_taskbar: bool,
+    #[serde(default = "default_history_retention_days")]
+    pub history_retention_days: i32,
+    #[serde(default = "default_true")]
+    pub auto_check_update: bool,
+    #[serde(default)]
+    pub last_update_check_ts: i64,
 
     pub custom_actions: Vec<CustomActionItem>,
 }
@@ -305,6 +323,10 @@ impl Default for AppSettings {
             enable_sound_effects: false,
             scratchpad_content: String::new(),
             lan_peer_pin: String::new(),
+            hide_tray_and_taskbar: false,
+            history_retention_days: default_history_retention_days(),
+            auto_check_update: true,
+            last_update_check_ts: 0,
             custom_actions: vec![
                 CustomActionItem {
                     id: "screenclip".to_string(),
@@ -371,6 +393,8 @@ pub struct ClipboardItem {
     pub source_icon: String,
     pub created_at: String,
     pub is_pinned: bool,
+    #[serde(default)]
+    pub is_favorite: bool,
     pub char_count: i64,
     pub sha256: String,
     pub custom_tag: String,
@@ -397,6 +421,7 @@ impl Default for ClipboardItem {
             source_icon: String::new(),
             created_at: now_iso_string(),
             is_pinned: false,
+            is_favorite: false,
             char_count: 0,
             sha256: String::new(),
             custom_tag: String::new(),
@@ -663,5 +688,52 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn category_filter_from_legacy_maps_favorite_variants() {
+        assert_eq!(
+            CategoryFilter::from_legacy("favorite"),
+            CategoryFilter::Favorite
+        );
+        assert_eq!(
+            CategoryFilter::from_legacy("Favorites"),
+            CategoryFilter::Favorite
+        );
+        assert_eq!(
+            CategoryFilter::from_legacy("  FAVORITE "),
+            CategoryFilter::Favorite
+        );
+    }
+
+    #[test]
+    fn v02_settings_and_item_defaults_and_legacy_deserialization() {
+        let item = ClipboardItem::default();
+        assert!(!item.is_favorite);
+
+        let def = AppSettings::default();
+        assert!(!def.hide_tray_and_taskbar);
+        assert_eq!(def.history_retention_days, 180);
+        assert!(def.auto_check_update);
+        assert_eq!(def.last_update_check_ts, 0);
+
+        let legacy_json = r#"{"ThemeMode": "Dark", "MaxHistoryCount": 500}"#;
+        let parsed: AppSettings = serde_json::from_str(legacy_json).expect("deserialize legacy");
+        assert!(!parsed.hide_tray_and_taskbar);
+        assert_eq!(parsed.history_retention_days, 180);
+        assert!(parsed.auto_check_update);
+        assert_eq!(parsed.last_update_check_ts, 0);
+
+        let custom_json = r#"{
+            "HideTrayAndTaskbar": true,
+            "HistoryRetentionDays": 90,
+            "AutoCheckUpdate": false,
+            "LastUpdateCheckTs": 1735689600
+        }"#;
+        let custom: AppSettings = serde_json::from_str(custom_json).expect("deserialize custom");
+        assert!(custom.hide_tray_and_taskbar);
+        assert_eq!(custom.history_retention_days, 90);
+        assert!(!custom.auto_check_update);
+        assert_eq!(custom.last_update_check_ts, 1_735_689_600);
     }
 }

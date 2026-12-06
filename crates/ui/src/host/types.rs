@@ -31,6 +31,8 @@ pub const WM_APP_ANIM_TICK: u32 = 0x8000 + 16;
 pub const WM_APP_WORKER_EVENT: u32 = 0x8000 + 17;
 /// Posted by the tray icon callbacks.
 pub const WM_APP_TRAY_EVENT: u32 = 0x8000 + 18;
+/// Posted by background update check/download threads.
+pub const WM_APP_UPDATE_EVENT: u32 = 0x8000 + 19;
 
 pub const TIMER_EDGE_POLL: usize = 1;
 pub const TIMER_MEM_REFRESH: usize = 2;
@@ -38,6 +40,13 @@ pub const TIMER_HW_SYNC: usize = 3;
 pub const TIMER_IDLE_TRIM: usize = 5;
 pub const TIMER_CLICK_OUTSIDE: usize = 6;
 pub const TIMER_HOVER_PREVIEW: usize = 7;
+pub const TIMER_EXPIRY_CLEANUP: usize = 10;
+pub const TIMER_AUTO_UPDATE_CHECK: usize = 11;
+pub const TIMER_UPDATE_BLINK: usize = 12;
+
+pub const EXPIRY_CLEANUP_DELAY_MS: u32 = 30 * 60 * 1000;
+pub const AUTO_UPDATE_CHECK_DELAY_MS: u32 = 15 * 1000;
+pub const UPDATE_BLINK_INTERVAL_MS: u32 = 650;
 
 pub const SIDEBAR_DIP_W: f32 = 360.0;
 pub const CENTERED_DIP_W: f32 = 860.0;
@@ -125,6 +134,9 @@ pub enum WorkerRequest {
         max_edge_px: u32,
     },
     GcOrphans,
+    PruneExpired {
+        retention_days: i32,
+    },
     HardwarePoll,
     SetHardware {
         brightness: Option<i32>,
@@ -160,6 +172,9 @@ pub enum WorkerResponse {
         rgba: Vec<u8>,
     },
     GcFinished {
+        removed: usize,
+    },
+    ExpiredPruned {
         removed: usize,
     },
     HardwareSynced {
@@ -268,6 +283,7 @@ pub enum CardMenuChoice {
     ToggleMask,
     ToggleQueue,
     TogglePin,
+    ToggleFavorite,
     AssignTag(String),
     ClearTag,
     CreateNewTag,
@@ -334,6 +350,17 @@ pub fn default_settings_seed(mgr: &SettingsManager) -> HostSettingsSeed {
         theme: s.theme_mode,
         backdrop: s.backdrop_material,
     }
+}
+
+/// Events emitted from background update check/download threads to the UI thread.
+#[derive(Debug, Clone)]
+pub enum UpdateWorkerEvent {
+    CheckFinished {
+        manual: bool,
+        result: Result<Option<win::updater::UpdateReleaseInfo>, win::updater::UpdateError>,
+    },
+    DownloadEvent(win::updater::DownloadEvent),
+    DownloadFinished(Result<PathBuf, win::updater::UpdateError>),
 }
 
 /// Marker for dialogs that own a template prompt list.

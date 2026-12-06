@@ -386,3 +386,36 @@ fn migrates_legacy_root_data_into_portable_data_subdir() {
         .iter()
         .any(|i| i.content == "legacy root clipboard item"));
 }
+
+#[test]
+fn v02_settings_fields_default_for_legacy_and_persist_across_reload() {
+    let dir = TempDir::new("v02_settings");
+    let data = data_dir(&dir);
+
+    // 1. Legacy settings without v0.2 fields must receive proper defaults.
+    write_settings(&data, r#"{"ThemeMode":"Dark","MaxHistoryCount":500}"#);
+    let mut mgr = SettingsManager::load_with_root(dir.to_path_buf());
+    assert!(!mgr.settings.hide_tray_and_taskbar);
+    assert_eq!(mgr.settings.history_retention_days, 180);
+    assert!(mgr.settings.auto_check_update);
+    assert_eq!(mgr.settings.last_update_check_ts, 0);
+
+    // 2. Mutating and saving persists all v0.2 fields.
+    mgr.settings.hide_tray_and_taskbar = true;
+    mgr.settings.history_retention_days = 30;
+    mgr.settings.auto_check_update = false;
+    mgr.settings.last_update_check_ts = 1_765_000_000;
+    mgr.save().expect("save v0.2 settings");
+
+    let saved = fs::read_to_string(data.join("settings.json")).expect("read saved");
+    assert!(saved.contains("\"HideTrayAndTaskbar\": true"));
+    assert!(saved.contains("\"HistoryRetentionDays\": 30"));
+    assert!(saved.contains("\"AutoCheckUpdate\": false"));
+    assert!(saved.contains("\"LastUpdateCheckTs\": 1765000000"));
+
+    let reloaded = SettingsManager::load_with_root(dir.to_path_buf());
+    assert!(reloaded.settings.hide_tray_and_taskbar);
+    assert_eq!(reloaded.settings.history_retention_days, 30);
+    assert!(!reloaded.settings.auto_check_update);
+    assert_eq!(reloaded.settings.last_update_check_ts, 1_765_000_000);
+}

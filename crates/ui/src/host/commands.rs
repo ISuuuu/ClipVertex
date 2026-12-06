@@ -43,7 +43,7 @@ use crate::host::context_menu::{
 };
 use crate::host::state::{card_to_clipboard_item, HostState};
 use crate::host::template_dialog::show_template_dialog;
-use crate::host::types::{CardMenuChoice, LanFlowConfig};
+use crate::host::types::{CardMenuChoice, LanFlowConfig, WorkerRequest};
 
 /// Marks the state as "inside a modal loop" for as long as it lives.
 ///
@@ -282,7 +282,10 @@ fn minimize_window(host: &Rc<RefCell<HostState>>) {
         let Ok(mut guard) = host.try_borrow_mut() else {
             return;
         };
-        if guard.is_sidebar() || guard.hwnd.0.is_null() {
+        if guard.is_sidebar()
+            || guard.settings_mgr.settings.hide_tray_and_taskbar
+            || guard.hwnd.0.is_null()
+        {
             guard.hide_window();
             return;
         }
@@ -898,6 +901,11 @@ fn simple_dispatch(state: &mut HostState, command: UiCommand) {
             state.reload_all();
             state.invalidate();
         }
+        UiCommand::CardToggleFavorite(id) => {
+            let _ = state.db.toggle_favorite(id);
+            state.reload_all();
+            state.invalidate();
+        }
         UiCommand::CardAssignTagMenu(_) | UiCommand::CardContextMenu(_) => {}
         UiCommand::CardDelete(id) => {
             let _ = state.db.delete_item(id);
@@ -1010,6 +1018,36 @@ fn simple_dispatch(state: &mut HostState, command: UiCommand) {
         | UiCommand::ExportBackup
         | UiCommand::ClearHistoryConfirm => {}
         UiCommand::ExitApp => post_close(state),
+        UiCommand::OpenUpdateOverlay => {
+            if state.update.release.is_none()
+                && !state.update.check_in_flight
+                && !state.update.download_in_flight
+                && state.update.ready_path.is_none()
+            {
+                state.start_update_check(true);
+            } else {
+                state.overlay = ActiveOverlay::Update;
+                state.invalidate();
+            }
+        }
+        UiCommand::CheckForUpdates => state.start_update_check(true),
+        UiCommand::StartUpdateDownload => state.start_update_download(),
+        UiCommand::CancelUpdateDownload => state.cancel_update_download(),
+        UiCommand::InstallUpdateAndRestart => state.install_downloaded_update(),
+        UiCommand::OpenUpdateInBrowser => {
+            let fallback = format!(
+                "https://github.com/{}/releases/latest",
+                win::updater::GITHUB_REPO
+            );
+            let url = state
+                .update
+                .release
+                .as_ref()
+                .map(|r| r.html_url.as_str())
+                .filter(|u| !u.trim().is_empty())
+                .unwrap_or(&fallback);
+            win::sys_ctrl::open_external_http_url(url);
+        }
         UiCommand::StartBackfillOcr => {
             if state.ocr_backfill_progress.is_some() {
                 state.pool.cancel_backfill();
@@ -1296,6 +1334,10 @@ fn apply_card_choice(state: &mut HostState, id: i64, choice: CardMenuChoice) {
             let _ = state.db.toggle_pin(id);
             state.reload_all();
         }
+        CardMenuChoice::ToggleFavorite => {
+            let _ = state.db.toggle_favorite(id);
+            state.reload_all();
+        }
         CardMenuChoice::AssignTag(tag) => {
             let _ = state.db.set_item_custom_tag(id, &tag);
             state.reload_all();
@@ -1479,6 +1521,31 @@ fn apply_setting_patch(state: &mut HostState, patch: SettingPatch) {
                 Ok(false) => {}
                 Err(err) => state.set_toast(err.to_string()),
             }
+        }
+        SettingPatch::HideTrayAndTaskbar(value) => {
+            if state.settings_mgr.settings.hide_tray_and_taskbar != value {
+                state.settings_mgr.settings.hide_tray_and_taskbar = value;
+                state.sync_tray_visibility();
+                state.apply_taskbar_visibility_change();
+            }
+        }
+        SettingPatch::HistoryRetentionDays(days) => {
+            let prev = state.settings_mgr.settings.history_retention_days;
+            let normalized = match days {
+                30 | 90 | 180 => days,
+                d if d <= 0 => 0,
+                other => other.clamp(1, 3650),
+            };
+            state.settings_mgr.settings.history_retention_days = normalized;
+            let shortened = normalized > 0 && (prev <= 0 || normalized < prev);
+            if shortened {
+                let _ = state.pool.submit(WorkerRequest::PruneExpired {
+                    retention_days: normalized,
+                });
+            }
+        }
+        SettingPatch::AutoCheckUpdate(value) => {
+            state.settings_mgr.settings.auto_check_update = value;
         }
         SettingPatch::Hotkey { modifiers, key } => {
             state.settings_mgr.settings.hotkey_modifiers = modifiers;

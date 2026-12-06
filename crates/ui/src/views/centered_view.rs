@@ -7,8 +7,8 @@ use crate::views::icons::IconKind;
 use crate::views::sidebar_view::{draw_active_overlay, draw_category_pills, draw_settings_content};
 use crate::views::widgets::{
     draw_card, draw_external_batch_bar, draw_icon_btn, draw_multi_select_bar, draw_pill_btn,
-    draw_scrollbar, draw_search_input, draw_text_input, draw_toast, draw_window_chrome,
-    multi_select_bar_height, ThemeRuntime,
+    draw_scrollbar, draw_search_input, draw_text_input, draw_toast, draw_update_blink_dot,
+    draw_window_chrome, multi_select_bar_height, ThemeRuntime,
 };
 use crate::views::ViewCtx;
 
@@ -198,6 +198,14 @@ fn render_centered_inner(
         hover_pt.map(|(x, y)| set_r.contains(x, y)).unwrap_or(false),
         UiCommand::OpenSettings,
     );
+    if st.update.has_available {
+        draw_update_blink_dot(
+            c,
+            set_r.x + set_r.w - 3.5,
+            set_r.y + 3.5,
+            st.update.blink_on,
+        );
+    }
     draw_icon_btn(
         c,
         st,
@@ -540,6 +548,33 @@ fn render_centered_inner(
             TextAlign::Left,
             true,
         );
+        let ver_badge = format!("v{}", domain::APP_VERSION);
+        let ver_r = RectF::new(dr.x + dw - 144.0, dr.y + 8.0, 70.0, 26.0);
+        let ver_hov = hover_pt.map(|(x, y)| ver_r.contains(x, y)).unwrap_or(false);
+        if ver_hov {
+            c.fill_rounded(ver_r, 6.0, th.card_hover);
+        }
+        c.draw_text(
+            &ver_badge,
+            RectF::new(ver_r.x, ver_r.y, ver_r.w - 12.0, ver_r.h),
+            FontRole::Mono10,
+            if ver_hov {
+                th.accent
+            } else {
+                th.text_secondary
+            },
+            TextAlign::Right,
+            true,
+        );
+        if st.update.has_available {
+            draw_update_blink_dot(
+                c,
+                ver_r.x + ver_r.w - 5.0,
+                ver_r.y + ver_r.h * 0.5,
+                st.update.blink_on,
+            );
+        }
+        st.push_hit(ver_r, UiCommand::OpenUpdateOverlay, true);
         let done_r = RectF::new(dr.x + dw - 66.0, dr.y + 8.0, 54.0, 26.0);
         draw_pill_btn(
             c,
@@ -580,7 +615,7 @@ fn render_centered_inner(
 mod tests {
     use super::*;
     use crate::contracts::{
-        FrameLayoutOutput, MediaView, SidebarView, TextBufferView, UiRenderModel,
+        FrameLayoutOutput, MediaView, SidebarView, TextBufferView, UiRenderModel, UpdateView,
     };
     use crate::gfx::GfxContext;
     use domain::models::{AppSettings, DbStats, ItemType, OcrStatus};
@@ -595,6 +630,7 @@ mod tests {
                 source_app: "Test".to_string(),
                 created_at: "2026-01-01T00:00:00".to_string(),
                 is_pinned: false,
+                is_favorite: false,
                 char_count: 6,
                 custom_tag: String::new(),
                 ocr_text: String::new(),
@@ -665,6 +701,7 @@ mod tests {
             toast: None,
             lan: None,
             ocr_backfill_progress: None,
+            update: UpdateView::default(),
             caret_anchor_dip: (0.0, 0.0),
         };
         let gfx = GfxContext::new().expect("gfx");

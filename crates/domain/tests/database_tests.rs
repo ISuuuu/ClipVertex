@@ -445,3 +445,290 @@ fn source_icon_paths_are_sandboxed_and_ignored_by_image_gc() {
         "image GC must never touch app-icons"
     );
 }
+
+#[test]
+fn migrates_legacy_db_without_is_favorite_column() {
+    let dir = TempDir::new("migrate_fav");
+    {
+        let conn = rusqlite::Connection::open(dir.join("clipboard.db")).expect("open legacy");
+        conn.execute_batch(
+            "CREATE TABLE ClipboardItems (
+                 Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 ItemType TEXT NOT NULL,
+                 Content TEXT NOT NULL,
+                 Summary TEXT NOT NULL,
+                 SourceApp TEXT,
+                 SourceProcess TEXT,
+                 CreatedAt TEXT NOT NULL,
+                 IsPinned INTEGER DEFAULT 0,
+                 CharCount INTEGER DEFAULT 0,
+                 Sha256 TEXT,
+                 CustomTag TEXT DEFAULT '',
+                 OcrText TEXT DEFAULT '',
+                 OcrStatus TEXT DEFAULT 'Pending',
+                 SourceIcon TEXT DEFAULT ''
+             );
+             INSERT INTO ClipboardItems
+                 (ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256)
+             VALUES ('Text', 'before fav migration', 'before', 'App', 'app.exe', '2024-05-01T10:00:00Z', 0, 20, 'h1');",
+        )
+        .expect("seed legacy schema");
+    }
+
+    let db = DatabaseService::open(&dir).expect("open migrated db");
+    let items = db.get_recent_items("", "all", 10).expect("query all");
+    assert_eq!(items.len(), 1);
+    assert!(!items[0].is_favorite);
+
+    {
+        let conn = rusqlite::Connection::open(dir.join("clipboard.db")).expect("inspect sqlite");
+        let mut cols_stmt = conn
+            .prepare("PRAGMA table_info(ClipboardItems)")
+            .expect("pragma table_info");
+        let cols: Vec<String> = cols_stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .expect("query cols")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect cols");
+        assert!(cols.iter().any(|c| c.eq_ignore_ascii_case("IsFavorite")));
+
+        let mut idx_stmt = conn
+            .prepare("PRAGMA index_list(ClipboardItems)")
+            .expect("pragma index_list");
+        let idxs: Vec<String> = idx_stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .expect("query idxs")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect idxs");
+        assert!(idxs
+            .iter()
+            .any(|i| i.eq_ignore_ascii_case("idx_items_favorite")));
+    }
+
+    let id = items[0].id;
+    db.toggle_favorite(id).expect("toggle favorite on");
+    let favs = db
+        .get_items("", &CategoryFilter::Favorite, 10)
+        .expect("query favs");
+    assert_eq!(favs.len(), 1);
+    assert_eq!(favs[0].id, id);
+    assert!(favs[0].is_favorite);
+}
+
+#[test]
+fn toggle_favorite_and_favorite_filter_preserve_pin_order() {
+    let dir = TempDir::new("fav_filter");
+    let db = DatabaseService::open(&dir).expect("open db");
+    db.clear_all().expect("clear seed");
+
+    let mut fav_unpinned = text_item("fav newer unpinned", "fav1");
+    fav_unpinned.created_at = "2026-01-02T12:00:00Z".to_string();
+    db.insert_item(&mut fav_unpinned).expect("insert 1");
+
+    let mut fav_pinned = text_item("fav older pinned", "fav2");
+    fav_pinned.is_pinned = true;
+    fav_pinned.created_at = "2026-01-01T12:00:00Z".to_string();
+    db.insert_item(&mut fav_pinned).expect("insert 2");
+
+    let mut ordinary = text_item("not favorite", "ord");
+    ordinary.created_at = "2026-01-03T12:00:00Z".to_string();
+    db.insert_item(&mut ordinary).expect("insert 3");
+
+    db.toggle_favorite(fav_unpinned.id).expect("fav 1");
+    db.toggle_favorite(fav_pinned.id).expect("fav 2");
+
+    let favs = db
+        .get_items("", &CategoryFilter::Favorite, 20)
+        .expect("query favorite");
+    assert_eq!(favs.len(), 2);
+    assert_eq!(
+        favs[0].id, fav_pinned.id,
+        "pinned favorite must sort before unpinned favorite"
+    );
+    assert_eq!(favs[1].id, fav_unpinned.id);
+
+    let legacy_favs = db
+        .get_recent_items("", "Favorites", 20)
+        .expect("legacy favorite");
+    assert_eq!(legacy_favs.len(), 2);
+
+    db.toggle_favorite(fav_unpinned.id).expect("unfav 1");
+    let after = db
+        .get_items("", &CategoryFilter::Favorite, 20)
+        .expect("query after unfav");
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].id, fav_pinned.id);
+}
+
+#[test]
+fn clear_all_and_prune_old_items_protect_pinned_favorite_and_tagged() {
+    let dir = TempDir::new("protect_all");
+    let db = DatabaseService::open(&dir).expect("open db");
+    db.clear_all().expect("clear seed");
+    db.add_custom_tag("保护", "").expect("add tag");
+
+    let mut pinned = text_item("pinned", "pinned");
+    pinned.is_pinned = true;
+    pinned.created_at = "2026-01-01T00:00:00Z".to_string();
+    db.insert_item(&mut pinned).expect("insert pinned");
+
+    let mut favorite = text_item("favorite", "favorite");
+    favorite.is_favorite = true;
+    favorite.created_at = "2026-01-01T00:00:00Z".to_string();
+    db.insert_item(&mut favorite).expect("insert favorite");
+
+    let mut tagged = text_item("tagged", "tagged");
+    tagged.custom_tag = "保护".to_string();
+    tagged.created_at = "2026-01-01T00:00:00Z".to_string();
+    db.insert_item(&mut tagged).expect("insert tagged");
+
+    let mut ord_old = text_item("ord_old", "ord_old");
+    ord_old.created_at = "2026-01-02T00:00:00Z".to_string();
+    db.insert_item(&mut ord_old).expect("insert ord_old");
+
+    let mut ord_new = text_item("ord_new", "ord_new");
+    ord_new.created_at = "2026-01-03T00:00:00Z".to_string();
+    db.insert_item(&mut ord_new).expect("insert ord_new");
+
+    let pruned = db.prune_old_items(1).expect("prune_old_items");
+    assert_eq!(pruned, 1, "only ord_old should be pruned");
+
+    let after_prune = db.get_items("", &CategoryFilter::All, 50).expect("query");
+    let ids_after_prune: Vec<i64> = after_prune.iter().map(|i| i.id).collect();
+    assert!(ids_after_prune.contains(&pinned.id));
+    assert!(ids_after_prune.contains(&favorite.id));
+    assert!(ids_after_prune.contains(&tagged.id));
+    assert!(ids_after_prune.contains(&ord_new.id));
+    assert!(!ids_after_prune.contains(&ord_old.id));
+
+    db.clear_all().expect("clear_all");
+    let after_clear = db.get_items("", &CategoryFilter::All, 50).expect("query");
+    let ids_after_clear: Vec<i64> = after_clear.iter().map(|i| i.id).collect();
+    assert_eq!(after_clear.len(), 3);
+    assert!(ids_after_clear.contains(&pinned.id));
+    assert!(ids_after_clear.contains(&favorite.id));
+    assert!(ids_after_clear.contains(&tagged.id));
+}
+
+#[test]
+fn prune_expired_items_handles_mixed_formats_protects_items_and_respects_zero() {
+    use chrono::{Duration, Local};
+
+    let dir = TempDir::new("prune_expired");
+    let db = DatabaseService::open(&dir).expect("open db");
+    db.clear_all().expect("clear seed");
+    db.add_custom_tag("保留", "").expect("add tag");
+
+    let now = Local::now();
+    let old_rfc3339 = (now - Duration::days(200)).to_rfc3339();
+    let old_naive_space = (now - Duration::days(200))
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+    let old_naive_t = (now - Duration::days(181))
+        .format("%Y-%m-%dT%H:%M:%S")
+        .to_string();
+    let fresh_rfc3339 = (now - Duration::days(10)).to_rfc3339();
+    let fresh_naive = (now - Duration::days(179))
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+
+    let mut exp_rfc = text_item("expired rfc3339", "exp1");
+    exp_rfc.created_at = old_rfc3339.clone();
+    db.insert_item(&mut exp_rfc).expect("insert exp_rfc");
+
+    let mut exp_space = text_item("expired naive space", "exp2");
+    exp_space.created_at = old_naive_space.clone();
+    db.insert_item(&mut exp_space).expect("insert exp_space");
+
+    let mut exp_t = text_item("expired naive T", "exp3");
+    exp_t.created_at = old_naive_t.clone();
+    db.insert_item(&mut exp_t).expect("insert exp_t");
+
+    let mut fresh_1 = text_item("fresh rfc3339", "fresh1");
+    fresh_1.created_at = fresh_rfc3339;
+    db.insert_item(&mut fresh_1).expect("insert fresh_1");
+
+    let mut fresh_2 = text_item("fresh naive", "fresh2");
+    fresh_2.created_at = fresh_naive;
+    db.insert_item(&mut fresh_2).expect("insert fresh_2");
+
+    let mut malformed = text_item("malformed date", "bad");
+    malformed.created_at = "not-a-valid-date".to_string();
+    db.insert_item(&mut malformed).expect("insert malformed");
+
+    let mut prot_pinned = text_item("old pinned", "p");
+    prot_pinned.is_pinned = true;
+    prot_pinned.created_at = old_rfc3339;
+    db.insert_item(&mut prot_pinned).expect("insert pinned");
+
+    let mut prot_fav = text_item("old favorite", "f");
+    prot_fav.is_favorite = true;
+    prot_fav.created_at = old_naive_space;
+    db.insert_item(&mut prot_fav).expect("insert fav");
+
+    let mut prot_tag = text_item("old tagged", "t");
+    prot_tag.custom_tag = "保留".to_string();
+    prot_tag.created_at = old_naive_t;
+    db.insert_item(&mut prot_tag).expect("insert tag");
+
+    assert_eq!(
+        db.prune_expired_items(0).expect("0 days"),
+        0,
+        "0 means never expire"
+    );
+    assert_eq!(
+        db.prune_expired_items(-30).expect("negative days"),
+        0,
+        "negative means never expire"
+    );
+    assert_eq!(
+        db.get_items("", &CategoryFilter::All, 50)
+            .expect("all before")
+            .len(),
+        9
+    );
+
+    let removed = db.prune_expired_items(180).expect("prune 180d");
+    assert_eq!(removed, 3, "only the 3 expired ordinary items are removed");
+
+    let remaining = db
+        .get_items("", &CategoryFilter::All, 50)
+        .expect("all after");
+    let remaining_ids: Vec<i64> = remaining.iter().map(|i| i.id).collect();
+    assert_eq!(remaining.len(), 6);
+    assert!(!remaining_ids.contains(&exp_rfc.id));
+    assert!(!remaining_ids.contains(&exp_space.id));
+    assert!(!remaining_ids.contains(&exp_t.id));
+    assert!(remaining_ids.contains(&fresh_1.id));
+    assert!(remaining_ids.contains(&fresh_2.id));
+    assert!(remaining_ids.contains(&malformed.id));
+    assert!(remaining_ids.contains(&prot_pinned.id));
+    assert!(remaining_ids.contains(&prot_fav.id));
+    assert!(remaining_ids.contains(&prot_tag.id));
+}
+
+#[test]
+fn prune_expired_items_batches_over_500_items() {
+    use chrono::{Duration, Local};
+
+    let dir = TempDir::new("prune_batch");
+    let db = DatabaseService::open(&dir).expect("open db");
+    db.clear_all().expect("clear seed");
+
+    let old_ts = (Local::now() - Duration::days(60)).to_rfc3339();
+    for i in 0..525 {
+        let mut item = text_item(&format!("expired {i}"), &format!("expired {i}"));
+        item.created_at = old_ts.clone();
+        db.insert_item(&mut item).expect("insert expired");
+    }
+    let mut fav = text_item("protected fav", "protected fav");
+    fav.is_favorite = true;
+    fav.created_at = old_ts;
+    db.insert_item(&mut fav).expect("insert fav");
+
+    let deleted = db.prune_expired_items(30).expect("prune > 500");
+    assert_eq!(deleted, 525);
+    let remaining = db.get_items("", &CategoryFilter::All, 1000).expect("query");
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, fav.id);
+}

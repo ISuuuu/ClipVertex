@@ -66,7 +66,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_THICKFRAME,
 };
 
-use crate::contracts::{ActiveOverlay, FocusedField, SidebarView};
+use crate::contracts::{ActiveOverlay, FocusedField, SidebarView, UpdateUiPhase};
 use crate::host::state::{HostState, SlideAnim, TIMER_SETTINGS_FLUSH, TIMER_TOAST_EXPIRE};
 pub use state::HostState as PublicHostState;
 pub use types::*;
@@ -450,7 +450,12 @@ impl HostState {
             if want_centered {
                 let style = (WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU | WS_THICKFRAME).0 as isize;
                 SetWindowLongPtrW(self.hwnd, GWL_STYLE, style);
-                let mut ex = cleared_ex | ((WS_EX_APPWINDOW | WS_EX_LAYERED).0 as isize);
+                let taskbar_ex = if self.settings_mgr.settings.hide_tray_and_taskbar {
+                    WS_EX_TOOLWINDOW
+                } else {
+                    WS_EX_APPWINDOW
+                };
+                let mut ex = cleared_ex | ((taskbar_ex | WS_EX_LAYERED).0 as isize);
                 if self.is_pinned {
                     ex |= WS_EX_TOPMOST.0 as isize;
                 }
@@ -742,6 +747,7 @@ impl HostState {
         }
         self.sync_edge_timer();
         self.sync_hw_timer();
+        self.sync_update_blink_timer();
         play_pop_cue(&self.settings_mgr.settings);
         self.invalidate();
     }
@@ -825,6 +831,7 @@ impl HostState {
             }
         }
         self.sync_edge_timer();
+        self.sync_update_blink_timer();
     }
 
     pub(crate) fn hide_window_animated(&mut self, animate_sidebar: bool) {
@@ -1144,12 +1151,35 @@ impl HostState {
     }
 
     fn create_tray(&mut self) {
+        if self.settings_mgr.settings.hide_tray_and_taskbar {
+            return;
+        }
         let tooltip = self.formatted_tray_tooltip();
         self.tray = Some(TrayIcon::add_with_icon(self.hwnd, self.app_icon, &tooltip));
     }
 
+    pub(crate) fn sync_tray_visibility(&mut self) {
+        if self.settings_mgr.settings.hide_tray_and_taskbar {
+            self.tray = None;
+        } else if self.tray.is_none() && !self.config.self_test && !self.hwnd.0.is_null() {
+            self.create_tray();
+        }
+    }
+
+    pub(crate) fn apply_taskbar_visibility_change(&mut self) {
+        if self.hwnd.0.is_null() || self.is_sidebar() {
+            return;
+        }
+        let was_visible = self.visible;
+        self.apply_window_mode_styles(was_visible);
+    }
+
     /// Rebuilds the tray icon after an Explorer restart (`TaskbarCreated`).
     pub(crate) fn rebuild_tray(&mut self) {
+        if self.settings_mgr.settings.hide_tray_and_taskbar {
+            self.tray = None;
+            return;
+        }
         let tooltip = self.formatted_tray_tooltip();
         match self.tray.as_mut() {
             Some(tray) => {
@@ -1170,10 +1200,351 @@ impl HostState {
         attach_clipboard_listener(self.hwnd);
         if !self.config.self_test {
             self.register_hotkeys();
-            self.create_tray();
+            if !self.settings_mgr.settings.hide_tray_and_taskbar {
+                self.create_tray();
+            }
+            unsafe {
+                let _ = SetTimer(
+                    self.hwnd,
+                    TIMER_EXPIRY_CLEANUP,
+                    EXPIRY_CLEANUP_DELAY_MS,
+                    None,
+                );
+                let _ = SetTimer(
+                    self.hwnd,
+                    TIMER_AUTO_UPDATE_CHECK,
+                    AUTO_UPDATE_CHECK_DELAY_MS,
+                    None,
+                );
+            }
         }
         self.sync_edge_timer();
         self.sync_hw_timer();
+    }
+
+    pub(crate) fn sync_update_blink_timer(&mut self) {
+        if self.hwnd.0.is_null() {
+            return;
+        }
+        let want = self.visible && self.update.has_available() && !self.config.self_test;
+        unsafe {
+            if want {
+                let _ = SetTimer(
+                    self.hwnd,
+                    TIMER_UPDATE_BLINK,
+                    UPDATE_BLINK_INTERVAL_MS,
+                    None,
+                );
+            } else {
+                let _ = KillTimer(self.hwnd, TIMER_UPDATE_BLINK);
+            }
+        }
+        if !want {
+            self.update.blink_on = true;
+        }
+    }
+
+    pub(crate) fn start_update_check(&mut self, manual: bool) {
+        if self.update.check_in_flight || self.update.download_in_flight {
+            if manual {
+                self.overlay = ActiveOverlay::Update;
+                self.invalidate();
+            }
+            return;
+        }
+        let now_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        if !manual {
+            if !self.settings_mgr.settings.auto_check_update {
+                return;
+            }
+            let last_ts = self.settings_mgr.settings.last_update_check_ts;
+            if last_ts > 0 && now_ts.saturating_sub(last_ts) < 86_400 {
+                return;
+            }
+        }
+
+        self.settings_mgr.settings.last_update_check_ts = now_ts;
+        self.mark_settings_dirty();
+        self.update.check_in_flight = true;
+        if manual {
+            self.update.phase = UpdateUiPhase::Checking;
+            self.update.status_message = domain::i18n::tr(&self.lang, "UpdateChecking").to_string();
+            self.overlay = ActiveOverlay::Update;
+            self.invalidate();
+        }
+
+        let install_kind = self.update.install_kind;
+        let events = self.update.events.clone();
+        let hwnd_raw = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let result = win::updater::check_latest_release(domain::APP_VERSION, install_kind);
+            crate::host::state::UpdateRuntimeState::push_event(
+                &events,
+                UpdateWorkerEvent::CheckFinished { manual, result },
+            );
+            if hwnd_raw != 0 {
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(hwnd_raw as *mut std::ffi::c_void),
+                        WM_APP_UPDATE_EVENT,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+        });
+    }
+
+    pub(crate) fn start_update_download(&mut self) {
+        if self.update.download_in_flight {
+            return;
+        }
+        let Some(rel) = self.update.release.clone() else {
+            return;
+        };
+        let safe_tag: String = rel
+            .tag_name
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || ch == '.' || ch == '-' || ch == '_' {
+                    ch
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let dest_dir = std::env::temp_dir()
+            .join("ClipVertex-update")
+            .join(safe_tag);
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.update.cancel_flag = Some(cancel.clone());
+        self.update.download_in_flight = true;
+        self.update.phase = UpdateUiPhase::Downloading;
+        self.update.downloaded_bytes = 0;
+        self.update.total_bytes = rel.asset_size;
+        self.update.speed_bps = 0;
+        self.update.reconnect_attempt = 0;
+        self.update.can_resume = false;
+        self.update.ready_path = None;
+        self.update.status_message =
+            domain::i18n::tr(&self.lang, "UpdateStatusDownloading").to_string();
+        self.invalidate();
+
+        let events = self.update.events.clone();
+        let hwnd_raw = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let wake = || {
+                if hwnd_raw != 0 {
+                    unsafe {
+                        let _ = PostMessageW(
+                            HWND(hwnd_raw as *mut std::ffi::c_void),
+                            WM_APP_UPDATE_EVENT,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            };
+            let result = win::updater::download_update_resumable(
+                &rel.download_url,
+                &dest_dir,
+                &rel.asset_name,
+                rel.expected_sha256.as_deref(),
+                &cancel,
+                |ev| {
+                    crate::host::state::UpdateRuntimeState::push_event(
+                        &events,
+                        UpdateWorkerEvent::DownloadEvent(ev),
+                    );
+                    wake();
+                },
+            );
+            crate::host::state::UpdateRuntimeState::push_event(
+                &events,
+                UpdateWorkerEvent::DownloadFinished(result),
+            );
+            wake();
+        });
+    }
+
+    pub(crate) fn cancel_update_download(&mut self) {
+        if let Some(flag) = self.update.cancel_flag.as_ref() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn install_downloaded_update(&mut self) {
+        let Some(path) = self.update.ready_path.clone() else {
+            return;
+        };
+        let install_kind = self
+            .update
+            .release
+            .as_ref()
+            .map(|r| r.install_kind)
+            .unwrap_or(self.update.install_kind);
+        self.flush_settings_now();
+        let res = match install_kind {
+            win::updater::InstallKind::Installer => win::updater::launch_installer_update(&path),
+            win::updater::InstallKind::Portable => match std::env::current_exe() {
+                Ok(exe) => {
+                    win::updater::launch_portable_self_update(&path, &exe, std::process::id())
+                }
+                Err(err) => Err(err.to_string()),
+            },
+        };
+        match res {
+            Ok(()) => {
+                if !self.hwnd.0.is_null() {
+                    unsafe {
+                        let _ = PostMessageW(
+                            self.hwnd,
+                            crate::host::wnd_proc::WM_CLOSE_REQ,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                self.update.phase = UpdateUiPhase::Failed;
+                self.update.can_resume = false;
+                let lower = err.to_ascii_lowercase();
+                self.update.status_message = if lower.contains("permission")
+                    || lower.contains("access is denied")
+                    || lower.contains("writable")
+                    || lower.contains("权限")
+                {
+                    domain::i18n::tr(&self.lang, "UpdateErrPermission").to_string()
+                } else {
+                    err
+                };
+                self.invalidate();
+            }
+        }
+    }
+
+    pub(crate) fn drain_update_events(&mut self) -> bool {
+        let events = self.update.drain_events();
+        if events.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for ev in events {
+            changed = true;
+            match ev {
+                UpdateWorkerEvent::CheckFinished { manual, result } => {
+                    self.update.check_in_flight = false;
+                    match result {
+                        Ok(Some(info)) => {
+                            self.update.release = Some(info);
+                            if !self.update.download_in_flight && self.update.ready_path.is_none() {
+                                self.update.phase = UpdateUiPhase::Available;
+                                self.update.status_message.clear();
+                            }
+                            self.sync_update_blink_timer();
+                        }
+                        Ok(None) => {
+                            self.update.release = None;
+                            self.update.ready_path = None;
+                            if manual {
+                                self.update.phase = UpdateUiPhase::UpToDate;
+                                self.update.status_message =
+                                    domain::i18n::tr(&self.lang, "UpdateUpToDate").to_string();
+                            } else {
+                                self.update.phase = UpdateUiPhase::Idle;
+                            }
+                            self.sync_update_blink_timer();
+                        }
+                        Err(err) => {
+                            if manual {
+                                self.update.phase = UpdateUiPhase::Failed;
+                                self.update.can_resume = false;
+                                self.update.status_message = if err.is_rate_limited {
+                                    domain::i18n::tr(&self.lang, "UpdateErrRateLimit").to_string()
+                                } else {
+                                    domain::i18n::tr(&self.lang, "UpdateErrNetwork").to_string()
+                                };
+                            }
+                        }
+                    }
+                }
+                UpdateWorkerEvent::DownloadEvent(dev) => match dev {
+                    win::updater::DownloadEvent::Progress(p) => {
+                        self.update.phase = UpdateUiPhase::Downloading;
+                        self.update.downloaded_bytes = p.downloaded_bytes;
+                        self.update.total_bytes = p.total_bytes;
+                        self.update.speed_bps = p.speed_bps;
+                        self.update.status_message =
+                            domain::i18n::tr(&self.lang, "UpdateStatusDownloading").to_string();
+                    }
+                    win::updater::DownloadEvent::Reconnecting {
+                        attempt,
+                        max_attempts,
+                        downloaded_bytes,
+                        total_bytes,
+                    } => {
+                        self.update.phase = UpdateUiPhase::Reconnecting;
+                        self.update.reconnect_attempt = attempt;
+                        self.update.reconnect_max = max_attempts;
+                        self.update.downloaded_bytes = downloaded_bytes;
+                        self.update.total_bytes = total_bytes;
+                        self.update.status_message = domain::i18n::tr_fmt2(
+                            &self.lang,
+                            "UpdateStatusReconnectingFmt",
+                            attempt,
+                            max_attempts,
+                        );
+                    }
+                    win::updater::DownloadEvent::Verifying => {
+                        self.update.phase = UpdateUiPhase::Verifying;
+                        self.update.status_message =
+                            domain::i18n::tr(&self.lang, "UpdateStatusVerifying").to_string();
+                    }
+                },
+                UpdateWorkerEvent::DownloadFinished(res) => {
+                    self.update.download_in_flight = false;
+                    self.update.cancel_flag = None;
+                    match res {
+                        Ok(path) => {
+                            self.update.phase = UpdateUiPhase::ReadyToInstall;
+                            self.update.ready_path = Some(path);
+                            if let Some(total) = self.update.total_bytes {
+                                self.update.downloaded_bytes = total;
+                            }
+                            self.update.status_message =
+                                domain::i18n::tr(&self.lang, "UpdateStatusReady").to_string();
+                        }
+                        Err(err) => {
+                            if err.is_cancelled {
+                                self.update.phase = if self.update.release.is_some() {
+                                    UpdateUiPhase::Available
+                                } else {
+                                    UpdateUiPhase::Idle
+                                };
+                                self.update.can_resume = err.can_resume;
+                                self.update.status_message.clear();
+                            } else {
+                                self.update.phase = UpdateUiPhase::Failed;
+                                self.update.can_resume = err.can_resume;
+                                let lower = err.message.to_ascii_lowercase();
+                                self.update.status_message = if lower.contains("sha")
+                                    || lower.contains("checksum")
+                                {
+                                    domain::i18n::tr(&self.lang, "UpdateErrChecksum").to_string()
+                                } else {
+                                    domain::i18n::tr(&self.lang, "UpdateErrNetwork").to_string()
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        changed
     }
 
     /// Full shutdown used by `WM_CLOSE`; safe to call more than once.
@@ -1181,6 +1552,7 @@ impl HostState {
         if self.hwnd.0.is_null() {
             return;
         }
+        self.cancel_update_download();
         self.slide_anim = None;
         self.stop_slide_anim();
         self.cancel_hover_preview();
@@ -1203,6 +1575,9 @@ impl HostState {
                 TIMER_HOVER_PREVIEW,
                 TIMER_SETTINGS_FLUSH,
                 TIMER_TOAST_EXPIRE,
+                TIMER_EXPIRY_CLEANUP,
+                TIMER_AUTO_UPDATE_CHECK,
+                TIMER_UPDATE_BLINK,
             ] {
                 let _ = KillTimer(self.hwnd, timer);
             }

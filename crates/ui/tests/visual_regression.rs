@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use domain::models::{AppSettings, CustomTagItem, DbStats, ItemType, QrMatrix, ThemeKind};
 use ui::contracts::{
     ActiveOverlay, CardViewItem, FrameLayoutOutput, LanView, MediaView, SensitiveView, SidebarView,
-    TextBufferView, UiRenderModel,
+    TextBufferView, UiRenderModel, UpdateView,
 };
 use ui::gfx::{Canvas, GfxContext};
 use ui::views::preview_paint::{compute_preview_dip_size, render_preview_card};
@@ -333,6 +333,7 @@ fn fixture_cards() -> Vec<CardViewItem> {
             source_app: spec.source_app.clone(),
             created_at,
             is_pinned: pinned,
+            is_favorite: false,
             char_count: spec.content.chars().count() as i64,
             custom_tag: tag.to_string(),
             ocr_text: String::new(),
@@ -362,6 +363,7 @@ fn fixture_cards() -> Vec<CardViewItem> {
         source_app: "ClipVertex".to_string(),
         created_at: domain::models::now_iso_string(),
         is_pinned: false,
+        is_favorite: false,
         char_count: 51,
         custom_tag: String::new(),
         ocr_text: String::new(),
@@ -381,6 +383,7 @@ fn fixture_cards() -> Vec<CardViewItem> {
         source_app: code.source_app.clone(),
         created_at: domain::models::now_iso_string(),
         is_pinned: false,
+        is_favorite: false,
         char_count: code.content.chars().count() as i64,
         custom_tag: String::new(),
         ocr_text: String::new(),
@@ -580,6 +583,7 @@ impl Variant {
             toast: None,
             lan,
             ocr_backfill_progress: None,
+            update: UpdateView::default(),
             caret_anchor_dip: (24.0, 110.0),
         }
     }
@@ -945,6 +949,15 @@ fn check_theme_corners(gfx: &GfxContext, fixture: &Fixture) {
     }
 }
 
+fn write_png_rgba(path: &Path, w: u32, h: u32, rgba: &[u8]) {
+    let mut bgra = Vec::with_capacity(rgba.len());
+    for px in rgba.as_chunks::<4>().0 {
+        bgra.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+    }
+    let png = win::clipboard::encode_bgra_to_png(w, h, &bgra).expect("encode golden png");
+    std::fs::write(path, png).unwrap_or_else(|e| panic!("write {path:?}: {e}"));
+}
+
 #[test]
 fn golden_visual_regression() {
     unsafe {
@@ -953,6 +966,7 @@ fn golden_visual_regression() {
     {
         let gfx = GfxContext::new().expect("GfxContext::new");
         let fixture = Fixture::new();
+        let update_golden = std::env::var_os("CLIPVERTEX_UPDATE_GOLDEN").is_some_and(|v| v == "1");
 
         let manifest = read_json(MANIFEST);
         let names: Vec<String> = manifest
@@ -965,9 +979,15 @@ fn golden_visual_regression() {
         for file in &names {
             let stem = file.trim_end_matches(".png");
             let actual = render_case(&gfx, &fixture, stem);
-            let expected = decode_png_rgba(&gfx, &asset(&format!("tests/golden/{file}")));
-            let pixel_diff = assert_matches(stem, actual, expected);
-            println!("golden {file}: pixel_diff={pixel_diff}");
+            let golden_path = asset(&format!("tests/golden/{file}"));
+            if update_golden {
+                write_png_rgba(&golden_path, actual.0, actual.1, &actual.2);
+                println!("golden {file}: updated");
+            } else {
+                let expected = decode_png_rgba(&gfx, &golden_path);
+                let pixel_diff = assert_matches(stem, actual, expected);
+                println!("golden {file}: pixel_diff={pixel_diff}");
+            }
         }
 
         check_theme_corners(&gfx, &fixture);

@@ -47,6 +47,7 @@ const CMD_TOGGLE_PIN: u32 = 1009;
 const CMD_CLEAR_TAG: u32 = 1010;
 const CMD_NEW_TAG: u32 = 1011;
 const CMD_DELETE: u32 = 1012;
+const CMD_TOGGLE_FAVORITE: u32 = 1013;
 const CMD_TAG_BASE: u32 = 2000;
 
 const DELETE_TAG_CMD: u32 = 4001;
@@ -164,6 +165,16 @@ pub fn show_card_context_menu(
         "MenuPin"
     };
     menu.append_item(CMD_TOGGLE_PIN, tr(lang, pin_key), Some(card.is_pinned));
+    let fav_key = if card.is_favorite {
+        "MenuUnfavorite"
+    } else {
+        "MenuFavorite"
+    };
+    menu.append_item(
+        CMD_TOGGLE_FAVORITE,
+        tr(lang, fav_key),
+        Some(card.is_favorite),
+    );
 
     if let Some(submenu) = OwnedMenu::new() {
         populate_tag_menu(&submenu, lang, card, tags);
@@ -184,6 +195,7 @@ pub fn show_card_context_menu(
         CMD_TOGGLE_MASK => Some(CardMenuChoice::ToggleMask),
         CMD_TOGGLE_QUEUE => Some(CardMenuChoice::ToggleQueue),
         CMD_TOGGLE_PIN => Some(CardMenuChoice::TogglePin),
+        CMD_TOGGLE_FAVORITE => Some(CardMenuChoice::ToggleFavorite),
         CMD_DELETE => Some(CardMenuChoice::Delete),
         other => decode_tag_command(other, tags),
     }
@@ -282,6 +294,7 @@ mod tests {
             source_app: String::new(),
             created_at: String::new(),
             is_pinned: false,
+            is_favorite: false,
             char_count: 5,
             custom_tag: custom_tag.to_string(),
             ocr_text: String::new(),
