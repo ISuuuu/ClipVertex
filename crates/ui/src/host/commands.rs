@@ -34,7 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::contracts::{
-    ActiveOverlay, CardViewItem, FocusedField, SettingPatch, SidebarView, UiCommand,
+    ActiveOverlay, CardViewItem, FocusedField, SettingPatch, SettingsTab, UiCommand,
 };
 use crate::host::context_menu::{
     confirm_dialog, pick_folder, pick_open_file, pick_save_file, show_card_context_menu,
@@ -74,6 +74,11 @@ pub fn dispatch(host: &Rc<RefCell<HostState>>, command: UiCommand) {
         UiCommand::DeleteCustomTag(name) => return delete_custom_tag(host, &name),
         UiCommand::PasteNextQueue => return paste_next_queue(host),
         UiCommand::MinimizeWindow => return minimize_window(host),
+        UiCommand::OpenSettings => return crate::host::settings_window::open_settings_window(host),
+        UiCommand::CloseSettings => {
+            return crate::host::settings_window::close_settings_window(host)
+        }
+        UiCommand::OpenUpdateOverlay => return open_update_in_settings(host),
         UiCommand::ImportBackup => return import_backup(host),
         UiCommand::ExportBackup => return export_backup(host),
         UiCommand::BrowseWallpaper => return browse_wallpaper(host),
@@ -468,7 +473,7 @@ fn import_backup(host: &Rc<RefCell<HostState>>) {
         let Ok(guard) = host.try_borrow() else {
             return;
         };
-        (guard.hwnd, guard.lang.clone())
+        (guard.settings_dialog_owner_hwnd(), guard.lang.clone())
     };
     let Some(path) = pick_open_file(hwnd, "ClipVertex Backup", "*.json") else {
         return;
@@ -558,7 +563,7 @@ fn export_backup(host: &Rc<RefCell<HostState>>) {
         let Ok(guard) = host.try_borrow() else {
             return;
         };
-        (guard.hwnd, guard.lang.clone())
+        (guard.settings_dialog_owner_hwnd(), guard.lang.clone())
     };
     let default_name = format!(
         "ClipVertex_backup_{}.json",
@@ -603,7 +608,7 @@ fn browse_wallpaper(host: &Rc<RefCell<HostState>>) {
         let Ok(guard) = host.try_borrow() else {
             return;
         };
-        guard.hwnd
+        guard.settings_dialog_owner_hwnd()
     };
     let Some(path) = pick_open_file(hwnd, "Image", "*.png;*.jpg;*.jpeg;*.webp;*.bmp") else {
         return;
@@ -624,7 +629,7 @@ fn browse_storage_dir(host: &Rc<RefCell<HostState>>) {
         let Ok(guard) = host.try_borrow() else {
             return;
         };
-        (guard.hwnd, guard.lang.clone())
+        (guard.settings_dialog_owner_hwnd(), guard.lang.clone())
     };
     let Some(path) = pick_folder(hwnd) else {
         return;
@@ -684,7 +689,7 @@ fn clear_history(host: &Rc<RefCell<HostState>>) {
         let Ok(guard) = host.try_borrow() else {
             return;
         };
-        (guard.hwnd, guard.lang.clone())
+        (guard.settings_dialog_owner_hwnd(), guard.lang.clone())
     };
     let title = tr(&lang, "ConfirmClearTitle").to_string();
     let message = tr(&lang, "ConfirmClearMsg").to_string();
@@ -699,6 +704,31 @@ fn clear_history(host: &Rc<RefCell<HostState>>) {
     state.pool.request_gc();
     state.cascade_clear_all();
     state.invalidate();
+}
+
+fn open_update_in_settings(host: &Rc<RefCell<HostState>>) {
+    let need_open_window = {
+        let Ok(mut guard) = host.try_borrow_mut() else {
+            return;
+        };
+        guard.settings_tab = SettingsTab::About;
+        guard.settings_scroll_y = 0.0;
+        if guard.overlay == ActiveOverlay::Update {
+            guard.overlay = ActiveOverlay::None;
+        }
+        if guard.update.release.is_none()
+            && !guard.update.check_in_flight
+            && !guard.update.download_in_flight
+            && guard.update.ready_path.is_none()
+        {
+            guard.start_update_check(true);
+        }
+        guard.invalidate();
+        !guard.settings_win.is_open()
+    };
+    if need_open_window {
+        crate::host::settings_window::open_settings_window(host);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -718,30 +748,15 @@ fn simple_dispatch(state: &mut HostState, command: UiCommand) {
             state.sync_hw_timer();
             state.invalidate();
         }
-        UiCommand::OpenSettings => {
-            state.settings_scroll_y = 0.0;
-            state.focused = FocusedField::None;
-            if state.is_sidebar() {
-                state.sidebar_view = SidebarView::Settings;
-                state.overlay = ActiveOverlay::None;
-                state.sync_hw_timer();
-            } else if state.overlay == ActiveOverlay::CenteredSettings {
-                state.overlay = ActiveOverlay::None;
-            } else {
-                state.overlay = ActiveOverlay::CenteredSettings;
+        UiCommand::SelectSettingsTab(tab) => {
+            if state.settings_tab != tab {
+                state.settings_tab = tab;
+                state.settings_scroll_y = 0.0;
+                state.focused = FocusedField::None;
+                state.invalidate();
             }
-            state.invalidate();
         }
-        UiCommand::CloseSettings => {
-            state.focused = FocusedField::None;
-            if state.is_sidebar() {
-                state.sidebar_view = SidebarView::Clipboard;
-            } else if state.overlay == ActiveOverlay::CenteredSettings {
-                state.overlay = ActiveOverlay::None;
-            }
-            state.sync_hw_timer();
-            state.invalidate();
-        }
+        UiCommand::OpenSettings | UiCommand::CloseSettings => {}
         UiCommand::TogglePinWindow => {
             state.is_pinned = !state.is_pinned;
             if state.is_sidebar() {
@@ -963,18 +978,7 @@ fn simple_dispatch(state: &mut HostState, command: UiCommand) {
         | UiCommand::ExportBackup
         | UiCommand::ClearHistoryConfirm => {}
         UiCommand::ExitApp => post_close(state),
-        UiCommand::OpenUpdateOverlay => {
-            if state.update.release.is_none()
-                && !state.update.check_in_flight
-                && !state.update.download_in_flight
-                && state.update.ready_path.is_none()
-            {
-                state.start_update_check(true);
-            } else {
-                state.overlay = ActiveOverlay::Update;
-                state.invalidate();
-            }
-        }
+        UiCommand::OpenUpdateOverlay => {}
         UiCommand::CheckForUpdates => state.start_update_check(true),
         UiCommand::StartUpdateDownload => state.start_update_download(),
         UiCommand::CancelUpdateDownload => state.cancel_update_download(),

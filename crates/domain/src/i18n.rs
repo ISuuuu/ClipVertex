@@ -86,7 +86,7 @@ fn lookup_zh(key: &str) -> Option<&'static str> {
         "DoubleClickCopy" => "复制",
         "DoubleClickPaste" => "贴入并收起",
         "DeactivateTitle" => "点击外部隐藏",
-        "BtnExitApp" => "退出",
+        "BtnExitApp" => "退出程序",
         "BtnDone" => "完成",
         "TrayTooltip" => "ClipVertex (Alt+V)",
         "TrayShow" => "打开 ClipVertex",
@@ -265,6 +265,31 @@ fn lookup_zh(key: &str) -> Option<&'static str> {
         "UpdateErrChecksum" => "校验和验证失败，请重新下载",
         "UpdateErrNetwork" => "网络连接失败，请检查网络或代理设置",
         "UpdateErrPermission" => "目录无写入权限，请以管理员身份运行或改用安装包",
+        "SettingsTabGeneral" => "常规",
+        "SettingsTabAppearance" => "外观",
+        "SettingsTabPrivacy" => "隐私",
+        "SettingsTabData" => "数据",
+        "SettingsTabAbout" => "关于",
+        "SettingsCardWindow" => "窗口与呼出",
+        "SettingsCardSidebarLayout" => "侧边栏布局",
+        "SettingsCardBehavior" => "窗口行为",
+        "SettingsCardTheme" => "主题风格",
+        "SettingsCardMaterial" => "透明度与材质",
+        "SettingsCardSound" => "声音",
+        "SettingsCardDnd" => "免打扰",
+        "SettingsCardSensitive" => "敏感内容防护",
+        "SettingsCardHistory" => "剪贴板历史",
+        "SettingsCardStorage" => "存储与维护",
+        "SettingsCardDanger" => "危险操作",
+        "WindowModeLabel" => "显示模式",
+        "HotkeyLabel" => "呼出快捷键",
+        "SidebarAlignLabel" => "垂直对齐",
+        "StoragePathLabel" => "存储目录",
+        "AutoMaskHint" => "自动遮蔽密钥、卡号等敏感文本",
+        "WallpaperNotSet" => "未选择自定义壁纸",
+        "BtnChangeWallpaper" => "更换",
+        "BtnBack" => "返回",
+        "UpdateReleaseNotesTitle" => "更新日志",
         _ => return None,
     })
 }
@@ -319,7 +344,7 @@ fn lookup_en(key: &str) -> Option<&'static str> {
         "DoubleClickCopy" => "Copy",
         "DoubleClickPaste" => "Paste & hide",
         "DeactivateTitle" => "Hide on blur",
-        "BtnExitApp" => "Quit",
+        "BtnExitApp" => "Quit App",
         "BtnDone" => "Done",
         "TrayTooltip" => "ClipVertex (Alt+V)",
         "TrayShow" => "Show ClipVertex",
@@ -500,6 +525,31 @@ fn lookup_en(key: &str) -> Option<&'static str> {
         "UpdateErrChecksum" => "Checksum verification failed. Please download again.",
         "UpdateErrNetwork" => "Network error. Please check your connection or proxy.",
         "UpdateErrPermission" => "Permission denied. Run as administrator or use the installer.",
+        "SettingsTabGeneral" => "General",
+        "SettingsTabAppearance" => "Style",
+        "SettingsTabPrivacy" => "Privacy",
+        "SettingsTabData" => "Data",
+        "SettingsTabAbout" => "About",
+        "SettingsCardWindow" => "Window & Hotkey",
+        "SettingsCardSidebarLayout" => "Sidebar Layout",
+        "SettingsCardBehavior" => "Behavior",
+        "SettingsCardTheme" => "Theme",
+        "SettingsCardMaterial" => "Surface & Opacity",
+        "SettingsCardSound" => "Audio",
+        "SettingsCardDnd" => "Do Not Disturb",
+        "SettingsCardSensitive" => "Sensitive Protection",
+        "SettingsCardHistory" => "History",
+        "SettingsCardStorage" => "Storage & Tools",
+        "SettingsCardDanger" => "Danger Zone",
+        "WindowModeLabel" => "Window mode",
+        "HotkeyLabel" => "Global hotkey",
+        "SidebarAlignLabel" => "Vertical align",
+        "StoragePathLabel" => "Storage folder",
+        "AutoMaskHint" => "Mask API keys, passwords, and card numbers",
+        "WallpaperNotSet" => "No wallpaper selected",
+        "BtnChangeWallpaper" => "Change",
+        "BtnBack" => "Back",
+        "UpdateReleaseNotesTitle" => "Release Notes",
         _ => return None,
     })
 }
@@ -561,6 +611,43 @@ mod tests {
                 lookup_zh(key).is_some(),
                 "missing Chinese translation for key `{key}`"
             );
+        }
+    }
+
+    #[test]
+    fn settings_redesign_keys_have_non_empty_zh_and_en_translations() {
+        let keys = [
+            "SettingsTabGeneral",
+            "SettingsTabAppearance",
+            "SettingsTabPrivacy",
+            "SettingsTabData",
+            "SettingsTabAbout",
+            "SettingsCardWindow",
+            "SettingsCardSidebarLayout",
+            "SettingsCardBehavior",
+            "SettingsCardTheme",
+            "SettingsCardMaterial",
+            "SettingsCardSound",
+            "SettingsCardDnd",
+            "SettingsCardSensitive",
+            "SettingsCardHistory",
+            "SettingsCardStorage",
+            "SettingsCardDanger",
+            "WindowModeLabel",
+            "HotkeyLabel",
+            "SidebarAlignLabel",
+            "StoragePathLabel",
+            "AutoMaskHint",
+            "WallpaperNotSet",
+            "BtnChangeWallpaper",
+            "BtnBack",
+            "UpdateReleaseNotesTitle",
+        ];
+        for key in keys {
+            let zh = tr("zh-CN", key);
+            let en = tr("en-US", key);
+            assert!(!zh.is_empty() && zh != key, "missing zh for {key}");
+            assert!(!en.is_empty() && en != key, "missing en for {key}");
         }
     }
 }

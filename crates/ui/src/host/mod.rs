@@ -16,6 +16,7 @@ pub mod context_menu;
 pub mod lan_flow;
 pub mod pin_window;
 pub mod preview_window;
+pub mod settings_window;
 pub mod state;
 pub mod template_dialog;
 pub mod types;
@@ -41,6 +42,7 @@ use win::tray::TrayIcon;
 use win::window_fx::{
     apply_window_backdrop, bring_window_to_front, get_monitor_bounds_for_rect,
     get_target_monitor_bounds, is_foreground_fullscreen_or_game, reset_window_backdrop,
+    set_taskbar_button_visible,
 };
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT, WPARAM};
@@ -56,14 +58,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, DispatchMessageW, GetClientRect, GetForegroundWindow,
-    GetMessageW, GetWindowLongPtrW, GetWindowRect, IsIconic, KillTimer, LoadCursorW, PostMessageW,
-    RegisterClassW, SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CS_DBLCLKS, CS_HREDRAW,
-    CS_VREDRAW, GWLP_USERDATA, GWL_EXSTYLE, GWL_STYLE, HICON, HWND_NOTOPMOST, HWND_TOPMOST,
-    ICON_BIG, ICON_SMALL, IDC_ARROW, LWA_ALPHA, MSG, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, WM_SETICON, WNDCLASSW, WS_EX_APPWINDOW,
-    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
-    WS_THICKFRAME,
+    GetMessageW, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible, KillTimer,
+    LoadCursorW, PostMessageW, RegisterClassW, SendMessageW, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, GWL_EXSTYLE, GWL_STYLE,
+    HICON, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDC_ARROW, LWA_ALPHA, MSG,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SW_HIDE, SW_RESTORE, SW_SHOW, WM_SETICON, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
 use crate::contracts::{ActiveOverlay, FocusedField, SidebarView, UpdateUiPhase};
@@ -295,13 +297,77 @@ impl HostState {
         }
     }
 
+    /// Returns whether the main window currently lives in the Win32 topmost Z-band.
+    pub(crate) fn is_main_topmost(&self) -> bool {
+        self.is_sidebar() || self.is_pinned
+    }
+
+    fn has_active_settings_window(&self) -> bool {
+        self.settings_win.is_open() && !unsafe { IsIconic(self.settings_win.hwnd).as_bool() }
+    }
+
+    /// Keeps the standalone Settings window in the same topmost Z-band as the main window
+    /// so a topmost main window (Sidebar or pinned Centered) never permanently covers it.
+    pub(crate) fn sync_settings_topmost_band(&self) -> bool {
+        if !self.settings_win.is_open() {
+            return false;
+        }
+        let want_topmost = self.is_main_topmost();
+        let settings_hwnd = self.settings_win.hwnd;
+        unsafe {
+            let ex = GetWindowLongPtrW(settings_hwnd, GWL_EXSTYLE) as u32;
+            let is_topmost = (ex & WS_EX_TOPMOST.0) != 0;
+            if is_topmost == want_topmost {
+                return false;
+            }
+            let _ = SetWindowPos(
+                settings_hwnd,
+                if want_topmost {
+                    HWND_TOPMOST
+                } else {
+                    HWND_NOTOPMOST
+                },
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+        true
+    }
+
+    fn place_main_behind_settings(&self, show_window: bool) {
+        if !self.has_active_settings_window() || self.hwnd.0.is_null() {
+            return;
+        }
+        self.sync_settings_topmost_band();
+        let mut flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        if show_window {
+            flags |= SWP_SHOWWINDOW;
+        }
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, self.settings_win.hwnd, 0, 0, 0, 0, flags);
+        }
+    }
+
     pub(crate) fn apply_target_geometry(&mut self) {
         self.outside_armed = false;
         let geometry = self.compute_target_geometry();
         if self.hwnd.0.is_null() {
             return;
         }
-        let z_order = if self.is_sidebar() {
+        let want_topmost = self.is_main_topmost();
+        let preserve_settings_front = self.has_active_settings_window();
+        let main_is_topmost =
+            unsafe { (GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0 };
+        let atomic_behind_settings = preserve_settings_front && main_is_topmost == want_topmost;
+        if atomic_behind_settings {
+            self.sync_settings_topmost_band();
+        }
+        let z_order = if atomic_behind_settings {
+            self.settings_win.hwnd
+        } else if want_topmost {
             HWND_TOPMOST
         } else {
             HWND_NOTOPMOST
@@ -316,6 +382,9 @@ impl HostState {
                 geometry.target_h,
                 SWP_NOACTIVATE,
             );
+            if preserve_settings_front && !atomic_behind_settings {
+                self.place_main_behind_settings(false);
+            }
             // If `SetWindowPos` triggered `WM_SIZE` while `HostState` was borrowed,
             // keep the render target synchronized with the updated client size.
             let mut rect = RECT::default();
@@ -428,6 +497,7 @@ impl HostState {
             return;
         }
 
+        let preserve_settings_front = self.has_active_settings_window();
         self.enter_modal();
         self.rt = None;
         self.layered = None;
@@ -504,15 +574,27 @@ impl HostState {
                 self.mouse_entered_after_show = false;
                 if want_centered {
                     wnd_proc::paint(self);
-                    let _ = ShowWindow(self.hwnd, SW_SHOW);
+                    if preserve_settings_front {
+                        self.place_main_behind_settings(true);
+                    } else {
+                        let _ = ShowWindow(self.hwnd, SW_SHOW);
+                    }
                 } else {
-                    let _ = ShowWindow(self.hwnd, SW_SHOW);
+                    if preserve_settings_front {
+                        self.place_main_behind_settings(true);
+                    } else {
+                        let _ = ShowWindow(self.hwnd, SW_SHOW);
+                    }
                     wnd_proc::paint(self);
                     let _ = SetTimer(self.hwnd, TIMER_CLICK_OUTSIDE, 60, None);
                 }
                 let _ = ValidateRect(self.hwnd, None);
-                let _ = SetForegroundWindow(self.hwnd);
-                let _ = SetFocus(self.hwnd);
+                if !preserve_settings_front {
+                    let _ = SetForegroundWindow(self.hwnd);
+                    let _ = SetFocus(self.hwnd);
+                }
+            } else if self.settings_win.is_open() {
+                self.sync_settings_topmost_band();
             }
         }
         self.leave_modal();
@@ -546,6 +628,17 @@ impl HostState {
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
+            if self.sync_settings_topmost_band() {
+                let _ = SetWindowPos(
+                    self.settings_win.hwnd,
+                    self.hwnd,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
         }
     }
 
@@ -977,6 +1070,7 @@ impl HostState {
         self.edge_dwell_ticks = 0;
         if self.is_pinned
             || self.overlay != ActiveOverlay::None
+            || self.settings_win.is_open()
             || self.shown_at.elapsed().as_millis() < 260
         {
             self.auto_retract_ticks = 0;
@@ -1016,6 +1110,7 @@ impl HostState {
             || self.is_pinned
             || self.in_modal
             || self.overlay != ActiveOverlay::None
+            || self.settings_win.is_open()
             || self.dragging_slider.is_some()
             || self.slide_anim.is_some()
             || self.hwnd.0.is_null()
@@ -1165,8 +1260,21 @@ impl HostState {
         if self.hwnd.0.is_null() || self.is_sidebar() {
             return;
         }
-        let was_visible = self.visible;
-        self.apply_window_mode_styles(was_visible);
+        let hide = self.settings_mgr.settings.hide_tray_and_taskbar;
+        unsafe {
+            let cur_ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+            let next_ex = if hide {
+                (cur_ex & !(WS_EX_APPWINDOW.0 as isize)) | (WS_EX_TOOLWINDOW.0 as isize)
+            } else {
+                (cur_ex & !(WS_EX_TOOLWINDOW.0 as isize)) | (WS_EX_APPWINDOW.0 as isize)
+            };
+            if next_ex != cur_ex {
+                SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, next_ex);
+            }
+            if self.visible && IsWindowVisible(self.hwnd).as_bool() {
+                let _ = set_taskbar_button_visible(self.hwnd, !hide);
+            }
+        }
     }
 
     /// Rebuilds the tray icon after an Explorer restart (`TaskbarCreated`).
@@ -1221,7 +1329,9 @@ impl HostState {
         if self.hwnd.0.is_null() {
             return;
         }
-        let want = self.visible && self.update.has_available() && !self.config.self_test;
+        let want = (self.visible || self.settings_win.is_open())
+            && self.update.has_available()
+            && !self.config.self_test;
         unsafe {
             if want {
                 let _ = SetTimer(
@@ -1242,7 +1352,6 @@ impl HostState {
     pub(crate) fn start_update_check(&mut self, manual: bool) {
         if self.update.check_in_flight || self.update.download_in_flight {
             if manual {
-                self.overlay = ActiveOverlay::Update;
                 self.invalidate();
             }
             return;
@@ -1267,7 +1376,6 @@ impl HostState {
         if manual {
             self.update.phase = UpdateUiPhase::Checking;
             self.update.status_message = domain::i18n::tr(&self.lang, "UpdateChecking").to_string();
-            self.overlay = ActiveOverlay::Update;
             self.invalidate();
         }
 
@@ -1572,6 +1680,14 @@ impl HostState {
         win::clipboard::detach_clipboard_listener(self.hwnd);
         self.preview.destroy();
         self.pins.destroy_all();
+        if self.settings_win.is_open() {
+            let hwnd = self.settings_win.hwnd;
+            self.settings_win.hwnd = HWND::default();
+            self.settings_win.surface = None;
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+        }
         self.lan_flow.stop();
         self.pool.shutdown();
         self.clip_flow.shutdown();

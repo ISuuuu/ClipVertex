@@ -12,6 +12,7 @@ pub mod centered_view;
 pub mod icons;
 pub mod pin_paint;
 pub mod preview_paint;
+pub mod settings_view;
 pub mod sidebar_view;
 pub mod template_paint;
 pub mod text_input;
@@ -148,8 +149,8 @@ mod tests {
 
     use super::*;
     use crate::contracts::{
-        ActiveOverlay, CardViewItem, FocusedField, MediaView, SidebarView, TextBufferView,
-        UpdateView,
+        ActiveOverlay, CardViewItem, FocusedField, MediaView, SettingsTab, SidebarView,
+        TextBufferView, UpdateView,
     };
 
     fn test_card(id: i64) -> CardViewItem {
@@ -196,6 +197,7 @@ mod tests {
             selected_card_ids: &[],
             external_batch_active: false,
             sidebar_view: SidebarView::Clipboard,
+            settings_tab: SettingsTab::General,
             overlay: ActiveOverlay::None,
             focused: FocusedField::None,
             is_pinned: false,

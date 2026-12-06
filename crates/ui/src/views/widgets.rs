@@ -1526,6 +1526,7 @@ mod tests {
             selected_card_ids: &[1],
             external_batch_active: false,
             sidebar_view: SidebarView::Clipboard,
+            settings_tab: crate::contracts::SettingsTab::General,
             overlay: ActiveOverlay::None,
             focused: FocusedField::None,
             is_pinned: false,

@@ -543,6 +543,7 @@ impl Variant {
             selected_card_ids: &self.selected_ids,
             external_batch_active: self.external_batch_active,
             sidebar_view: self.sidebar_view,
+            settings_tab: ui::contracts::SettingsTab::General,
             overlay: self.overlay,
             focused: self.focused,
             is_pinned: false,

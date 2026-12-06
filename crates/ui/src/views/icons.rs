@@ -38,6 +38,7 @@ pub enum IconKind {
     LayersPlus,
     Heart,
     HeartFilled,
+    Info,
 }
 
 /// Crisp 16x16 monochrome linear icons matching DesignSystem.xaml (zero font glyph fallback issues)
@@ -336,6 +337,13 @@ pub fn draw_icon(c: &Canvas<'_>, icon: IconKind, r: RectF, color: Rgba) {
                 p(8.0, 13.2),
             ];
             c.fill_polygon(&body, color);
+        }
+        IconKind::Info => {
+            let (cx, cy) = p(8.0, 8.0);
+            c.stroke_circle(cx, cy, 5.8 * s, st, color);
+            let (dx, dy) = p(8.0, 5.2);
+            c.fill_circle(dx, dy, 0.85 * s, color);
+            line(8.0, 7.3, 8.0, 11.1);
         }
     }
 }

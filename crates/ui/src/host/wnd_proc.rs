@@ -56,6 +56,14 @@ use crate::host::{host_from, show_window_host, take_host_slot, toggle_window_hos
 use crate::views::centered_view::{centered_grid_cols, render_centered};
 use crate::views::sidebar_view::{card_height_sidebar, render_sidebar};
 
+fn main_window_overlay(state: &HostState) -> ActiveOverlay {
+    if state.settings_win.is_open() && state.overlay == ActiveOverlay::Update {
+        ActiveOverlay::None
+    } else {
+        state.overlay
+    }
+}
+
 /// Paints one full frame from the frozen view layer.
 pub(crate) fn paint(state: &mut HostState) {
     if state.hwnd.0.is_null() {
@@ -75,6 +83,7 @@ pub(crate) fn paint(state: &mut HostState) {
     let dip_h = px_h as f32 / dpi;
     let is_sidebar = state.is_sidebar();
     let hover = state.hover_pt;
+    let overlay_override = main_window_overlay(state);
 
     if state.gfx.is_none() {
         state.gfx = GfxContext::new().ok();
@@ -100,7 +109,8 @@ pub(crate) fn paint(state: &mut HostState) {
         }
         if let Some(surface) = layered.as_mut() {
             if surface.ensure_size(px_w, px_h).is_ok() {
-                let model = state.render_model(caret);
+                let mut model = state.render_model(caret);
+                model.overlay = overlay_override;
                 let result =
                     surface.render_and_present(state.hwnd, &gfx, &mut thumbs, dpi, |canvas| {
                         render_centered(canvas, &model, &mut layout, dip_w, dip_h, hover);
@@ -137,7 +147,8 @@ pub(crate) fn paint(state: &mut HostState) {
                 {
                     let base: &ID2D1RenderTarget = target;
                     let mut canvas = Canvas::new(&gfx, base, &mut thumbs);
-                    let model = state.render_model(caret);
+                    let mut model = state.render_model(caret);
+                    model.overlay = overlay_override;
                     render_sidebar(
                         &mut canvas,
                         &model,
@@ -1019,7 +1030,7 @@ fn on_timer(host: &Rc<RefCell<HostState>>, timer: usize) {
             state.start_update_check(false);
         }
         TIMER_UPDATE_BLINK => {
-            if state.visible && state.update.has_available() {
+            if (state.visible || state.settings_win.is_open()) && state.update.has_available() {
                 state.update.blink_on = !state.update.blink_on;
                 state.invalidate();
             } else {
@@ -1152,7 +1163,7 @@ fn open_tray_menu(host: &Rc<RefCell<HostState>>) {
 
     match command {
         TRAY_CMD_SHOW => show_window_host(host, false),
-        TRAY_CMD_SETTINGS => show_window_host(host, true),
+        TRAY_CMD_SETTINGS => crate::host::settings_window::open_settings_window(host),
         TRAY_CMD_PAUSE => {
             let Ok(mut guard) = host.try_borrow_mut() else {
                 return;
@@ -1234,6 +1245,7 @@ fn on_activate(host: &Rc<RefCell<HostState>>, wparam: WPARAM, lparam: LPARAM) {
         || state.dragging_slider.is_some()
         || state.slide_anim.is_some()
         || state.overlay != ActiveOverlay::None
+        || state.settings_win.is_open()
         || state.shown_at.elapsed().as_millis() < 350
     {
         return;
@@ -1787,5 +1799,33 @@ mod tests {
         // Close button rect is x in [w-38, w-12], y in [10, 36] -> must stay HTCLIENT.
         assert_eq!(centered_hit_test(w - 20.0, 20.0, w, h), HTCLIENT as isize);
         assert_eq!(centered_hit_test(400.0, 300.0, w, h), HTCLIENT as isize);
+    }
+
+    #[test]
+    fn main_window_overlay_suppresses_update_while_settings_window_is_open() {
+        let _com = win::com::ComGuard::sta();
+        let dir = std::env::temp_dir().join(format!(
+            "clipvertex_wnd_proc_overlay_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut config = crate::host::types::HostRuntimeConfig::new(dir.clone(), dir.clone());
+        config.self_test = true;
+        let state = HostState::try_new(config, HWND::default()).expect("HostState");
+        let host = Rc::new(RefCell::new(state));
+
+        host.borrow_mut().overlay = ActiveOverlay::Update;
+        assert_eq!(main_window_overlay(&host.borrow()), ActiveOverlay::Update);
+
+        crate::host::settings_window::open_settings_window(&host);
+        assert!(host.borrow().settings_win.is_open());
+        assert_eq!(main_window_overlay(&host.borrow()), ActiveOverlay::None);
+
+        host.borrow_mut().overlay = ActiveOverlay::LanSync;
+        assert_eq!(main_window_overlay(&host.borrow()), ActiveOverlay::LanSync);
+
+        crate::host::settings_window::close_settings_window(&host);
+        drop(host);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

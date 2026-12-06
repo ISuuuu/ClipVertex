@@ -23,13 +23,15 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, HMONITOR, MONITORINFO,
     MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
 };
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::{
-    SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+    ITaskbarList, SHQueryUserNotificationState, TaskbarList, QUNS_PRESENTATION_MODE,
+    QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, EnumChildWindows, GetClassNameW, GetCursorPos,
@@ -433,6 +435,29 @@ pub fn is_window_cloaked(hwnd: HWND) -> bool {
         && cloaked != 0
 }
 
+/// Shows or hides a visible window's Explorer taskbar button in-place via
+/// `ITaskbarList` without hiding or recreating the window surface.
+pub fn set_taskbar_button_visible(hwnd: HWND, visible: bool) -> bool {
+    if hwnd.0.is_null() || !unsafe { IsWindow(hwnd).as_bool() } {
+        return false;
+    }
+    let _com = crate::com::ComGuard::sta();
+    let Ok(taskbar) =
+        (unsafe { CoCreateInstance::<_, ITaskbarList>(&TaskbarList, None, CLSCTX_INPROC_SERVER) })
+    else {
+        return false;
+    };
+    if unsafe { taskbar.HrInit() }.is_err() {
+        return false;
+    }
+    let result = if visible {
+        unsafe { taskbar.AddTab(hwnd) }
+    } else {
+        unsafe { taskbar.DeleteTab(hwnd) }
+    };
+    result.is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -461,6 +486,8 @@ mod tests {
     fn null_windows_are_rejected() {
         assert!(!is_window_alive(HWND::default()));
         assert!(!bring_window_to_front(HWND::default()));
+        assert!(!set_taskbar_button_visible(HWND::default(), true));
+        assert!(!set_taskbar_button_visible(HWND::default(), false));
         // Must not panic on a null handle.
         reset_window_backdrop(HWND::default());
         apply_window_backdrop(HWND::default(), BackdropMode::Mica, true, true);
