@@ -170,6 +170,7 @@ mod tests {
 
     use win::app_icon::extract_exe_icon_png;
     use win::clipboard::encode_bgra_to_png;
+    use win::com::ComGuard;
     use windows::Win32::Graphics::Direct2D::Common::{
         D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
     };
@@ -180,7 +181,6 @@ mod tests {
     use windows::Win32::Graphics::Imaging::{
         GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnDemand,
     };
-    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 
     use super::*;
 
@@ -197,9 +197,7 @@ mod tests {
 
     #[test]
     fn thumbnail_eviction_does_not_evict_app_icons() {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        }
+        let _com = ComGuard::sta();
         let exe = [
             r"C:\Windows\System32\notepad.exe",
             r"C:\Windows\System32\cmd.exe",
@@ -262,8 +260,5 @@ mod tests {
         let _ = std::fs::remove_file(icon_file);
         let _ = std::fs::remove_file(thumb1);
         let _ = std::fs::remove_file(thumb2);
-        unsafe {
-            CoUninitialize();
-        }
     }
 }

@@ -5,6 +5,7 @@
 
 use std::mem::size_of;
 use std::path::Path;
+use std::sync::Mutex;
 
 use windows::core::PCWSTR;
 use windows::Win32::Graphics::Imaging::{
@@ -31,6 +32,10 @@ impl Drop for OwnedHicon {
     }
 }
 
+/// `SHGetFileInfoW` updates process-global shell image list state and can fail
+/// when invoked concurrently across threads during first-time initialization.
+static SHELL_ICON_LOCK: Mutex<()> = Mutex::new(());
+
 /// Extracts the Shell icon for an existing `.exe` file as PNG bytes.
 ///
 /// Returns `None` when the file does not exist or icon extraction fails.
@@ -48,14 +53,19 @@ pub fn extract_exe_icon_png(exe_path: &str) -> Option<Vec<u8>> {
     let _com = ComGuard::sta();
     let wide: Vec<u16> = trimmed.encode_utf16().chain(Some(0)).collect();
     let mut shfi = SHFILEINFOW::default();
-    let ok = unsafe {
-        SHGetFileInfoW(
-            PCWSTR(wide.as_ptr()),
-            FILE_ATTRIBUTE_NORMAL,
-            Some(&mut shfi),
-            size_of::<SHFILEINFOW>() as u32,
-            SHGFI_ICON | SHGFI_LARGEICON,
-        )
+    let ok = {
+        let _guard = SHELL_ICON_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        unsafe {
+            SHGetFileInfoW(
+                PCWSTR(wide.as_ptr()),
+                FILE_ATTRIBUTE_NORMAL,
+                Some(&mut shfi),
+                size_of::<SHFILEINFOW>() as u32,
+                SHGFI_ICON | SHGFI_LARGEICON,
+            )
+        }
     };
     if ok == 0 || shfi.hIcon.is_invalid() {
         return None;

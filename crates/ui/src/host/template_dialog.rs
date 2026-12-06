@@ -710,4 +710,60 @@ mod tests {
             Some("Bob")
         );
     }
+
+    #[test]
+    fn wm_close_cancels_live_template_dialog_without_hanging() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        use win::com::ComGuard;
+        use windows::Win32::Foundation::BOOL;
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+        use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, PostMessageW};
+
+        unsafe extern "system" fn close_thread_dialog(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let posted = &*(lparam.0 as *const AtomicBool);
+            if PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok() {
+                posted.store(true, Ordering::Release);
+                return BOOL(0);
+            }
+            BOOL(1)
+        }
+
+        let _com = ComGuard::sta();
+        let tid = unsafe { GetCurrentThreadId() };
+        let done = Arc::new(AtomicBool::new(false));
+        let done_bg = Arc::clone(&done);
+
+        let closer = std::thread::spawn(move || {
+            let posted = AtomicBool::new(false);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !done_bg.load(Ordering::Acquire) && Instant::now() < deadline {
+                unsafe {
+                    let _ = EnumThreadWindows(
+                        tid,
+                        Some(close_thread_dialog),
+                        LPARAM(&posted as *const AtomicBool as isize),
+                    );
+                }
+                if posted.load(Ordering::Acquire) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        });
+
+        let prompts = vec![TemplateInputPrompt {
+            key: "token".into(),
+            label: "Token".into(),
+            default_value: "abc".into(),
+        }];
+        let result = show_template_dialog(&prompts, ThemeKind::Dark, "zh-CN");
+        done.store(true, Ordering::Release);
+        let _ = closer.join();
+
+        assert!(!result.confirmed);
+        assert!(result.values.is_empty());
+    }
 }

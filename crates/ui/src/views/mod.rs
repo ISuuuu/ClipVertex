@@ -64,9 +64,11 @@ impl<'a, 'b> ViewCtx<'a, 'b> {
         self.out.hit_clip_stack.clear();
         self.hovered_card_idx = None;
         self.hovered_card_rect = None;
+        self.actions_max_scroll = 0.0;
         self.pills_max_scroll_x = 0.0;
         self.out.hovered_card_id = None;
         self.out.hovered_card_rect = None;
+        self.out.actions_max_scroll = 0.0;
         self.out.pills_max_scroll_x = 0.0;
         self.out.pills_bar_rect = RectF::default();
     }

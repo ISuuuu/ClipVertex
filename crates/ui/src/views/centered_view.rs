@@ -7,8 +7,8 @@ use crate::views::icons::IconKind;
 use crate::views::sidebar_view::{draw_active_overlay, draw_category_pills, draw_settings_content};
 use crate::views::widgets::{
     draw_card, draw_external_batch_bar, draw_icon_btn, draw_multi_select_bar, draw_pill_btn,
-    draw_scrollbar, draw_text_input, draw_toast, draw_window_chrome, multi_select_bar_height,
-    ThemeRuntime,
+    draw_scrollbar, draw_search_input, draw_text_input, draw_toast, draw_window_chrome,
+    multi_select_bar_height, ThemeRuntime,
 };
 use crate::views::ViewCtx;
 
@@ -214,32 +214,15 @@ fn render_centered_inner(
     };
     let search_r = RectF::new(pad, y, search_w, 32.0);
     let search_state = st.search_input;
-    draw_text_input(
+    draw_search_input(
         c,
         st,
         &th,
         search_r,
-        FocusedField::Search,
         &search_state,
         tr(&lang, "SearchPlaceholder"),
-        Some(IconKind::Search),
-        false,
+        hover_pt,
     );
-    if !search_state.text.is_empty() {
-        let clr_r = RectF::new(search_r.x + search_r.w - 24.0, search_r.y + 5.0, 20.0, 22.0);
-        let h = hover_pt.map(|(x, y)| clr_r.contains(x, y)).unwrap_or(false);
-        draw_icon_btn(
-            c,
-            st,
-            &th,
-            clr_r,
-            IconKind::Close,
-            false,
-            false,
-            h,
-            UiCommand::ClearSearch,
-        );
-    }
 
     let note_r = RectF::new(dip_w - pad - btn_w, y, btn_w, 32.0);
     let ext_r = RectF::new(note_r.x - btn_gap - btn_w, y, btn_w, 32.0);

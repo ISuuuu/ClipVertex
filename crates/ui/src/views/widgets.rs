@@ -372,6 +372,13 @@ pub fn draw_slider_row(
     track_hit
 }
 
+struct TextInputOpts<'a> {
+    placeholder: &'a str,
+    leading_icon: Option<IconKind>,
+    multiline: bool,
+    trailing_pad: f32,
+}
+
 pub fn draw_text_input(
     c: &Canvas<'_>,
     st: &mut ViewCtx<'_, '_>,
@@ -383,6 +390,80 @@ pub fn draw_text_input(
     leading_icon: Option<IconKind>,
     multiline: bool,
 ) {
+    draw_text_input_inner(
+        c,
+        st,
+        th,
+        rect,
+        field,
+        state,
+        TextInputOpts {
+            placeholder,
+            leading_icon,
+            multiline,
+            trailing_pad: 10.0,
+        },
+    );
+}
+
+/// Search input with built-in clear button and trailing clearance so long
+/// queries and the text caret never collide with the close icon.
+pub fn draw_search_input(
+    c: &Canvas<'_>,
+    st: &mut ViewCtx<'_, '_>,
+    th: &ThemeRuntime,
+    rect: RectF,
+    state: &TextBufferView<'_>,
+    placeholder: &str,
+    hover_pt: Option<(f32, f32)>,
+) {
+    let trailing_pad = if state.text.is_empty() { 10.0 } else { 28.0 };
+    draw_text_input_inner(
+        c,
+        st,
+        th,
+        rect,
+        FocusedField::Search,
+        state,
+        TextInputOpts {
+            placeholder,
+            leading_icon: Some(IconKind::Search),
+            multiline: false,
+            trailing_pad,
+        },
+    );
+    if !state.text.is_empty() {
+        let clr_r = RectF::new(rect.x + rect.w - 24.0, rect.y + 5.0, 20.0, 22.0);
+        let h = hover_pt.map(|(x, y)| clr_r.contains(x, y)).unwrap_or(false);
+        draw_icon_btn(
+            c,
+            st,
+            th,
+            clr_r,
+            IconKind::Close,
+            false,
+            false,
+            h,
+            UiCommand::ClearSearch,
+        );
+    }
+}
+
+fn draw_text_input_inner(
+    c: &Canvas<'_>,
+    st: &mut ViewCtx<'_, '_>,
+    th: &ThemeRuntime,
+    rect: RectF,
+    field: FocusedField,
+    state: &TextBufferView<'_>,
+    opts: TextInputOpts<'_>,
+) {
+    let TextInputOpts {
+        placeholder,
+        leading_icon,
+        multiline,
+        trailing_pad,
+    } = opts;
     let focused = st.focused == field;
     c.fill_rounded(rect, 7.0, th.input_bg);
     c.stroke_rounded(
@@ -410,7 +491,7 @@ pub fn draw_text_input(
     let text_rect = RectF::new(
         tx,
         if multiline { rect.y + 6.0 } else { rect.y },
-        (rect.x + rect.w - tx - 10.0).max(16.0),
+        (rect.x + rect.w - tx - trailing_pad.max(10.0)).max(16.0),
         if multiline {
             (rect.h - 12.0).max(16.0)
         } else {
@@ -1317,7 +1398,7 @@ mod tests {
 
     use domain::models::{AppSettings, DbStats, ItemType, OcrStatus};
     use win::app_icon::extract_exe_icon_png;
-    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    use win::com::ComGuard;
 
     use super::*;
     use crate::contracts::{
@@ -1346,9 +1427,7 @@ mod tests {
 
     #[test]
     fn card_header_renders_source_icon_and_clamps_crowded_badges() {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        }
+        let _com = ComGuard::sta();
         let icon_path = temp_png_icon().expect("icon png");
         let gfx = GfxContext::new().expect("gfx");
         let settings = AppSettings::default();
@@ -1451,9 +1530,6 @@ mod tests {
         }
 
         let _ = std::fs::remove_file(icon_path);
-        unsafe {
-            CoUninitialize();
-        }
     }
 
     fn c_has_non_uniform_pixels(rgba: &[u8]) -> bool {
