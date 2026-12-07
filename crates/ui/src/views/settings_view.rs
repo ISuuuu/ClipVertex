@@ -6,8 +6,8 @@ use domain::models::{BackdropMode, MonitorStrategy, ThemeKind, WindowMode};
 use domain::theme::{get_spec, Rgba};
 
 use crate::contracts::{
-    FocusedField, FrameLayoutOutput, SettingPatch, SettingsTab, TextBufferView, UiCommand,
-    UiRenderModel, UpdateUiPhase,
+    BoolSetting, FocusedField, FrameLayoutOutput, SettingPatch, SettingsTab, TextBufferView,
+    UiCommand, UiRenderModel, UpdateUiPhase,
 };
 use crate::gfx::{Canvas, FontRole, RectF, TextAlign};
 use crate::views::icons::{draw_icon, IconKind};
@@ -575,7 +575,7 @@ enum CardRow<'a> {
         label: &'a str,
         hint: Option<&'a str>,
         checked: bool,
-        action: UiCommand,
+        setting: BoolSetting,
     },
     Segmented(SegRowData<'a>),
     SliderWithPresets {
@@ -847,17 +847,13 @@ fn build_tab_cards<'a>(
                         label: tr(lang, "StartWithWindows"),
                         hint: None,
                         checked: s.start_with_windows,
-                        action: UiCommand::UpdateSetting(SettingPatch::StartWithWindows(
-                            !s.start_with_windows,
-                        )),
+                        setting: BoolSetting::StartWithWindows,
                     },
                     CardRow::Toggle {
                         label: tr(lang, "ChkHideTrayTaskbar"),
                         hint: None,
                         checked: s.hide_tray_and_taskbar,
-                        action: UiCommand::UpdateSetting(SettingPatch::HideTrayAndTaskbar(
-                            !s.hide_tray_and_taskbar,
-                        )),
+                        setting: BoolSetting::HideTrayAndTaskbar,
                     },
                 ],
             });
@@ -973,9 +969,7 @@ fn build_tab_cards<'a>(
                         label: tr(lang, "ChkHoverPreview"),
                         hint: None,
                         checked: s.enable_hover_preview,
-                        action: UiCommand::UpdateSetting(SettingPatch::HoverPreview(
-                            !s.enable_hover_preview,
-                        )),
+                        setting: BoolSetting::HoverPreview,
                     },
                     seg_row(
                         c,
@@ -1023,9 +1017,7 @@ fn build_tab_cards<'a>(
                         label: tr(lang, "DeactivateTitle"),
                         hint: None,
                         checked: s.hide_on_deactivate,
-                        action: UiCommand::UpdateSetting(SettingPatch::HideOnDeactivate(
-                            !s.hide_on_deactivate,
-                        )),
+                        setting: BoolSetting::HideOnDeactivate,
                     },
                 ],
             });
@@ -1093,9 +1085,7 @@ fn build_tab_cards<'a>(
                         label: tr(lang, "ChkSoundEffects"),
                         hint: None,
                         checked: s.enable_sound_effects,
-                        action: UiCommand::UpdateSetting(SettingPatch::SoundEffects(
-                            !s.enable_sound_effects,
-                        )),
+                        setting: BoolSetting::SoundEffects,
                     }],
                 },
             ]
@@ -1110,17 +1100,13 @@ fn build_tab_cards<'a>(
                         label: tr(lang, "ChkFullscreenDnd"),
                         hint: None,
                         checked: s.enable_fullscreen_dnd,
-                        action: UiCommand::UpdateSetting(SettingPatch::FullscreenDnd(
-                            !s.enable_fullscreen_dnd,
-                        )),
+                        setting: BoolSetting::FullscreenDnd,
                     },
                     CardRow::Toggle {
                         label: tr(lang, "ChkManualDnd"),
                         hint: None,
                         checked: s.is_manual_dnd_mode,
-                        action: UiCommand::UpdateSetting(SettingPatch::ManualDnd(
-                            !s.is_manual_dnd_mode,
-                        )),
+                        setting: BoolSetting::ManualDnd,
                     },
                 ],
             },
@@ -1132,17 +1118,13 @@ fn build_tab_cards<'a>(
                         label: tr(lang, "ChkAutoMaskSensitive"),
                         hint: Some(tr(lang, "AutoMaskHint")),
                         checked: s.auto_mask_sensitive_data,
-                        action: UiCommand::UpdateSetting(SettingPatch::AutoMask(
-                            !s.auto_mask_sensitive_data,
-                        )),
+                        setting: BoolSetting::AutoMask,
                     },
                     CardRow::Toggle {
                         label: tr(lang, "ChkIgnorePasswordManagers"),
                         hint: None,
                         checked: s.ignore_password_managers,
-                        action: UiCommand::UpdateSetting(SettingPatch::IgnorePasswordManagers(
-                            !s.ignore_password_managers,
-                        )),
+                        setting: BoolSetting::IgnorePasswordManagers,
                     },
                     CardRow::TextInput {
                         label: tr(lang, "PrivacyBlacklistLabel"),
@@ -1173,9 +1155,7 @@ fn build_tab_cards<'a>(
                             label: tr(lang, "ChkDeduplicateOnCopy"),
                             hint: None,
                             checked: s.deduplicate_on_copy,
-                            action: UiCommand::UpdateSetting(SettingPatch::Deduplicate(
-                                !s.deduplicate_on_copy,
-                            )),
+                            setting: BoolSetting::Deduplicate,
                         },
                         seg_row(
                             c,
@@ -1247,9 +1227,7 @@ fn build_tab_cards<'a>(
                             label: tr(lang, "FollowAppDirCheck"),
                             hint: None,
                             checked: s.follow_app_directory,
-                            action: UiCommand::UpdateSetting(SettingPatch::FollowAppDir(
-                                !s.follow_app_directory,
-                            )),
+                            setting: BoolSetting::FollowAppDir,
                         },
                         CardRow::StoragePath {
                             label: tr(lang, "StoragePathLabel"),
@@ -1312,9 +1290,27 @@ fn build_tab_cards<'a>(
                 0.0
             } else if status_line.is_empty() {
                 20.0
-            } else {
+            } else if upd.phase == UpdateUiPhase::Available && !upd.version.is_empty() {
+                let ver_diff = format!("v{} -> v{}", domain::APP_VERSION, upd.version);
+                let ver_w = c
+                    .gfx
+                    .measure_text_width(&ver_diff, FontRole::Mono10)
+                    .min(inner_w * 0.45);
+                let avail_w = (inner_w - ver_w - 8.0).max(40.0);
                 c.gfx
-                    .measure_text_height(&status_line, FontRole::Ui105, inner_w)
+                    .measure_text_height(&status_line, FontRole::Ui115Med, avail_w)
+                    .max(20.0)
+            } else {
+                let role = if matches!(
+                    upd.phase,
+                    UpdateUiPhase::UpToDate | UpdateUiPhase::ReadyToInstall
+                ) {
+                    FontRole::Ui115Med
+                } else {
+                    FontRole::Ui105
+                };
+                c.gfx
+                    .measure_text_height(&status_line, role, inner_w)
                     .max(20.0)
             };
             let show_bar = matches!(
@@ -1346,9 +1342,7 @@ fn build_tab_cards<'a>(
                         label: tr(lang, "ChkAutoCheckUpdate"),
                         hint: None,
                         checked: s.auto_check_update,
-                        action: UiCommand::UpdateSetting(SettingPatch::AutoCheckUpdate(
-                            !s.auto_check_update,
-                        )),
+                        setting: BoolSetting::AutoCheckUpdate,
                     },
                     CardRow::InlineUpdate {
                         height: inline_h,
@@ -1473,7 +1467,7 @@ fn draw_card_row(
             label,
             hint,
             checked,
-            action,
+            setting,
         } => {
             let hit_r = RectF::new(card_r.x + 4.0, row_r.y + 2.0, card_r.w - 8.0, row_r.h - 4.0);
             let hov = hover_pt
@@ -1510,6 +1504,12 @@ fn draw_card_row(
                     true,
                 );
             }
+            let progress = st
+                .switch_anims
+                .iter()
+                .find(|(s, _)| *s == *setting)
+                .map(|(_, t)| *t)
+                .unwrap_or(if *checked { 1.0 } else { 0.0 });
             draw_switch(
                 c,
                 th,
@@ -1519,9 +1519,9 @@ fn draw_card_row(
                     32.0,
                     18.0,
                 ),
-                *checked,
+                progress,
             );
-            st.push_hit(hit_r, action.clone(), true);
+            st.push_hit(hit_r, UiCommand::ToggleSetting(*setting), true);
         }
 
         CardRow::Segmented(seg) => {
@@ -2495,20 +2495,37 @@ fn draw_markdown_blocks(
     }
 }
 
-fn draw_switch(c: &Canvas<'_>, th: &ThemeRuntime, sw: RectF, checked: bool) {
-    let track_col = if checked {
-        th.accent
-    } else if th.spec.is_light {
+fn lerp_rgba(a: Rgba, b: Rgba, t: f32) -> Rgba {
+    let ch = |x: u8, y: u8| -> u8 {
+        (x as f32 + (y as f32 - x as f32) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    Rgba::new(ch(a.r, b.r), ch(a.g, b.g), ch(a.b, b.b), ch(a.a, b.a))
+}
+
+fn draw_switch(c: &Canvas<'_>, th: &ThemeRuntime, sw: RectF, progress: f32) {
+    let off_col = if th.spec.is_light {
         Rgba::new(0xCB, 0xCB, 0xD2, 255)
     } else {
         Rgba::new(0x34, 0x34, 0x3E, 255)
     };
-    c.fill_rounded(sw, 9.0, track_col);
-    let kx = if checked {
-        sw.x + sw.w - 9.0
+    let t = if progress.is_finite() {
+        progress.clamp(0.0, 1.0)
     } else {
-        sw.x + 9.0
+        0.0
     };
+    let (track_col, kx) = if t <= 0.0 {
+        (off_col, sw.x + 9.0)
+    } else if t >= 1.0 {
+        (th.accent, sw.x + sw.w - 9.0)
+    } else {
+        (
+            lerp_rgba(off_col, th.accent, t),
+            (sw.x + 9.0) + (sw.w - 18.0) * t,
+        )
+    };
+    c.fill_rounded(sw, 9.0, track_col);
     c.fill_circle(kx, sw.y + sw.h * 0.5, 6.5, Rgba::new(255, 255, 255, 255));
 }
 
@@ -2854,10 +2871,10 @@ mod tests {
                 .hit_zones
                 .iter()
                 .any(|z| z.command == UiCommand::SliderSidebarHeight));
-            assert!(out_gen.hit_zones.iter().any(|z| matches!(
-                z.command,
-                UiCommand::UpdateSetting(SettingPatch::HoverPreview(_))
-            )));
+            assert!(out_gen
+                .hit_zones
+                .iter()
+                .any(|z| z.command == UiCommand::ToggleSetting(BoolSetting::HoverPreview)));
 
             let centered_settings = AppSettings {
                 window_mode: WindowMode::Centered,
@@ -2898,10 +2915,10 @@ mod tests {
                 .hit_zones
                 .iter()
                 .any(|z| z.command == UiCommand::SliderOpacity));
-            assert!(out_app.hit_zones.iter().any(|z| matches!(
-                z.command,
-                UiCommand::UpdateSetting(SettingPatch::SoundEffects(_))
-            )));
+            assert!(out_app
+                .hit_zones
+                .iter()
+                .any(|z| z.command == UiCommand::ToggleSetting(BoolSetting::SoundEffects)));
 
             let out_priv = render_settings_at(
                 &gfx,
@@ -2913,10 +2930,10 @@ mod tests {
                 .hit_zones
                 .iter()
                 .any(|z| z.command == UiCommand::FocusField(FocusedField::Blacklist)));
-            assert!(out_priv.hit_zones.iter().any(|z| matches!(
-                z.command,
-                UiCommand::UpdateSetting(SettingPatch::AutoMask(_))
-            )));
+            assert!(out_priv
+                .hit_zones
+                .iter()
+                .any(|z| z.command == UiCommand::ToggleSetting(BoolSetting::AutoMask)));
 
             let out_data = render_settings_at(
                 &gfx,
@@ -3236,5 +3253,157 @@ let ok = true;
             .hit_zones
             .iter()
             .any(|z| z.command == UiCommand::OverlayCancel));
+    }
+
+    #[test]
+    fn all_12_bool_settings_emit_toggle_commands() {
+        let _com = ComGuard::sta();
+        let gfx = GfxContext::new().expect("gfx");
+        let stats = DbStats::default();
+        let settings = AppSettings {
+            window_mode: WindowMode::Sidebar,
+            ..Default::default()
+        };
+
+        let expected: [(SettingsTab, &[BoolSetting]); 5] = [
+            (
+                SettingsTab::General,
+                &[
+                    BoolSetting::StartWithWindows,
+                    BoolSetting::HideTrayAndTaskbar,
+                    BoolSetting::HoverPreview,
+                    BoolSetting::HideOnDeactivate,
+                ],
+            ),
+            (SettingsTab::Appearance, &[BoolSetting::SoundEffects]),
+            (
+                SettingsTab::Privacy,
+                &[
+                    BoolSetting::FullscreenDnd,
+                    BoolSetting::ManualDnd,
+                    BoolSetting::AutoMask,
+                    BoolSetting::IgnorePasswordManagers,
+                ],
+            ),
+            (
+                SettingsTab::Data,
+                &[BoolSetting::Deduplicate, BoolSetting::FollowAppDir],
+            ),
+            (SettingsTab::About, &[BoolSetting::AutoCheckUpdate]),
+        ];
+
+        let mut total_checked = 0;
+        for (tab, bool_settings) in expected {
+            let out = render_settings_at(
+                &gfx,
+                &settings_model(&settings, &stats, "zh-CN", tab),
+                760.0,
+                900.0,
+            );
+            for &setting in bool_settings {
+                assert!(
+                    out.hit_zones
+                        .iter()
+                        .any(|z| z.command == UiCommand::ToggleSetting(setting)),
+                    "missing ToggleSetting({setting:?}) in {tab:?}"
+                );
+                total_checked += 1;
+            }
+        }
+        assert_eq!(total_checked, 12);
+    }
+
+    #[test]
+    fn switch_animation_progress_renders_in_light_and_dark_themes() {
+        let _com = ComGuard::sta();
+        let gfx = GfxContext::new().expect("gfx");
+        let stats = DbStats::default();
+
+        let anims = [
+            (BoolSetting::StartWithWindows, 0.25),
+            (BoolSetting::HideTrayAndTaskbar, 0.5),
+            (BoolSetting::HoverPreview, 0.75),
+            (BoolSetting::HideOnDeactivate, 0.0),
+        ];
+
+        for theme in [ThemeKind::Light, ThemeKind::Dark] {
+            let settings = AppSettings {
+                theme_mode: theme,
+                window_mode: WindowMode::Centered,
+                ..Default::default()
+            };
+            let mut model = settings_model(&settings, &stats, "zh-CN", SettingsTab::General);
+            model.switch_anims = &anims;
+
+            let mut out = FrameLayoutOutput::default();
+            gfx.render_offscreen_rgba(SETTINGS_WIN_DIP_W as u32, 760, 1.0, |c| {
+                render_settings_window(c, &model, &mut out, SETTINGS_WIN_DIP_W, 760.0, None);
+            })
+            .expect("render animated switches");
+
+            for setting in [
+                BoolSetting::StartWithWindows,
+                BoolSetting::HideTrayAndTaskbar,
+                BoolSetting::HoverPreview,
+                BoolSetting::HideOnDeactivate,
+            ] {
+                let zone = out
+                    .hit_zones
+                    .iter()
+                    .find(|z| z.command == UiCommand::ToggleSetting(setting))
+                    .unwrap_or_else(|| panic!("missing hit zone for {setting:?} in {theme:?}"));
+                assert!(zone.rect.w > 0.0 && zone.rect.h > 0.0);
+                assert!(zone.hand_cursor);
+            }
+        }
+    }
+
+    #[test]
+    fn available_update_status_height_accounts_for_version_diff_and_font_role() {
+        let _com = ComGuard::sta();
+        let gfx = GfxContext::new().expect("gfx");
+        let settings = AppSettings::default();
+        let stats = DbStats::default();
+
+        let mut model = settings_model(&settings, &stats, "zh-CN", SettingsTab::About);
+        model.update = UpdateView {
+            phase: UpdateUiPhase::Available,
+            has_available: true,
+            version: "99.99.99-rc.12345",
+            install_kind_key: "UpdateInstallKindPortable",
+            ..UpdateView::default()
+        };
+
+        let mut out = FrameLayoutOutput::default();
+        let inner_w = 240.0_f32;
+        gfx.render_offscreen_rgba(320, 600, 1.0, |c| {
+            let st = ViewCtx::new(&model, &mut out);
+            let cards = build_tab_cards(c, &st, "zh-CN", SettingsTab::About, inner_w, false);
+            let inline_status_h = cards[0]
+                .rows
+                .iter()
+                .find_map(|r| match r {
+                    CardRow::InlineUpdate { status_h, .. } => Some(*status_h),
+                    _ => None,
+                })
+                .expect("inline update row");
+
+            let status_line = inline_update_status_line("zh-CN", &model.update);
+            let ver_diff = format!("v{} -> v{}", domain::APP_VERSION, model.update.version);
+            let ver_w = c
+                .gfx
+                .measure_text_width(&ver_diff, FontRole::Mono10)
+                .min(inner_w * 0.45);
+            let expected_h = c
+                .gfx
+                .measure_text_height(
+                    &status_line,
+                    FontRole::Ui115Med,
+                    (inner_w - ver_w - 8.0).max(40.0),
+                )
+                .max(20.0);
+            assert!((inline_status_h - expected_h).abs() < 0.01);
+        })
+        .expect("measure available update status height");
     }
 }
