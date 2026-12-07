@@ -51,6 +51,17 @@ jobs:
           "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           Write-Host "发布版本：$version"
 
+      - name: 格式检查
+        run: cargo fmt --all -- --check
+
+      - name: Clippy 检查
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: 单元测试
+        run: cargo test --workspace
+
+      # Golden 图像（sidebar_settings）里含有版本号徽标，因此测试必须使用仓库版本号运行，
+      # 版本号注入放在测试之后、构建之前，避免 golden 与 tag 版本不一致。
       - name: 同步版本号到 Cargo.toml 与 app.rc
         shell: pwsh
         run: |
@@ -80,14 +91,6 @@ jobs:
           [IO.File]::WriteAllText($rcPath, $rc, $utf8)
           Write-Host "已同步版本号：Cargo.toml / app.rc -> $num"
 
-      - name: 格式检查
-        run: cargo fmt --all -- --check
-
-      - name: Clippy 检查
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: 单元测试
-        run: cargo test --workspace
 
       - name: 构建 Release
         run: cargo build -p app --release
