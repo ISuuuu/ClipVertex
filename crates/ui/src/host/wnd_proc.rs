@@ -44,9 +44,10 @@ use crate::gfx::{Canvas, GfxContext};
 use crate::host::commands;
 use crate::host::state::{HostState, TIMER_SETTINGS_FLUSH, TIMER_TOAST_EXPIRE};
 use crate::host::types::{
-    LanInboundEvent, WorkerRequest, TIMER_AUTO_UPDATE_CHECK, TIMER_CLICK_OUTSIDE, TIMER_EDGE_POLL,
-    TIMER_EXPIRY_CLEANUP, TIMER_HOVER_PREVIEW, TIMER_HW_SYNC, TIMER_IDLE_TRIM, TIMER_MEM_REFRESH,
-    TIMER_UPDATE_BLINK, WM_APP_ANIM_TICK, WM_APP_BACKFILL_DONE, WM_APP_BACKFILL_PROGRESS,
+    LanInboundEvent, WorkerRequest, TIMER_AUTOSTART_SYNC, TIMER_AUTO_UPDATE_CHECK,
+    TIMER_CLICK_OUTSIDE, TIMER_EDGE_POLL, TIMER_EXPIRY_CLEANUP, TIMER_HOVER_PREVIEW, TIMER_HW_SYNC,
+    TIMER_IDLE_TRIM, TIMER_MEM_REFRESH, TIMER_TRAY_TASKBAR_SYNC, TIMER_UPDATE_BLINK,
+    WM_APP_ANIM_TICK, WM_APP_AUTOSTART_RESULT, WM_APP_BACKFILL_DONE, WM_APP_BACKFILL_PROGRESS,
     WM_APP_HARDWARE_SYNC, WM_APP_LAN_EVENT, WM_APP_OCR_DONE, WM_APP_OUTSIDE_CLICK,
     WM_APP_TRAY_EVENT, WM_APP_UPDATE_EVENT, WM_APP_WORKER_EVENT,
 };
@@ -173,7 +174,9 @@ pub(crate) fn paint(state: &mut HostState) {
     state.rt = rt;
     state.layout = layout;
     state.list_max_scroll = state.layout.list_max_scroll;
-    state.settings_max_scroll = state.layout.settings_max_scroll;
+    if !state.settings_win.is_open() {
+        state.settings_max_scroll = state.layout.settings_max_scroll;
+    }
     state.actions_max_scroll = state.layout.actions_max_scroll;
     state.pills_max_scroll_x = state.layout.pills_max_scroll_x;
     state.hovered_card_rect = state.layout.hovered_card_rect;
@@ -687,6 +690,9 @@ fn on_key_down(host: &Rc<RefCell<HostState>>, wparam: WPARAM) {
             return;
         };
         let state = &mut *guard;
+        if state.focused == FocusedField::Blacklist && state.settings_win.is_open() {
+            return;
+        }
 
         if key == VK_ESCAPE.0 {
             state.cancel_hover_preview();
@@ -954,7 +960,9 @@ fn on_char(host: &Rc<RefCell<HostState>>, code: u32) {
         return;
     };
     let state = &mut *guard;
-    if state.focused == FocusedField::None {
+    if state.focused == FocusedField::None
+        || (state.focused == FocusedField::Blacklist && state.settings_win.is_open())
+    {
         return;
     }
     let Some(buffer) = state.focused_buffer_mut() else {
@@ -991,7 +999,7 @@ fn on_timer(host: &Rc<RefCell<HostState>>, timer: usize) {
         TIMER_EDGE_POLL => state.poll_edge_wake(),
         TIMER_MEM_REFRESH => {
             state.memory_text = win::memory::get_formatted_memory_usage();
-            if state.visible {
+            if state.visible || state.has_active_settings_window() {
                 state.invalidate();
             }
         }
@@ -1030,13 +1038,16 @@ fn on_timer(host: &Rc<RefCell<HostState>>, timer: usize) {
             state.start_update_check(false);
         }
         TIMER_UPDATE_BLINK => {
-            if (state.visible || state.settings_win.is_open()) && state.update.has_available() {
+            if (state.visible || state.has_active_settings_window()) && state.update.has_available()
+            {
                 state.update.blink_on = !state.update.blink_on;
                 state.invalidate();
             } else {
                 state.sync_update_blink_timer();
             }
         }
+        TIMER_TRAY_TASKBAR_SYNC => state.flush_tray_taskbar_sync(),
+        TIMER_AUTOSTART_SYNC => state.dispatch_pending_autostart_sync(),
         _ => {}
     }
 }
@@ -1245,7 +1256,7 @@ fn on_activate(host: &Rc<RefCell<HostState>>, wparam: WPARAM, lparam: LPARAM) {
         || state.dragging_slider.is_some()
         || state.slide_anim.is_some()
         || state.overlay != ActiveOverlay::None
-        || state.settings_win.is_open()
+        || state.has_active_settings_window()
         || state.shown_at.elapsed().as_millis() < 350
     {
         return;
@@ -1480,12 +1491,21 @@ fn on_set_cursor(host: &Rc<RefCell<HostState>>, lparam: LPARAM) -> bool {
 }
 
 fn on_close(host: &Rc<RefCell<HostState>>) {
-    {
+    let settings_hwnd = {
         if let Ok(mut guard) = host.try_borrow_mut() {
+            let sh = guard.take_settings_hwnd_for_destroy();
             guard.shutdown();
+            sh
+        } else {
+            None
+        }
+    };
+    // Destroy only after the borrow has been released (audit M-01).
+    if let Some(sh) = settings_hwnd {
+        unsafe {
+            let _ = DestroyWindow(sh);
         }
     }
-    // Destroy only after the borrow has been released (audit M-01).
     let hwnd = {
         let Ok(guard) = host.try_borrow() else {
             return;
@@ -1753,6 +1773,14 @@ pub(crate) unsafe extern "system" fn main_wnd_proc(
                     if guard.drain_update_events() {
                         guard.invalidate();
                     }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_AUTOSTART_RESULT => {
+            if let Some(host) = host_from(hwnd) {
+                if let Ok(mut guard) = host.try_borrow_mut() {
+                    guard.drain_autostart_results();
                 }
             }
             LRESULT(0)

@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use domain::models::{now_iso_string, ClipboardItem, ItemType, ThemeKind, WindowMode};
-use ui::contracts::{ActiveOverlay, FocusedField, SettingPatch, SidebarView, UiCommand};
+use ui::contracts::{
+    ActiveOverlay, BoolSetting, FocusedField, SettingPatch, SettingsTab, SidebarView, UiCommand,
+};
 use ui::host::commands;
 use ui::host::state::{HostState, SETTINGS_SAVE_DEBOUNCE};
 use ui::host::types::{ClipboardCapturePayload, WorkerRequest, WorkerResponse};
@@ -1058,5 +1060,287 @@ fn toggle_lan_shows_http_risk_notice_and_allows_http_with_legacy_pin() {
         assert!(toast.contains(domain::i18n::tr(&guard.lang, "LanSyncHttpRiskNotice")));
         guard.lan_flow.stop();
     }
+    drop(host);
+}
+
+#[test]
+fn toggle_setting_rapid_clicks_flip_precisely_and_start_switch_anims() {
+    let mut state = build_state("toggle_rapid_clicks");
+    state.config.self_test = true;
+    // Verify FollowAppDir starts aligned with app dir so toggling takes the 0-IO fast path.
+    assert!(
+        !state.settings_mgr.needs_follow_app_dir_migration(false),
+        "disabling follow_app_directory must not require migration"
+    );
+    assert!(
+        !state.settings_mgr.needs_follow_app_dir_migration(true),
+        "enabling follow_app_directory on the default dir must not require migration"
+    );
+
+    let host = Rc::new(RefCell::new(state));
+    let targets = [
+        BoolSetting::SoundEffects,
+        BoolSetting::AutoMask,
+        BoolSetting::StartWithWindows,
+        BoolSetting::HideTrayAndTaskbar,
+        BoolSetting::FollowAppDir,
+    ];
+
+    for setting in targets {
+        let initial = setting.get(&host.borrow().settings_mgr.settings);
+
+        // 3 rapid clicks (odd) -> flipped once.
+        for _ in 0..3 {
+            commands::dispatch(&host, UiCommand::ToggleSetting(setting));
+        }
+        {
+            let st = host.borrow();
+            assert_eq!(
+                setting.get(&st.settings_mgr.settings),
+                !initial,
+                "odd rapid toggles must flip {setting:?}"
+            );
+            assert!(
+                st.settings_win
+                    .switch_anims
+                    .iter()
+                    .any(|(s, _)| *s == setting),
+                "switch_anims must track {setting:?}"
+            );
+            assert!(
+                st.settings_win
+                    .switch_anim_snapshot
+                    .iter()
+                    .any(|(s, _)| *s == setting),
+                "switch_anim_snapshot must track {setting:?}"
+            );
+        }
+
+        // 4th click (even) -> restored to initial.
+        commands::dispatch(&host, UiCommand::ToggleSetting(setting));
+        {
+            let st = host.borrow();
+            assert_eq!(
+                setting.get(&st.settings_mgr.settings),
+                initial,
+                "even rapid toggles must restore {setting:?}"
+            );
+            assert!(
+                st.settings_win
+                    .switch_anims
+                    .iter()
+                    .any(|(s, _)| *s == setting),
+                "switch_anims must stay active after even toggle of {setting:?}"
+            );
+        }
+    }
+    drop(host);
+}
+
+#[test]
+fn open_update_in_settings_reuses_single_instance_and_switches_to_about() {
+    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, ShowWindow, SW_MINIMIZE};
+
+    let _com = win::com::ComGuard::sta();
+    let mut state = build_state("update_in_settings");
+    state.update.check_in_flight = true;
+    let host = Rc::new(RefCell::new(state));
+
+    commands::dispatch(&host, UiCommand::OpenSettings);
+    let first_hwnd = {
+        let st = host.borrow();
+        assert!(st.settings_win.is_open());
+        st.settings_win.hwnd
+    };
+
+    commands::dispatch(&host, UiCommand::SelectSettingsTab(SettingsTab::Appearance));
+    host.borrow_mut().settings_scroll_y = 75.0;
+    unsafe {
+        let _ = ShowWindow(first_hwnd, SW_MINIMIZE);
+    }
+    assert!(unsafe { IsIconic(first_hwnd).as_bool() });
+
+    commands::dispatch(&host, UiCommand::OpenUpdateOverlay);
+    {
+        let st = host.borrow();
+        assert!(st.settings_win.is_open());
+        assert_eq!(
+            st.settings_win.hwnd, first_hwnd,
+            "open_update_in_settings must reuse the single settings window"
+        );
+        assert!(
+            !unsafe { IsIconic(first_hwnd).as_bool() },
+            "open_update_in_settings must restore a minimized settings window"
+        );
+        assert_eq!(st.settings_tab, SettingsTab::About);
+        assert_eq!(st.settings_scroll_y, 0.0);
+        assert_eq!(st.overlay, ActiveOverlay::None);
+    }
+
+    commands::dispatch(&host, UiCommand::CloseSettings);
+    assert!(!host.borrow().settings_win.is_open());
+    drop(host);
+}
+
+#[test]
+fn changing_language_syncs_live_settings_window_title() {
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowTextW;
+
+    fn read_window_title(hwnd: HWND) -> String {
+        let mut buf = [0u16; 256];
+        let len = unsafe { GetWindowTextW(hwnd, &mut buf) } as usize;
+        String::from_utf16_lossy(&buf[..len])
+    }
+
+    let _com = win::com::ComGuard::sta();
+    let mut state = build_state("lang_title_sync");
+    state.config.self_test = true;
+    let host = Rc::new(RefCell::new(state));
+
+    commands::dispatch(&host, UiCommand::OpenSettings);
+    let settings_hwnd = host.borrow().settings_win.hwnd;
+    assert!(!settings_hwnd.0.is_null());
+    assert_eq!(
+        read_window_title(settings_hwnd),
+        format!(
+            "{} - {}",
+            domain::i18n::tr("zh-CN", "AppTitle"),
+            domain::i18n::tr("zh-CN", "SettingsTitle")
+        )
+    );
+
+    commands::dispatch(
+        &host,
+        UiCommand::UpdateSetting(SettingPatch::Language("en-US".to_string())),
+    );
+    assert_eq!(
+        read_window_title(settings_hwnd),
+        format!(
+            "{} - {}",
+            domain::i18n::tr("en-US", "AppTitle"),
+            domain::i18n::tr("en-US", "SettingsTitle")
+        )
+    );
+
+    commands::dispatch(
+        &host,
+        UiCommand::UpdateSetting(SettingPatch::Language("zh-CN".to_string())),
+    );
+    assert_eq!(
+        read_window_title(settings_hwnd),
+        format!(
+            "{} - {}",
+            domain::i18n::tr("zh-CN", "AppTitle"),
+            domain::i18n::tr("zh-CN", "SettingsTitle")
+        )
+    );
+
+    commands::dispatch(&host, UiCommand::CloseSettings);
+    drop(host);
+}
+
+#[test]
+fn toggle_hide_tray_and_taskbar_updates_ex_style_and_coalesces_sync() {
+    use windows::core::w;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, GetWindowLongPtrW, GWL_EXSTYLE, HMENU, WS_EX_APPWINDOW,
+        WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+
+    struct DummyHwndGuard(HWND);
+    impl Drop for DummyHwndGuard {
+        fn drop(&mut self) {
+            if !self.0 .0.is_null() {
+                unsafe {
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
+    }
+
+    let hwnd = unsafe {
+        let instance = GetModuleHandleW(None).expect("module");
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("STATIC"),
+            w!("ClipVertexFastTrayTest"),
+            WS_POPUP,
+            -32000,
+            0,
+            240,
+            180,
+            HWND::default(),
+            HMENU::default(),
+            instance,
+            None,
+        )
+        .expect("CreateWindowExW")
+    };
+    let _hwnd_guard = DummyHwndGuard(hwnd);
+
+    let root = temp_root("fast_toggle_tray");
+    let config = HostRuntimeConfig::new(root.clone(), root);
+    let state = HostState::try_new(config, hwnd).expect("host state");
+    let host = Rc::new(RefCell::new(state));
+
+    commands::dispatch(
+        &host,
+        UiCommand::UpdateSetting(SettingPatch::WindowMode(WindowMode::Centered)),
+    );
+    {
+        let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 };
+        assert_ne!(ex_style & WS_EX_APPWINDOW.0, 0);
+        assert_eq!(ex_style & WS_EX_TOOLWINDOW.0, 0);
+        assert!(!host.borrow().pending_tray_taskbar_sync);
+    }
+
+    // Rapid toggles immediately update GWL_EXSTYLE and coalesce Explorer IPC via pending flag.
+    commands::dispatch(
+        &host,
+        UiCommand::ToggleSetting(BoolSetting::HideTrayAndTaskbar),
+    );
+    {
+        let st = host.borrow();
+        assert!(st.settings_mgr.settings.hide_tray_and_taskbar);
+        assert!(st.pending_tray_taskbar_sync);
+        let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 };
+        assert_eq!(ex_style & WS_EX_APPWINDOW.0, 0);
+        assert_ne!(ex_style & WS_EX_TOOLWINDOW.0, 0);
+    }
+
+    commands::dispatch(
+        &host,
+        UiCommand::ToggleSetting(BoolSetting::HideTrayAndTaskbar),
+    );
+    {
+        let st = host.borrow();
+        assert!(!st.settings_mgr.settings.hide_tray_and_taskbar);
+        assert!(st.pending_tray_taskbar_sync);
+        let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 };
+        assert_ne!(ex_style & WS_EX_APPWINDOW.0, 0);
+        assert_eq!(ex_style & WS_EX_TOOLWINDOW.0, 0);
+    }
+
+    commands::dispatch(
+        &host,
+        UiCommand::ToggleSetting(BoolSetting::HideTrayAndTaskbar),
+    );
+    {
+        let st = host.borrow();
+        assert!(st.settings_mgr.settings.hide_tray_and_taskbar);
+        assert!(st.pending_tray_taskbar_sync);
+        let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 };
+        assert_eq!(ex_style & WS_EX_APPWINDOW.0, 0);
+        assert_ne!(ex_style & WS_EX_TOOLWINDOW.0, 0);
+    }
+
+    host.borrow_mut().flush_tray_taskbar_sync();
+    {
+        let st = host.borrow();
+        assert!(!st.pending_tray_taskbar_sync);
+        assert!(st.tray.is_none());
+    }
+
     drop(host);
 }

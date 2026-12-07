@@ -68,7 +68,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
-use crate::contracts::{ActiveOverlay, FocusedField, SidebarView, UpdateUiPhase};
+use crate::contracts::{ActiveOverlay, BoolSetting, FocusedField, SidebarView, UpdateUiPhase};
 use crate::host::state::{HostState, SlideAnim, TIMER_SETTINGS_FLUSH, TIMER_TOAST_EXPIRE};
 pub use state::HostState as PublicHostState;
 pub use types::*;
@@ -1085,7 +1085,7 @@ impl HostState {
         self.edge_dwell_ticks = 0;
         if self.is_pinned
             || self.overlay != ActiveOverlay::None
-            || self.settings_win.is_open()
+            || self.has_active_settings_window()
             || self.shown_at.elapsed().as_millis() < 260
         {
             self.auto_retract_ticks = 0;
@@ -1125,7 +1125,7 @@ impl HostState {
             || self.is_pinned
             || self.in_modal
             || self.overlay != ActiveOverlay::None
-            || self.settings_win.is_open()
+            || self.has_active_settings_window()
             || self.dragging_slider.is_some()
             || self.slide_anim.is_some()
             || self.hwnd.0.is_null()
@@ -1271,7 +1271,7 @@ impl HostState {
         }
     }
 
-    pub(crate) fn apply_taskbar_visibility_change(&mut self) {
+    pub(crate) fn apply_taskbar_ex_style(&self) {
         if self.hwnd.0.is_null() || self.is_sidebar() {
             return;
         }
@@ -1286,8 +1286,183 @@ impl HostState {
             if next_ex != cur_ex {
                 SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, next_ex);
             }
+        }
+    }
+
+    pub(crate) fn sync_taskbar_button_ipc(&self) {
+        if self.hwnd.0.is_null() || self.is_sidebar() {
+            return;
+        }
+        let hide = self.settings_mgr.settings.hide_tray_and_taskbar;
+        unsafe {
             if self.visible && IsWindowVisible(self.hwnd).as_bool() {
                 let _ = set_taskbar_button_visible(self.hwnd, !hide);
+            }
+        }
+    }
+
+    pub(crate) fn apply_taskbar_visibility_change(&mut self) {
+        self.apply_taskbar_ex_style();
+        self.sync_taskbar_button_ipc();
+    }
+
+    pub(crate) fn cancel_pending_tray_taskbar_sync(&mut self) {
+        self.pending_tray_taskbar_sync = false;
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_TRAY_TASKBAR_SYNC);
+            }
+        }
+    }
+
+    pub(crate) fn schedule_tray_taskbar_sync(&mut self) {
+        self.pending_tray_taskbar_sync = true;
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = SetTimer(
+                    self.hwnd,
+                    TIMER_TRAY_TASKBAR_SYNC,
+                    EXPLORER_SYNC_DEBOUNCE_MS,
+                    None,
+                );
+            }
+        }
+    }
+
+    pub fn flush_tray_taskbar_sync(&mut self) {
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_TRAY_TASKBAR_SYNC);
+            }
+        }
+        if std::mem::take(&mut self.pending_tray_taskbar_sync) {
+            self.sync_tray_visibility();
+            self.sync_taskbar_button_ipc();
+        }
+    }
+
+    pub(crate) fn cancel_pending_autostart_sync(&mut self) {
+        self.autostart_sync.generation = self.autostart_sync.generation.wrapping_add(1);
+        self.autostart_sync.pending_target = None;
+        if let Ok(mut pending) = self.autostart_sync.worker_pending.lock() {
+            *pending = None;
+        }
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_AUTOSTART_SYNC);
+            }
+        }
+    }
+
+    pub(crate) fn schedule_autostart_sync(&mut self, target: bool) {
+        self.autostart_sync.generation = self.autostart_sync.generation.wrapping_add(1);
+        self.autostart_sync.pending_target = Some(target);
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = SetTimer(
+                    self.hwnd,
+                    TIMER_AUTOSTART_SYNC,
+                    AUTOSTART_SYNC_DEBOUNCE_MS,
+                    None,
+                );
+            }
+        }
+    }
+
+    pub(crate) fn dispatch_pending_autostart_sync(&mut self) {
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_AUTOSTART_SYNC);
+            }
+        }
+        let Some(target) = self.autostart_sync.pending_target.take() else {
+            return;
+        };
+        let generation = self.autostart_sync.generation;
+        {
+            let mut guard = match self.autostart_sync.worker_pending.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            *guard = Some((generation, target));
+        }
+        if !self
+            .autostart_sync
+            .worker_running
+            .swap(true, Ordering::SeqCst)
+        {
+            let worker_pending = self.autostart_sync.worker_pending.clone();
+            let worker_running = self.autostart_sync.worker_running.clone();
+            let results = self.autostart_sync.results.clone();
+            let hwnd_raw = self.hwnd.0 as isize;
+            std::thread::spawn(move || loop {
+                let next = {
+                    let mut guard = match worker_pending.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    guard.take()
+                };
+                let Some((gen_id, desired)) = next else {
+                    worker_running.store(false, Ordering::SeqCst);
+                    let has_more = {
+                        let guard = match worker_pending.lock() {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        guard.is_some()
+                    };
+                    if has_more && !worker_running.swap(true, Ordering::SeqCst) {
+                        continue;
+                    }
+                    break;
+                };
+                let ok = win::sys_ctrl::set_start_with_windows(desired);
+                {
+                    let mut guard = match results.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    guard.push((gen_id, desired, ok));
+                }
+                if hwnd_raw != 0 {
+                    unsafe {
+                        let _ = PostMessageW(
+                            HWND(hwnd_raw as *mut std::ffi::c_void),
+                            WM_APP_AUTOSTART_RESULT,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            });
+        }
+    }
+
+    pub(crate) fn drain_autostart_results(&mut self) {
+        let items = {
+            let mut guard = match self.autostart_sync.results.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            std::mem::take(&mut *guard)
+        };
+        if items.is_empty() {
+            return;
+        }
+        for (gen_id, target, ok) in items {
+            if !ok && gen_id == self.autostart_sync.generation {
+                self.settings_mgr.settings.start_with_windows = !target;
+                self.settings_win
+                    .start_switch_anim(BoolSetting::StartWithWindows, !target);
+                self.mark_settings_dirty();
+                let message = if self.lang == "en-US" {
+                    "Failed to update startup setting"
+                } else {
+                    "更新开机自启设置失败"
+                };
+                self.set_toast(message);
+                self.invalidate_settings_only();
             }
         }
     }
@@ -1344,7 +1519,7 @@ impl HostState {
         if self.hwnd.0.is_null() {
             return;
         }
-        let want = (self.visible || self.settings_win.is_open())
+        let want = (self.visible || self.has_active_settings_window())
             && self.update.has_available()
             && !self.config.self_test;
         unsafe {
@@ -1682,6 +1857,17 @@ impl HostState {
         changed
     }
 
+    /// Takes the standalone Settings window handle and clears its runtime state
+    /// so `on_close` can `DestroyWindow` after releasing the `RefCell` borrow.
+    pub(crate) fn take_settings_hwnd_for_destroy(&mut self) -> Option<HWND> {
+        let open = self.settings_win.is_open();
+        let hwnd = self.settings_win.hwnd;
+        self.settings_win.hwnd = HWND::default();
+        self.settings_win.surface = None;
+        self.settings_win.clear_switch_anims();
+        open.then_some(hwnd)
+    }
+
     /// Full shutdown used by `WM_CLOSE`; safe to call more than once.
     pub(crate) fn shutdown(&mut self) {
         if self.hwnd.0.is_null() {
@@ -1695,12 +1881,19 @@ impl HostState {
         win::clipboard::detach_clipboard_listener(self.hwnd);
         self.preview.destroy();
         self.pins.destroy_all();
-        if self.settings_win.is_open() {
-            let hwnd = self.settings_win.hwnd;
-            self.settings_win.hwnd = HWND::default();
-            self.settings_win.surface = None;
+        if let Some(hwnd) = self.take_settings_hwnd_for_destroy() {
             unsafe {
                 let _ = DestroyWindow(hwnd);
+            }
+        }
+        self.pending_tray_taskbar_sync = false;
+        self.autostart_sync.generation = self.autostart_sync.generation.wrapping_add(1);
+        if let Ok(mut pending) = self.autostart_sync.worker_pending.lock() {
+            *pending = None;
+        }
+        if let Some(target) = self.autostart_sync.pending_target.take() {
+            if !self.config.self_test {
+                let _ = win::sys_ctrl::set_start_with_windows(target);
             }
         }
         self.lan_flow.stop();
@@ -1721,6 +1914,8 @@ impl HostState {
                 TIMER_EXPIRY_CLEANUP,
                 TIMER_AUTO_UPDATE_CHECK,
                 TIMER_UPDATE_BLINK,
+                TIMER_TRAY_TASKBAR_SYNC,
+                TIMER_AUTOSTART_SYNC,
             ] {
                 let _ = KillTimer(self.hwnd, timer);
             }
@@ -1771,6 +1966,7 @@ impl HostState {
         self.sync_hover_preview();
         self.refresh_stats();
         self.mark_settings_dirty();
+        self.sync_settings_window_title();
         self.invalidate();
     }
 
