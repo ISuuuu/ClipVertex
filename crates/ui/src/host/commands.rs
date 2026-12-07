@@ -756,7 +756,7 @@ fn simple_dispatch(state: &mut HostState, command: UiCommand) {
                 state.invalidate();
             }
         }
-        UiCommand::OpenSettings | UiCommand::CloseSettings => {}
+        UiCommand::OpenSettings | UiCommand::CloseSettings | UiCommand::ToggleSetting(_) => {}
         UiCommand::TogglePinWindow => {
             state.is_pinned = !state.is_pinned;
             if state.is_sidebar() {

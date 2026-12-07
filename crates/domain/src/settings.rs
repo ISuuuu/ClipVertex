@@ -233,6 +233,17 @@ impl SettingsManager {
         })
     }
 
+    /// Returns whether toggling `follow_app_directory` to `follow` requires
+    /// moving files from the current storage directory.
+    pub fn needs_follow_app_dir_migration(&self, follow: bool) -> bool {
+        if !follow {
+            return false;
+        }
+        let app_storage = get_default_storage_path_for(&self.app_root);
+        let app_storage_str = app_storage.to_string_lossy();
+        normalize_path_str(&app_storage_str) != normalize_path_str(&self.settings.storage_directory)
+    }
+
     /// Updates `follow_app_directory` and persists via `protector` so runtime
     /// secrets are never written in plaintext even transiently.
     pub fn set_follow_app_directory_with_db_and_protector(
@@ -637,4 +648,29 @@ fn load_settings_from_root_with_local_data(
     }
 
     (settings, report, should_save)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn needs_follow_app_dir_migration_detects_only_cross_dir_enable() {
+        let root =
+            std::env::temp_dir().join(format!("clipvertex_follow_mig_{}", std::process::id()));
+        let mut mgr = SettingsManager::load_with_root_no_save(root.clone());
+        let default_dir = get_default_storage_path_for(&root)
+            .to_string_lossy()
+            .into_owned();
+        mgr.settings.storage_directory = default_dir;
+
+        assert!(!mgr.needs_follow_app_dir_migration(false));
+        assert!(!mgr.needs_follow_app_dir_migration(true));
+
+        mgr.settings.storage_directory = root.join("custom_storage").to_string_lossy().into_owned();
+        assert!(!mgr.needs_follow_app_dir_migration(false));
+        assert!(mgr.needs_follow_app_dir_migration(true));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

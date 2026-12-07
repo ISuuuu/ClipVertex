@@ -573,6 +573,7 @@ impl Variant {
             lan,
             ocr_backfill_progress: None,
             update: UpdateView::default(),
+            switch_anims: &[],
             caret_anchor_dip: (24.0, 110.0),
         }
     }
