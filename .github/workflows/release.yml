@@ -51,25 +51,34 @@ jobs:
           "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           Write-Host "发布版本：$version"
 
-      - name: 校验版本号与 Cargo.toml 一致
+      - name: 同步版本号到 Cargo.toml 与 app.rc
         shell: pwsh
         run: |
           $num = $env:VERSION.TrimStart('v')
-          $cargo = Get-Content -LiteralPath 'Cargo.toml' -Raw -Encoding UTF8
-          if ($cargo -match '(?m)^version\s*=\s*"([^"]+)"') {
-            $repoVersion = $Matches[1]
-          } else {
+          $parts = ($num -split '-')[0] -split '\.'
+          if ($parts.Count -lt 3) { throw "版本号无法解析为语义化版本：$num" }
+          $rcVer = '{0},{1},{2},0' -f $parts[0], $parts[1], $parts[2]
+          $fileVer = '{0}.{1}.{2}.0' -f $parts[0], $parts[1], $parts[2]
+          $utf8 = New-Object System.Text.UTF8Encoding($false)
+
+          $cargoPath = (Resolve-Path 'Cargo.toml').Path
+          $cargo = [IO.File]::ReadAllText($cargoPath)
+          if ($cargo -notmatch '(?m)^version\s*=\s*"[^"]+"') {
             throw 'Cargo.toml 中找不到 workspace.package.version'
           }
-          $rc = Get-Content -LiteralPath 'crates/app/app.rc' -Raw -Encoding UTF8
-          if ($rc -match 'VALUE\s+"ProductVersion",\s*"([^"]+)"') {
-            $rcVersion = $Matches[1]
-          } else {
-            throw 'app.rc 中找不到 ProductVersion'
-          }
-          if ($repoVersion -ne $num -or $rcVersion -ne $num) {
-            throw "版本号不一致：目标=$num，Cargo.toml=$repoVersion，app.rc=$rcVersion。请先同步两处版本号。"
-          }
+          $cargo = $cargo -replace '(?m)^version\s*=\s*"[^"]+"', ('version = "' + $num + '"')
+          [IO.File]::WriteAllText($cargoPath, $cargo, $utf8)
+
+          $rcPath = (Resolve-Path 'crates/app/app.rc').Path
+          $rc = [IO.File]::ReadAllText($rcPath)
+          if ($rc -notmatch '(?m)^FILEVERSION') { throw 'app.rc 中找不到 FILEVERSION' }
+          $rc = $rc -replace '(?m)^FILEVERSION[^\r\n]*', ('FILEVERSION     ' + $rcVer)
+          $rc = $rc -replace '(?m)^PRODUCTVERSION[^\r\n]*', ('PRODUCTVERSION  ' + $rcVer)
+          $rc = $rc -replace '(?m)(VALUE\s+"FileVersion",\s*)"[^"]*"', ('$1"' + $fileVer + '"')
+          $rc = $rc -replace '(?m)(VALUE\s+"ProductVersion",\s*)"[^"]*"', ('$1"' + $num + '"')
+          $rc = $rc -replace '(?m)(VALUE\s+"FileDescription",\s*)"[^"]*"', ('$1"ClipVertex v' + $num + ' Native Clipboard Manager"')
+          [IO.File]::WriteAllText($rcPath, $rc, $utf8)
+          Write-Host "已同步版本号：Cargo.toml / app.rc -> $num"
 
       - name: 格式检查
         run: cargo fmt --all -- --check
