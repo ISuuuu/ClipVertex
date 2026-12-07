@@ -34,7 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::contracts::{
-    ActiveOverlay, CardViewItem, FocusedField, SettingPatch, SettingsTab, UiCommand,
+    ActiveOverlay, BoolSetting, CardViewItem, FocusedField, SettingPatch, SettingsTab, UiCommand,
 };
 use crate::host::context_menu::{
     confirm_dialog, pick_folder, pick_open_file, pick_save_file, show_card_context_menu,
@@ -707,7 +707,7 @@ fn clear_history(host: &Rc<RefCell<HostState>>) {
 }
 
 fn open_update_in_settings(host: &Rc<RefCell<HostState>>) {
-    let need_open_window = {
+    {
         let Ok(mut guard) = host.try_borrow_mut() else {
             return;
         };
@@ -724,11 +724,8 @@ fn open_update_in_settings(host: &Rc<RefCell<HostState>>) {
             guard.start_update_check(true);
         }
         guard.invalidate();
-        !guard.settings_win.is_open()
-    };
-    if need_open_window {
-        crate::host::settings_window::open_settings_window(host);
     }
+    crate::host::settings_window::open_settings_window(host);
 }
 
 // ---------------------------------------------------------------------------
@@ -756,7 +753,8 @@ fn simple_dispatch(state: &mut HostState, command: UiCommand) {
                 state.invalidate();
             }
         }
-        UiCommand::OpenSettings | UiCommand::CloseSettings | UiCommand::ToggleSetting(_) => {}
+        UiCommand::OpenSettings | UiCommand::CloseSettings => {}
+        UiCommand::ToggleSetting(setting) => toggle_bool_setting(state, setting),
         UiCommand::TogglePinWindow => {
             state.is_pinned = !state.is_pinned;
             if state.is_sidebar() {
@@ -1395,6 +1393,7 @@ fn apply_setting_patch(state: &mut HostState, patch: SettingPatch) {
             state.settings_mgr.settings.enable_hover_preview = value
         }
         SettingPatch::StartWithWindows(value) => {
+            state.cancel_pending_autostart_sync();
             if set_start_with_windows(value) {
                 state.settings_mgr.settings.start_with_windows = value;
             }
@@ -1458,7 +1457,10 @@ fn apply_setting_patch(state: &mut HostState, patch: SettingPatch) {
             }
         }
         SettingPatch::HideTrayAndTaskbar(value) => {
-            if state.settings_mgr.settings.hide_tray_and_taskbar != value {
+            if state.settings_mgr.settings.hide_tray_and_taskbar != value
+                || state.pending_tray_taskbar_sync
+            {
+                state.cancel_pending_tray_taskbar_sync();
                 state.settings_mgr.settings.hide_tray_and_taskbar = value;
                 state.sync_tray_visibility();
                 state.apply_taskbar_visibility_change();
@@ -1489,6 +1491,106 @@ fn apply_setting_patch(state: &mut HostState, patch: SettingPatch) {
         SettingPatch::Opacity(value) => {
             state.settings_mgr.settings.window_opacity =
                 domain::theme::normalize_window_opacity(value);
+        }
+    }
+}
+
+fn toggle_bool_setting(state: &mut HostState, setting: BoolSetting) {
+    let next = !setting.get(&state.settings_mgr.settings);
+    state.settings_win.start_switch_anim(setting, next);
+    match setting {
+        BoolSetting::HoverPreview => {
+            setting.set(&mut state.settings_mgr.settings, next);
+            state.sync_hover_preview();
+            state.mark_settings_dirty();
+            state.invalidate_settings_only();
+        }
+        BoolSetting::HideOnDeactivate
+        | BoolSetting::FullscreenDnd
+        | BoolSetting::ManualDnd
+        | BoolSetting::AutoCheckUpdate => {
+            setting.set(&mut state.settings_mgr.settings, next);
+            state.mark_settings_dirty();
+            state.invalidate_settings_only();
+        }
+        BoolSetting::SoundEffects | BoolSetting::IgnorePasswordManagers => {
+            setting.set(&mut state.settings_mgr.settings, next);
+            state
+                .clip_flow
+                .set_settings(state.settings_mgr.settings.clone());
+            state.mark_settings_dirty();
+            state.invalidate_settings_only();
+        }
+        BoolSetting::Deduplicate => {
+            setting.set(&mut state.settings_mgr.settings, next);
+            state.pool.set_deduplicate_on_copy(next);
+            state.mark_settings_dirty();
+            state.invalidate_settings_only();
+        }
+        BoolSetting::AutoMask => {
+            setting.set(&mut state.settings_mgr.settings, next);
+            state.lan_flow.set_auto_mask(next);
+            state.mark_settings_dirty();
+            state.invalidate();
+        }
+        BoolSetting::StartWithWindows => {
+            setting.set(&mut state.settings_mgr.settings, next);
+            state.mark_settings_dirty();
+            state.invalidate_settings_only();
+            if !state.config.self_test {
+                state.schedule_autostart_sync(next);
+            }
+        }
+        BoolSetting::HideTrayAndTaskbar => {
+            setting.set(&mut state.settings_mgr.settings, next);
+            state.apply_taskbar_ex_style();
+            state.mark_settings_dirty();
+            state.invalidate_settings_only();
+            if state.config.self_test {
+                state.pending_tray_taskbar_sync = false;
+                state.sync_tray_visibility();
+                state.sync_taskbar_button_ipc();
+            } else {
+                state.schedule_tray_taskbar_sync();
+            }
+        }
+        BoolSetting::FollowAppDir => {
+            if !state.settings_mgr.needs_follow_app_dir_migration(next) {
+                setting.set(&mut state.settings_mgr.settings, next);
+                state.mark_settings_dirty();
+                state.invalidate_settings_only();
+            } else {
+                match state
+                    .settings_mgr
+                    .set_follow_app_directory_with_db_and_protector(
+                        next,
+                        true,
+                        Some(state.db.as_ref()),
+                        HostState::protect_lan_pin,
+                    ) {
+                    Ok(true) => {
+                        let dir = state.settings_mgr.storage_dir();
+                        if let Err(err) = state.db.switch_storage_directory(&dir) {
+                            state.set_toast(err.to_string());
+                        } else {
+                            state.config.database_root = dir.clone();
+                            state.config.image_root = dir.join("images");
+                            state.thumbs.clear();
+                            state.apply_settings_change();
+                            state.reload_all();
+                        }
+                    }
+                    Ok(false) => {
+                        state.apply_settings_change();
+                    }
+                    Err(err) => {
+                        setting.set(&mut state.settings_mgr.settings, !next);
+                        state.settings_win.start_switch_anim(setting, !next);
+                        state.set_toast(err.to_string());
+                        state.invalidate_settings_only();
+                    }
+                }
+            }
         }
     }
 }
