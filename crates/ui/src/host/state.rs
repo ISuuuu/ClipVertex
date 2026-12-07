@@ -21,21 +21,26 @@ use domain::settings::SettingsManager;
 use domain::theme::normalize_window_opacity;
 use win::tray::TrayIcon;
 use win::updater::{detect_install_kind, InstallKind, UpdateReleaseInfo};
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget;
-use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, IsWindow, HICON};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DestroyWindow, IsIconic, IsWindow, SetWindowTextW, HICON,
+};
 
 use crate::contracts::{
-    ActiveOverlay, CardViewItem, DraggingSlider, FocusedField, FrameLayoutOutput, LanView,
-    MediaView, RectF, SensitiveView, SettingsTab, SidebarView, TextBufferView, UiRenderModel,
-    UpdateUiPhase, UpdateView,
+    ActiveOverlay, BoolSetting, CardViewItem, DraggingSlider, FocusedField, FrameLayoutOutput,
+    LanView, MediaView, RectF, SensitiveView, SettingsTab, SidebarView, TextBufferView,
+    UiRenderModel, UpdateUiPhase, UpdateView,
 };
 use crate::gfx::{GfxContext, LayeredSurface, ThumbCache};
 use crate::host::clipboard_flow::ClipboardFlow;
 use crate::host::lan_flow::LanFlow;
 use crate::host::pin_window::PinWindowManager;
 use crate::host::preview_window::PreviewWindow;
-use crate::host::types::{HostRuntimeConfig, LanViewState, UpdateWorkerEvent, WorkerResponse};
+use crate::host::types::{
+    HostRuntimeConfig, LanViewState, UpdateWorkerEvent, WorkerResponse, SWITCH_ANIM_DURATION_MS,
+};
 use crate::host::workers::WorkerPool;
 
 /// Debounce window for `settings.json` writes (audit R-11).
@@ -290,6 +295,34 @@ impl UpdateRuntimeState {
     }
 }
 
+/// Active smooth transition for one boolean toggle switch.
+#[derive(Debug, Clone, Copy)]
+pub struct SwitchAnimTrack {
+    pub from: f32,
+    pub to: f32,
+    pub started_at: Instant,
+}
+
+impl SwitchAnimTrack {
+    fn eval_at(&self, now: Instant) -> (f32, bool) {
+        let elapsed_ms = now.saturating_duration_since(self.started_at).as_secs_f32() * 1000.0;
+        let raw = (elapsed_ms / SWITCH_ANIM_DURATION_MS).clamp(0.0, 1.0);
+        let eased = 1.0 - (1.0 - raw).powi(3);
+        let value = self.from + (self.to - self.from) * eased;
+        (value, raw >= 1.0)
+    }
+}
+
+/// Coalesced background synchronization state for the Windows autostart registry entry.
+#[derive(Default)]
+pub struct AutostartSyncState {
+    pub pending_target: Option<bool>,
+    pub generation: u64,
+    pub worker_pending: Arc<Mutex<Option<(u64, bool)>>>,
+    pub worker_running: Arc<AtomicBool>,
+    pub results: Arc<Mutex<Vec<(u64, bool, bool)>>>,
+}
+
 /// Runtime state for the standalone QQ-style two-column Settings window.
 pub struct SettingsWindowState {
     pub hwnd: HWND,
@@ -300,6 +333,8 @@ pub struct SettingsWindowState {
     pub tracking_mouse: bool,
     pub dragging_slider: Option<DraggingSlider>,
     pub slider_track_rect: RectF,
+    pub switch_anims: Vec<(BoolSetting, SwitchAnimTrack)>,
+    pub switch_anim_snapshot: Vec<(BoolSetting, f32)>,
 }
 
 impl Default for SettingsWindowState {
@@ -313,6 +348,8 @@ impl Default for SettingsWindowState {
             tracking_mouse: false,
             dragging_slider: None,
             slider_track_rect: RectF::default(),
+            switch_anims: Vec::new(),
+            switch_anim_snapshot: Vec::new(),
         }
     }
 }
@@ -320,6 +357,65 @@ impl Default for SettingsWindowState {
 impl SettingsWindowState {
     pub fn is_open(&self) -> bool {
         !self.hwnd.0.is_null() && unsafe { IsWindow(self.hwnd).as_bool() }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.is_open() && !unsafe { IsIconic(self.hwnd).as_bool() }
+    }
+
+    pub fn current_switch_progress(&self, setting: BoolSetting, fallback_checked: bool) -> f32 {
+        let now = Instant::now();
+        if let Some((_, track)) = self.switch_anims.iter().find(|(s, _)| *s == setting) {
+            track.eval_at(now).0
+        } else if fallback_checked {
+            1.0
+        } else {
+            0.0
+        }
+    }
+
+    pub fn start_switch_anim(&mut self, setting: BoolSetting, target: bool) {
+        let now = Instant::now();
+        let current = self.current_switch_progress(setting, !target);
+        let to = if target { 1.0 } else { 0.0 };
+        let track = SwitchAnimTrack {
+            from: current,
+            to,
+            started_at: now,
+        };
+        if let Some(existing) = self.switch_anims.iter_mut().find(|(s, _)| *s == setting) {
+            existing.1 = track;
+        } else {
+            self.switch_anims.push((setting, track));
+        }
+        self.rebuild_switch_anim_snapshot(now);
+    }
+
+    pub fn advance_switch_anims(&mut self) -> (bool, bool) {
+        if self.switch_anims.is_empty() {
+            if !self.switch_anim_snapshot.is_empty() {
+                self.switch_anim_snapshot.clear();
+                return (true, false);
+            }
+            return (false, false);
+        }
+        let now = Instant::now();
+        self.switch_anims.retain(|(_, track)| !track.eval_at(now).1);
+        self.rebuild_switch_anim_snapshot(now);
+        (true, !self.switch_anims.is_empty())
+    }
+
+    pub fn clear_switch_anims(&mut self) {
+        self.switch_anims.clear();
+        self.switch_anim_snapshot.clear();
+    }
+
+    fn rebuild_switch_anim_snapshot(&mut self, now: Instant) {
+        self.switch_anim_snapshot.clear();
+        for (setting, track) in &self.switch_anims {
+            self.switch_anim_snapshot
+                .push((*setting, track.eval_at(now).0));
+        }
     }
 }
 
@@ -446,6 +542,10 @@ pub struct HostState {
 
     /// Pending debounced settings write (audit R-11).
     pub settings_dirty_at: Option<Instant>,
+    /// Pending coalesced tray/taskbar Explorer IPC sync.
+    pub pending_tray_taskbar_sync: bool,
+    /// Coalesced background autostart registry sync.
+    pub autostart_sync: AutostartSyncState,
     /// Monotonic animation generation token (audit R-11).
     pub anim_generation: AtomicU64,
     /// One-shot flag so `WM_CAPTURECHANGED` releases a slider drag exactly once.
@@ -589,6 +689,8 @@ impl HostState {
             modal_depth: 0,
             in_modal: false,
             settings_dirty_at: None,
+            pending_tray_taskbar_sync: false,
+            autostart_sync: AutostartSyncState::default(),
             anim_generation: AtomicU64::new(0),
             slider_capture_lost: false,
         };
@@ -842,10 +944,39 @@ impl HostState {
     }
 
     pub fn settings_dialog_owner_hwnd(&self) -> HWND {
-        if self.settings_win.is_open() {
+        if self.settings_win.is_active() {
             self.settings_win.hwnd
         } else {
             self.hwnd
+        }
+    }
+
+    pub fn invalidate_settings_only(&self) {
+        if self.settings_win.is_active() {
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(
+                    self.settings_win.hwnd,
+                    None,
+                    false,
+                );
+            }
+        }
+    }
+
+    pub fn sync_settings_window_title(&self) {
+        if !self.settings_win.is_open() {
+            return;
+        }
+        let title: Vec<u16> = format!(
+            "{} - {}",
+            domain::i18n::tr(&self.lang, "AppTitle"),
+            domain::i18n::tr(&self.lang, "SettingsTitle")
+        )
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+        unsafe {
+            let _ = SetWindowTextW(self.settings_win.hwnd, PCWSTR(title.as_ptr()));
         }
     }
 
@@ -855,15 +986,7 @@ impl HostState {
                 let _ = windows::Win32::Graphics::Gdi::InvalidateRect(self.hwnd, None, false);
             }
         }
-        if self.settings_win.is_open() {
-            unsafe {
-                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(
-                    self.settings_win.hwnd,
-                    None,
-                    false,
-                );
-            }
-        }
+        self.invalidate_settings_only();
     }
 
     /// Marks the settings file for a debounced write.
@@ -1191,6 +1314,7 @@ impl HostState {
             lan,
             ocr_backfill_progress: self.ocr_backfill_progress,
             update: self.update.view(),
+            switch_anims: &self.settings_win.switch_anim_snapshot,
             caret_anchor_dip,
         }
     }

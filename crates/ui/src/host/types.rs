@@ -33,6 +33,8 @@ pub const WM_APP_WORKER_EVENT: u32 = 0x8000 + 17;
 pub const WM_APP_TRAY_EVENT: u32 = 0x8000 + 18;
 /// Posted by background update check/download threads.
 pub const WM_APP_UPDATE_EVENT: u32 = 0x8000 + 19;
+/// Posted by background autostart registry sync thread when a write finishes.
+pub const WM_APP_AUTOSTART_RESULT: u32 = 0x8000 + 20;
 
 pub const TIMER_EDGE_POLL: usize = 1;
 pub const TIMER_MEM_REFRESH: usize = 2;
@@ -43,10 +45,17 @@ pub const TIMER_HOVER_PREVIEW: usize = 7;
 pub const TIMER_EXPIRY_CLEANUP: usize = 10;
 pub const TIMER_AUTO_UPDATE_CHECK: usize = 11;
 pub const TIMER_UPDATE_BLINK: usize = 12;
+pub const TIMER_TRAY_TASKBAR_SYNC: usize = 13;
+pub const TIMER_AUTOSTART_SYNC: usize = 14;
+pub const TIMER_SWITCH_ANIM: usize = 15;
 
 pub const EXPIRY_CLEANUP_DELAY_MS: u32 = 30 * 60 * 1000;
 pub const AUTO_UPDATE_CHECK_DELAY_MS: u32 = 15 * 1000;
 pub const UPDATE_BLINK_INTERVAL_MS: u32 = 650;
+pub const EXPLORER_SYNC_DEBOUNCE_MS: u32 = 120;
+pub const AUTOSTART_SYNC_DEBOUNCE_MS: u32 = 120;
+pub const SWITCH_ANIM_INTERVAL_MS: u32 = 16;
+pub const SWITCH_ANIM_DURATION_MS: f32 = 105.0;
 
 pub const SIDEBAR_DIP_W: f32 = 360.0;
 pub const CENTERED_DIP_W: f32 = 860.0;

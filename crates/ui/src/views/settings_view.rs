@@ -2771,6 +2771,7 @@ mod tests {
             lan: None,
             ocr_backfill_progress: None,
             update: UpdateView::default(),
+            switch_anims: &[],
             caret_anchor_dip: (0.0, 0.0),
         }
     }

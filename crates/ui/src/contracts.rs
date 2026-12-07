@@ -86,6 +86,61 @@ pub enum DraggingSlider {
     Opacity,
 }
 
+/// Boolean settings that can be toggled atomically without stale hit-zone values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BoolSetting {
+    StartWithWindows,
+    HideTrayAndTaskbar,
+    HoverPreview,
+    HideOnDeactivate,
+    SoundEffects,
+    FullscreenDnd,
+    ManualDnd,
+    AutoMask,
+    IgnorePasswordManagers,
+    Deduplicate,
+    FollowAppDir,
+    AutoCheckUpdate,
+}
+
+impl BoolSetting {
+    /// Reads the current boolean value from `AppSettings`.
+    pub fn get(self, s: &AppSettings) -> bool {
+        match self {
+            BoolSetting::StartWithWindows => s.start_with_windows,
+            BoolSetting::HideTrayAndTaskbar => s.hide_tray_and_taskbar,
+            BoolSetting::HoverPreview => s.enable_hover_preview,
+            BoolSetting::HideOnDeactivate => s.hide_on_deactivate,
+            BoolSetting::SoundEffects => s.enable_sound_effects,
+            BoolSetting::FullscreenDnd => s.enable_fullscreen_dnd,
+            BoolSetting::ManualDnd => s.is_manual_dnd_mode,
+            BoolSetting::AutoMask => s.auto_mask_sensitive_data,
+            BoolSetting::IgnorePasswordManagers => s.ignore_password_managers,
+            BoolSetting::Deduplicate => s.deduplicate_on_copy,
+            BoolSetting::FollowAppDir => s.follow_app_directory,
+            BoolSetting::AutoCheckUpdate => s.auto_check_update,
+        }
+    }
+
+    /// Writes a new boolean value into `AppSettings`.
+    pub fn set(self, s: &mut AppSettings, value: bool) {
+        match self {
+            BoolSetting::StartWithWindows => s.start_with_windows = value,
+            BoolSetting::HideTrayAndTaskbar => s.hide_tray_and_taskbar = value,
+            BoolSetting::HoverPreview => s.enable_hover_preview = value,
+            BoolSetting::HideOnDeactivate => s.hide_on_deactivate = value,
+            BoolSetting::SoundEffects => s.enable_sound_effects = value,
+            BoolSetting::FullscreenDnd => s.enable_fullscreen_dnd = value,
+            BoolSetting::ManualDnd => s.is_manual_dnd_mode = value,
+            BoolSetting::AutoMask => s.auto_mask_sensitive_data = value,
+            BoolSetting::IgnorePasswordManagers => s.ignore_password_managers = value,
+            BoolSetting::Deduplicate => s.deduplicate_on_copy = value,
+            BoolSetting::FollowAppDir => s.follow_app_directory = value,
+            BoolSetting::AutoCheckUpdate => s.auto_check_update = value,
+        }
+    }
+}
+
 /// One text input buffer snapshot. `cursor` is a character index, not a byte
 /// index (same convention as the legacy `TextFieldState`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -272,6 +327,8 @@ pub struct UiRenderModel<'a> {
 
     pub ocr_backfill_progress: Option<(usize, usize)>,
     pub update: UpdateView<'a>,
+    /// Active switch transition progress (`0.0 = off`, `1.0 = on`) for animated toggles.
+    pub switch_anims: &'a [(BoolSetting, f32)],
 
     /// Caret anchor in DIP used by IME candidate positioning.
     pub caret_anchor_dip: (f32, f32),
@@ -464,6 +521,7 @@ pub enum UiCommand {
 
     // Settings
     UpdateSetting(SettingPatch),
+    ToggleSetting(BoolSetting),
     BrowseWallpaper,
     BrowseStorageDir,
     StartBackfillOcr,

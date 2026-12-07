@@ -302,8 +302,23 @@ impl HostState {
         self.is_sidebar() || self.is_pinned
     }
 
-    fn has_active_settings_window(&self) -> bool {
-        self.settings_win.is_open() && !unsafe { IsIconic(self.settings_win.hwnd).as_bool() }
+    pub(crate) fn has_active_settings_window(&self) -> bool {
+        self.settings_win.is_active()
+    }
+
+    /// Runs `TIMER_MEM_REFRESH` while either the main window or the standalone Settings window is active.
+    pub(crate) fn sync_mem_timer(&mut self) {
+        if self.hwnd.0.is_null() || self.config.self_test {
+            return;
+        }
+        let want = self.visible || self.has_active_settings_window();
+        unsafe {
+            if want {
+                let _ = SetTimer(self.hwnd, TIMER_MEM_REFRESH, 2000, None);
+            } else {
+                let _ = KillTimer(self.hwnd, TIMER_MEM_REFRESH);
+            }
+        }
     }
 
     /// Keeps the standalone Settings window in the same topmost Z-band as the main window
@@ -833,7 +848,6 @@ impl HostState {
 
         if !self.hwnd.0.is_null() {
             unsafe {
-                let _ = SetTimer(self.hwnd, TIMER_MEM_REFRESH, 2000, None);
                 if self.is_sidebar() {
                     let _ = SetTimer(self.hwnd, TIMER_CLICK_OUTSIDE, 60, None);
                 } else {
@@ -841,6 +855,7 @@ impl HostState {
                 }
             }
         }
+        self.sync_mem_timer();
         self.sync_edge_timer();
         self.sync_hw_timer();
         self.sync_update_blink_timer();
@@ -919,13 +934,13 @@ impl HostState {
         self.last_hide_at = Instant::now();
         if !self.hwnd.0.is_null() {
             unsafe {
-                let _ = KillTimer(self.hwnd, TIMER_MEM_REFRESH);
                 let _ = KillTimer(self.hwnd, TIMER_CLICK_OUTSIDE);
                 let _ = KillTimer(self.hwnd, TIMER_HW_SYNC);
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
                 let _ = SetTimer(self.hwnd, TIMER_IDLE_TRIM, 5000, None);
             }
         }
+        self.sync_mem_timer();
         self.sync_edge_timer();
         self.sync_update_blink_timer();
     }
@@ -944,7 +959,6 @@ impl HostState {
             self.hovered_card_rect = None;
             self.outside_armed = false;
             unsafe {
-                let _ = KillTimer(self.hwnd, TIMER_MEM_REFRESH);
                 let _ = KillTimer(self.hwnd, TIMER_CLICK_OUTSIDE);
                 let _ = KillTimer(self.hwnd, TIMER_HW_SYNC);
             }
@@ -953,6 +967,7 @@ impl HostState {
                 .map(|r| r.left)
                 .unwrap_or(geometry.target_x);
             self.visible = false;
+            self.sync_mem_timer();
             self.slide_anim = Some(SlideAnim {
                 start_x: cur_x,
                 target_x: geometry.off_x,
