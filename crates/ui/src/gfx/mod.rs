@@ -23,7 +23,7 @@ use std::ptr;
 use std::sync::Mutex;
 
 use domain::theme::Rgba;
-use windows::core::{w, Interface, PCWSTR};
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
@@ -103,17 +103,16 @@ pub enum FontRole {
     Mono10,
 }
 
-/// Process-wide factories. `D2D` and `DWrite` are thread-safe COM singletons;
-/// the WIC factory is stored as an owned raw pointer because its interface is
-/// not marked `Sync` by `windows-rs`. All ClipVertex rendering happens on the UI
-/// thread, and every `GfxContext` clones the interface (AddRef).
+/// Process-wide factories. `D2D` and `DWrite` factories are free-threaded and
+/// safe to share across apartments. The WIC factory is deliberately *not*
+/// cached here: it is apartment-bound, so every `GfxContext` creates its own
+/// instance inside its own COM apartment (see `GfxContext::new`).
 struct SharedFactories {
     d2d: ID2D1Factory,
     dwrite: IDWriteFactory,
-    wic_raw: usize,
 }
 
-// SAFETY: read-only, process-wide COM singletons created once on the UI thread.
+// SAFETY: read-only, process-wide free-threaded COM singletons.
 unsafe impl Send for SharedFactories {}
 unsafe impl Sync for SharedFactories {}
 
@@ -132,41 +131,18 @@ fn get_or_init_slot<T, R, E>(
     Ok(project(guard.as_ref().expect("slot initialized")))
 }
 
-fn shared_factories() -> windows::core::Result<(ID2D1Factory, IDWriteFactory, IWICImagingFactory)> {
+fn shared_factories() -> windows::core::Result<(ID2D1Factory, IDWriteFactory)> {
     get_or_init_slot(
         &SHARED,
         || unsafe { create_shared_factories() },
-        |shared| {
-            (
-                shared.d2d.clone(),
-                shared.dwrite.clone(),
-                clone_shared_wic(shared.wic_raw),
-            )
-        },
+        |shared| (shared.d2d.clone(), shared.dwrite.clone()),
     )
 }
 
 unsafe fn create_shared_factories() -> windows::core::Result<SharedFactories> {
     let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, None)?;
     let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-    let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_ALL)?;
-    Ok(SharedFactories {
-        d2d,
-        dwrite,
-        wic_raw: wic.into_raw() as usize,
-    })
-}
-
-fn clone_shared_wic(raw: usize) -> IWICImagingFactory {
-    unsafe {
-        // SAFETY: `raw` was produced by `into_raw` from the process-wide WIC
-        // factory and is never released while the process lives. Cloning
-        // AddRefs; `forget` prevents the temporary owner from releasing it.
-        let borrowed = IWICImagingFactory::from_raw(raw as *mut _);
-        let cloned = borrowed.clone();
-        std::mem::forget(borrowed);
-        cloned
-    }
+    Ok(SharedFactories { d2d, dwrite })
 }
 
 pub struct GfxContext {
@@ -181,11 +157,19 @@ pub struct GfxContext {
     fmt_ui_10: IDWriteTextFormat,
     fmt_mono_11: IDWriteTextFormat,
     fmt_mono_10: IDWriteTextFormat,
+    /// Declared last so it drops after the apartment-bound WIC factory above.
+    _com: win::com::ComGuard,
 }
 
 impl GfxContext {
     pub fn new() -> windows::core::Result<Self> {
-        let (d2d, dwrite, wic) = shared_factories()?;
+        // The WIC factory is apartment-bound: it must be created in, and never
+        // outlive, the calling thread's COM apartment. D2D/DWrite factories are
+        // free-threaded and stay process-wide.
+        let com = win::com::ComGuard::sta();
+        let (d2d, dwrite) = shared_factories()?;
+        let wic: IWICImagingFactory =
+            unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_ALL)? };
 
         unsafe {
             let mk = |family: PCWSTR,
@@ -233,6 +217,7 @@ impl GfxContext {
                 d2d,
                 dwrite,
                 wic,
+                _com: com,
             })
         }
     }
