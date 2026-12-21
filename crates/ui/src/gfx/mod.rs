@@ -44,6 +44,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
     DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_TRIMMING_GRANULARITY_NONE, DWRITE_WORD_WRAPPING_EMERGENCY_BREAK,
     DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -137,6 +138,16 @@ fn shared_factories() -> windows::core::Result<(ID2D1Factory, IDWriteFactory)> {
         || unsafe { create_shared_factories() },
         |shared| (shared.d2d.clone(), shared.dwrite.clone()),
     )
+}
+
+unsafe fn enable_layout_wrap(layout: &IDWriteTextLayout) {
+    let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK);
+    let no_trim = DWRITE_TRIMMING {
+        granularity: DWRITE_TRIMMING_GRANULARITY_NONE,
+        delimiter: 0,
+        delimiterCount: 0,
+    };
+    let _ = layout.SetTrimming(&no_trim, None);
 }
 
 unsafe fn create_shared_factories() -> windows::core::Result<SharedFactories> {
@@ -301,6 +312,26 @@ impl GfxContext {
                 let mut metrics = Default::default();
                 if layout.GetMetrics(&mut metrics).is_ok() {
                     return metrics.height.max(18.0);
+                }
+            }
+            20.0
+        }
+    }
+
+    pub fn measure_text_height_wrapped(&self, text: &str, role: FontRole, max_width: f32) -> f32 {
+        if text.is_empty() {
+            return 18.0;
+        }
+        unsafe {
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            if let Ok(layout) =
+                self.dwrite
+                    .CreateTextLayout(&wide, self.format(role), max_width.max(40.0), 16384.0)
+            {
+                enable_layout_wrap(&layout);
+                let mut metrics = Default::default();
+                if layout.GetMetrics(&mut metrics).is_ok() {
+                    return metrics.height.ceil().max(18.0);
                 }
             }
             20.0
@@ -791,6 +822,32 @@ impl<'a> Canvas<'a> {
         align: TextAlign,
         v_center: bool,
     ) {
+        self.draw_text_impl(text, rect, role, color, align, v_center, false);
+    }
+
+    pub fn draw_text_wrapped(
+        &self,
+        text: &str,
+        rect: RectF,
+        role: FontRole,
+        color: Rgba,
+        align: TextAlign,
+        v_center: bool,
+    ) {
+        self.draw_text_impl(text, rect, role, color, align, v_center, true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_impl(
+        &self,
+        text: &str,
+        rect: RectF,
+        role: FontRole,
+        color: Rgba,
+        align: TextAlign,
+        v_center: bool,
+        wrap: bool,
+    ) {
         if text.is_empty() || rect.w <= 1.0 || rect.h <= 1.0 {
             return;
         }
@@ -798,6 +855,9 @@ impl<'a> Canvas<'a> {
         let wide: Vec<u16> = text.encode_utf16().collect();
         self.with_primary_brush(color, |b| unsafe {
             if let Ok(layout) = self.gfx.dwrite.CreateTextLayout(&wide, fmt, rect.w, rect.h) {
+                if wrap {
+                    enable_layout_wrap(&layout);
+                }
                 let ta = match align {
                     TextAlign::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
                     TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -832,6 +892,20 @@ impl<'a> Canvas<'a> {
     }
 
     pub fn draw_colored_runs(&self, runs: &[(&str, Rgba)], rect: RectF, role: FontRole) {
+        self.draw_colored_runs_impl(runs, rect, role, false);
+    }
+
+    pub fn draw_colored_runs_wrapped(&self, runs: &[(&str, Rgba)], rect: RectF, role: FontRole) {
+        self.draw_colored_runs_impl(runs, rect, role, true);
+    }
+
+    fn draw_colored_runs_impl(
+        &self,
+        runs: &[(&str, Rgba)],
+        rect: RectF,
+        role: FontRole,
+        wrap: bool,
+    ) {
         if runs.is_empty() || rect.w <= 1.0 || rect.h <= 1.0 {
             return;
         }
@@ -857,6 +931,9 @@ impl<'a> Canvas<'a> {
             else {
                 return;
             };
+            if wrap {
+                enable_layout_wrap(&layout);
+            }
             let _ = layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
             let _ = layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
 

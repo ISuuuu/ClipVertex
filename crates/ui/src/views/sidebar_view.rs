@@ -516,7 +516,10 @@ fn draw_sidebar_clipboard(
     for idx in 0..count {
         let ch = card_height_sidebar(&st.cards[idx]);
         let next_y = cur_y + ch + gap;
-        if cur_y + ch >= list_r.y - 20.0 && cur_y <= list_r.y + list_r.h + 20.0 {
+        if cur_y > list_r.y + list_r.h + 20.0 {
+            break;
+        }
+        if cur_y + ch >= list_r.y - 20.0 {
             let cr = RectF::new(list_r.x + pad, cur_y, card_w, ch);
             let card_hover = hover_pt.filter(|&(hx, hy)| list_r.contains(hx, hy));
             draw_card(c, st, th, cr, idx, card_hover, false);
@@ -1007,7 +1010,7 @@ fn draw_update_overlay(
         c.fill_rounded(notes_r, 7.0, th.input_bg);
         c.stroke_rounded(notes_r.inset(0.5), 7.0, 1.0, th.border);
         let preview_notes: String = upd.notes.trim().chars().take(240).collect();
-        c.draw_text(
+        c.draw_text_wrapped(
             &preview_notes,
             RectF::new(
                 notes_r.x + 8.0,
@@ -1386,6 +1389,7 @@ mod tests {
             search_input: TextBufferView {
                 text: long_query,
                 cursor: long_query.chars().count(),
+                selection: None,
             },
             scratchpad_input: TextBufferView::default(),
             scratchpad_expanded: false,
@@ -1601,5 +1605,119 @@ mod tests {
             .hit_zones
             .iter()
             .any(|z| z.command == UiCommand::CheckForUpdates));
+    }
+
+    #[test]
+    fn update_overlay_wraps_long_single_line_notes() {
+        let _com = ComGuard::sta();
+        let gfx = GfxContext::new().expect("gfx");
+        let settings = AppSettings::default();
+        let stats = DbStats::default();
+        let long_notes = "这是一段非常非常长的单行更新日志内容用于测试侧边栏更新浮层中的预览文本框是否会正确自动换行到第二行与第三行而不会被直接截断导致信息丢失";
+
+        let make_model = |notes: &'static str| UiRenderModel {
+            settings: &settings,
+            lang: "zh-CN",
+            cards: &[],
+            custom_tags: &[],
+            stats: &stats,
+            paste_queue: &[],
+            external_batch_items: &[],
+            revealed_masks: &[],
+            active_category: "all",
+            selected_index: 0,
+            hovered_card_idx: None,
+            hovered_card_rect: None,
+            multi_select_mode: false,
+            selected_card_ids: &[],
+            external_batch_active: false,
+            sidebar_view: SidebarView::Clipboard,
+            settings_tab: crate::contracts::SettingsTab::General,
+            overlay: ActiveOverlay::Update,
+            focused: FocusedField::None,
+            is_pinned: false,
+            search_input: TextBufferView::default(),
+            scratchpad_input: TextBufferView::default(),
+            scratchpad_expanded: false,
+            blacklist_input: TextBufferView::default(),
+            add_tag_name: TextBufferView::default(),
+            add_tag_icon: TextBufferView::default(),
+            add_tag_template: TextBufferView::default(),
+            list_scroll_y: 0.0,
+            list_max_scroll: 0.0,
+            settings_scroll_y: 0.0,
+            settings_max_scroll: 0.0,
+            actions_scroll_y: 0.0,
+            actions_max_scroll: 0.0,
+            pills_scroll_x: 0.0,
+            pills_max_scroll_x: 0.0,
+            dragging_slider: None,
+            slider_track_rect: RectF::default(),
+            brightness: 80,
+            volume: 60,
+            vol_muted: false,
+            media: MediaView::default(),
+            memory_text: "4 MB",
+            toast: None,
+            lan: None,
+            ocr_backfill_progress: None,
+            update: crate::contracts::UpdateView {
+                phase: UpdateUiPhase::Available,
+                has_available: true,
+                version: "0.2.3",
+                install_kind_key: "UpdateInstallKindPortable",
+                notes,
+                ..crate::contracts::UpdateView::default()
+            },
+            switch_anims: &[],
+            caret_anchor_dip: (0.0, 0.0),
+        };
+
+        let w = 360u32;
+        let h = 620u32;
+        let mut out_short = FrameLayoutOutput::default();
+        let mut out_long = FrameLayoutOutput::default();
+        let (_, _, short_img) = gfx
+            .render_offscreen_rgba(w, h, 1.0, |c| {
+                render_sidebar(
+                    c,
+                    &make_model("短日志"),
+                    &mut out_short,
+                    w as f32,
+                    h as f32,
+                    None,
+                );
+            })
+            .expect("render short overlay notes");
+        let (_, _, long_img) = gfx
+            .render_offscreen_rgba(w, h, 1.0, |c| {
+                render_sidebar(
+                    c,
+                    &make_model(long_notes),
+                    &mut out_long,
+                    w as f32,
+                    h as f32,
+                    None,
+                );
+            })
+            .expect("render long overlay notes");
+
+        // Overlay height is 276 centered in 620 -> mr.y = 172, notes_r starts at 232.
+        // Second/third wrapped lines occupy rows y = 256..304.
+        let stride = (w as usize) * 4;
+        let diff_wrapped_lines: usize = (256..304)
+            .map(|y| {
+                let row_start = y * stride;
+                short_img[row_start..row_start + stride]
+                    .iter()
+                    .zip(&long_img[row_start..row_start + stride])
+                    .filter(|(a, b)| a != b)
+                    .count()
+            })
+            .sum();
+        assert!(
+            diff_wrapped_lines > 50,
+            "expected wrapped lines in update overlay notes box, diff={diff_wrapped_lines}"
+        );
     }
 }

@@ -2309,13 +2309,13 @@ fn measure_markdown_blocks(c: &Canvas<'_>, src: &str, inner_w: f32) -> Vec<Measu
                     } else {
                         FontRole::Ui105
                     };
-                    let th = c.gfx.measure_text_height(text, role, inner_w);
+                    let th = c.gfx.measure_text_height_wrapped(text, role, inner_w);
                     let pad = if *level <= 2 { 8.0 } else { 5.0 };
                     (th, th + pad)
                 }
                 MdBlockKind::BulletItem { runs } => {
                     let plain = plain_text_from_runs(runs);
-                    let th = c.gfx.measure_text_height(
+                    let th = c.gfx.measure_text_height_wrapped(
                         &plain,
                         FontRole::Ui105,
                         (inner_w - 14.0).max(40.0),
@@ -2324,7 +2324,7 @@ fn measure_markdown_blocks(c: &Canvas<'_>, src: &str, inner_w: f32) -> Vec<Measu
                 }
                 MdBlockKind::OrderedItem { runs, .. } => {
                     let plain = plain_text_from_runs(runs);
-                    let th = c.gfx.measure_text_height(
+                    let th = c.gfx.measure_text_height_wrapped(
                         &plain,
                         FontRole::Ui105,
                         (inner_w - 22.0).max(40.0),
@@ -2333,7 +2333,7 @@ fn measure_markdown_blocks(c: &Canvas<'_>, src: &str, inner_w: f32) -> Vec<Measu
                 }
                 MdBlockKind::Quote { runs } => {
                     let plain = plain_text_from_runs(runs);
-                    let th = c.gfx.measure_text_height(
+                    let th = c.gfx.measure_text_height_wrapped(
                         &plain,
                         FontRole::Ui105,
                         (inner_w - 12.0).max(40.0),
@@ -2341,7 +2341,7 @@ fn measure_markdown_blocks(c: &Canvas<'_>, src: &str, inner_w: f32) -> Vec<Measu
                     (th, th + 7.0)
                 }
                 MdBlockKind::CodeBlock { text } => {
-                    let th = c.gfx.measure_text_height(
+                    let th = c.gfx.measure_text_height_wrapped(
                         text,
                         FontRole::Mono10,
                         (inner_w - 16.0).max(40.0),
@@ -2351,7 +2351,9 @@ fn measure_markdown_blocks(c: &Canvas<'_>, src: &str, inner_w: f32) -> Vec<Measu
                 MdBlockKind::Divider => (0.0, 10.0),
                 MdBlockKind::Paragraph { runs } => {
                     let plain = plain_text_from_runs(runs);
-                    let th = c.gfx.measure_text_height(&plain, FontRole::Ui105, inner_w);
+                    let th = c
+                        .gfx
+                        .measure_text_height_wrapped(&plain, FontRole::Ui105, inner_w);
                     (th, th + 6.0)
                 }
             };
@@ -2399,7 +2401,7 @@ fn draw_markdown_blocks(
                 } else {
                     th.accent
                 };
-                c.draw_text(
+                c.draw_text_wrapped(
                     text,
                     RectF::new(row_r.x, y, row_r.w, block.text_h + 2.0),
                     role,
@@ -2411,7 +2413,7 @@ fn draw_markdown_blocks(
             MdBlockKind::BulletItem { runs } => {
                 c.fill_circle(row_r.x + 5.0, y + 8.5, 2.3, th.accent);
                 let colored = md_colored_runs(th, runs);
-                c.draw_colored_runs(
+                c.draw_colored_runs_wrapped(
                     &colored,
                     RectF::new(
                         row_r.x + 14.0,
@@ -2432,7 +2434,7 @@ fn draw_markdown_blocks(
                     false,
                 );
                 let colored = md_colored_runs(th, runs);
-                c.draw_colored_runs(
+                c.draw_colored_runs_wrapped(
                     &colored,
                     RectF::new(
                         row_r.x + 22.0,
@@ -2450,7 +2452,7 @@ fn draw_markdown_blocks(
                     th.accent.with_alpha_override(180),
                 );
                 let colored = md_colored_runs(th, runs);
-                c.draw_colored_runs(
+                c.draw_colored_runs_wrapped(
                     &colored,
                     RectF::new(
                         row_r.x + 12.0,
@@ -2465,7 +2467,7 @@ fn draw_markdown_blocks(
                 let box_r = RectF::new(row_r.x, y + 2.0, row_r.w, block.text_h + 10.0);
                 c.fill_rounded(box_r, 6.0, th.code_bg);
                 c.stroke_rounded(box_r.inset(0.5), 6.0, 1.0, th.border);
-                c.draw_text(
+                c.draw_text_wrapped(
                     text,
                     RectF::new(
                         box_r.x + 8.0,
@@ -2484,7 +2486,7 @@ fn draw_markdown_blocks(
             }
             MdBlockKind::Paragraph { runs } => {
                 let colored = md_colored_runs(th, runs);
-                c.draw_colored_runs(
+                c.draw_colored_runs_wrapped(
                     &colored,
                     RectF::new(row_r.x, y, row_r.w, block.text_h + 2.0),
                     FontRole::Ui105,
@@ -3405,5 +3407,118 @@ let ok = true;
             assert!((inline_status_h - expected_h).abs() < 0.01);
         })
         .expect("measure available update status height");
+    }
+
+    #[test]
+    fn markdown_notes_wrap_long_lines_and_grow_height() {
+        let _com = ComGuard::sta();
+        let gfx = GfxContext::new().expect("gfx");
+        let long_zh = "这是一段非常非常长的中文更新日志内容，用于验证在窄宽度容器下是否会自动换行而不会在行末被直接截断导致用户无法看到完整说明信息。";
+        let long_url = "https://github.com/ISuuuu/ClipVertex/releases/download/v0.2.3/ClipVertex-0.2.3-x86_64-pc-windows-msvc-portable-very-long-suffix.zip";
+
+        for role in [FontRole::Ui105, FontRole::Ui115Med, FontRole::Mono10] {
+            let single_h = gfx.measure_text_height("单", role, 200.0);
+            let non_wrap_zh = gfx.measure_text_height(long_zh, role, 200.0);
+            let wrap_zh = gfx.measure_text_height_wrapped(long_zh, role, 200.0);
+            assert!(
+                non_wrap_zh <= single_h + 0.5,
+                "existing measure_text_height must remain single-line for {role:?}"
+            );
+            assert!(
+                wrap_zh > single_h * 1.8,
+                "wrapped Chinese text should span multiple lines for {role:?}: {wrap_zh} vs single {single_h}"
+            );
+
+            let wrap_url = gfx.measure_text_height_wrapped(long_url, role, 200.0);
+            assert!(
+                wrap_url > single_h * 1.8,
+                "wrapped unbroken URL should emergency-break for {role:?}: {wrap_url} vs single {single_h}"
+            );
+        }
+
+        let long_md = format!(
+            "## {long_zh}\n\
+             - **更新项**：{long_zh} `code_identifier_example` [链接]({long_url})\n\
+             1. {long_zh}\n\
+             > {long_zh}\n\
+             ```\n\
+             {long_url}\n\
+             ```\n\
+             {long_url}"
+        );
+
+        let mut out_short = FrameLayoutOutput::default();
+        let mut out_long = FrameLayoutOutput::default();
+        let settings = AppSettings::default();
+        let stats = DbStats::default();
+
+        let mut short_model = settings_model(&settings, &stats, "zh-CN", SettingsTab::About);
+        short_model.update = UpdateView {
+            phase: UpdateUiPhase::Available,
+            has_available: true,
+            version: "0.2.3",
+            install_kind_key: "UpdateInstallKindPortable",
+            notes: "短日志",
+            ..UpdateView::default()
+        };
+        let mut long_model = settings_model(&settings, &stats, "zh-CN", SettingsTab::About);
+        long_model.update = UpdateView {
+            notes: &long_md,
+            ..short_model.update
+        };
+
+        // Use a narrow viewport so wrapped blocks exceed the visible height and scroll.
+        let win_w = 360.0_f32;
+        let win_h = 540.0_f32;
+
+        let (_, _, short_img) = gfx
+            .render_offscreen_rgba(win_w as u32, win_h as u32, 1.0, |c| {
+                let blocks = measure_markdown_blocks(c, &long_md, 240.0);
+                assert_eq!(blocks.len(), 6);
+                for block in &blocks {
+                    let role = match &block.kind {
+                        MdBlockKind::Heading { .. } => FontRole::Ui115Med,
+                        MdBlockKind::CodeBlock { .. } => FontRole::Mono10,
+                        _ => FontRole::Ui105,
+                    };
+                    let single = c.gfx.measure_text_height("单", role, 240.0);
+                    assert!(
+                        block.text_h > single * 1.5,
+                        "block {:?} did not wrap: text_h={} single={single}",
+                        block.kind,
+                        block.text_h
+                    );
+                }
+                render_settings_window(c, &short_model, &mut out_short, win_w, win_h, None);
+            })
+            .expect("render short notes");
+
+        let (_, _, long_img) = gfx
+            .render_offscreen_rgba(win_w as u32, win_h as u32, 1.0, |c| {
+                render_settings_window(c, &long_model, &mut out_long, win_w, win_h, None);
+            })
+            .expect("render long notes");
+
+        assert!(
+            out_long.settings_max_scroll > out_short.settings_max_scroll + 50.0,
+            "long wrapped notes should significantly increase scroll height: {} vs {}",
+            out_long.settings_max_scroll,
+            out_short.settings_max_scroll
+        );
+        let stride = (win_w as usize) * 4;
+        let diff_below: usize = (340..win_h as usize)
+            .map(|y| {
+                let row_start = y * stride;
+                short_img[row_start..row_start + stride]
+                    .iter()
+                    .zip(&long_img[row_start..row_start + stride])
+                    .filter(|(a, b)| a != b)
+                    .count()
+            })
+            .sum();
+        assert!(
+            diff_below > 100,
+            "expected wrapped markdown rendering below single-line height, diff_below={diff_below}"
+        );
     }
 }
