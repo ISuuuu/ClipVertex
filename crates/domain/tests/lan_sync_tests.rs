@@ -8,7 +8,10 @@ use std::time::{Duration, Instant};
 use common::TempDir;
 use domain::database::DatabaseService;
 use domain::lan_crypto;
-use domain::lan_sync::{is_allowed_lan_peer, sniff_image, LanEvent, LanSyncOptions, LanSyncServer};
+use domain::lan_sync::{
+    is_allowed_lan_peer, is_allowed_lan_peer_with_policy, is_cgnat_ip, sniff_image, LanEvent,
+    LanSyncOptions, LanSyncServer,
+};
 use domain::models::{ClipboardItem, ItemType};
 use domain::APP_VERSION;
 
@@ -580,6 +583,38 @@ fn is_allowed_lan_peer_accepts_private_and_rejects_public() {
     ] {
         let ip: IpAddr = rejected.parse().expect("parse rejected ip");
         assert!(!is_allowed_lan_peer(ip), "{rejected} should be rejected");
+    }
+}
+
+#[test]
+fn cgnat_peer_policy_allows_only_when_explicitly_enabled() {
+    for cgnat in ["100.64.0.1", "100.127.255.254", "::ffff:100.64.1.2"] {
+        let ip: IpAddr = cgnat.parse().expect("parse cgnat ip");
+        assert!(is_cgnat_ip(ip), "{cgnat} should be recognized as CGNAT");
+        assert!(
+            !is_allowed_lan_peer(ip),
+            "{cgnat} should stay rejected by default"
+        );
+        assert!(
+            !is_allowed_lan_peer_with_policy(ip, false),
+            "{cgnat} should be rejected when allow_cgnat=false"
+        );
+        assert!(
+            is_allowed_lan_peer_with_policy(ip, true),
+            "{cgnat} should be allowed when allow_cgnat=true"
+        );
+    }
+
+    for non_cgnat in ["100.63.255.255", "100.128.0.0", "8.8.8.8"] {
+        let ip: IpAddr = non_cgnat.parse().expect("parse non-cgnat ip");
+        assert!(
+            !is_cgnat_ip(ip),
+            "{non_cgnat} should not be recognized as CGNAT"
+        );
+        assert!(
+            !is_allowed_lan_peer_with_policy(ip, true),
+            "{non_cgnat} should stay rejected even when allow_cgnat=true"
+        );
     }
 }
 

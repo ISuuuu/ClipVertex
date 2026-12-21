@@ -216,6 +216,7 @@ pub struct LanFlowConfig {
     pub advertise_ip: String,
     pub preferred_port: u16,
     pub auto_mask: bool,
+    pub allow_cgnat_peers: bool,
     pub peer_pin: Option<String>,
     pub request_timeout_ms: u64,
     pub lang: String,
@@ -228,6 +229,7 @@ impl Default for LanFlowConfig {
             advertise_ip: String::new(),
             preferred_port: 0,
             auto_mask: true,
+            allow_cgnat_peers: false,
             peer_pin: None,
             request_timeout_ms: 3_000,
             lang: "zh-CN".to_string(),
@@ -242,6 +244,8 @@ pub struct LanViewState {
     pub url: String,
     pub qr: Option<QrMatrix>,
     pub status: String,
+    pub adapters: Vec<crate::contracts::LanAdapterView>,
+    pub active_ip: String,
 }
 
 /// Request to show the hover preview popup.

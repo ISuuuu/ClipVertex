@@ -701,8 +701,25 @@ pub fn draw_active_overlay(
     let lang = st.lang().to_string();
     match ov {
         ActiveOverlay::LanSync => {
+            let adapters = st.lan.map(|l| l.adapters).unwrap_or(&[]);
+            let active_ip = st.lan.map(|l| l.active_ip).unwrap_or("");
+            let shown: &[crate::contracts::LanAdapterView] = if adapters.len() > 1 {
+                &adapters[..adapters.len().min(6)]
+            } else {
+                &[]
+            };
+            let pill_h = 24.0;
+            let row_gap = 6.0;
+            let col_gap = 6.0;
+            let extra_h = if shown.is_empty() {
+                0.0
+            } else {
+                let rows = shown.len().div_ceil(3);
+                rows as f32 * pill_h + (rows.saturating_sub(1)) as f32 * row_gap + 6.0
+            };
+
             let mw = (bounds.w - 36.0).clamp(240.0, 312.0);
-            let mh = 344.0;
+            let mh = 344.0 + extra_h;
             let mr = RectF::new(
                 bounds.x + (bounds.w - mw) * 0.5,
                 bounds.y + (bounds.h - mh) * 0.5,
@@ -730,11 +747,34 @@ pub fn draw_active_overlay(
                 true,
             );
 
+            if !shown.is_empty() {
+                for (row_idx, row) in shown.chunks(3).enumerate() {
+                    let row_y = mr.y + 60.0 + row_idx as f32 * (pill_h + row_gap);
+                    let pill_w = (mw - 32.0 - col_gap * (row.len() - 1) as f32) / row.len() as f32;
+                    for (col_idx, adapter) in row.iter().enumerate() {
+                        let px = mr.x + 16.0 + col_idx as f32 * (pill_w + col_gap);
+                        let pr = RectF::new(px, row_y, pill_w, pill_h);
+                        draw_pill_btn(
+                            c,
+                            st,
+                            th,
+                            pr,
+                            &adapter.label,
+                            adapter.ip == active_ip,
+                            false,
+                            false,
+                            hover_pt.map(|(x, y)| pr.contains(x, y)).unwrap_or(false),
+                            UiCommand::LanSelectAdapter(adapter.ip.clone()),
+                        );
+                    }
+                }
+            }
+
             // Render crisp QR vector matrix inside white frame
             let qr_box_s = 164.0;
             let qr_box = RectF::new(
                 mr.x + (mw - qr_box_s) * 0.5,
-                mr.y + 64.0,
+                mr.y + 64.0 + extra_h,
                 qr_box_s,
                 qr_box_s,
             );
@@ -766,14 +806,14 @@ pub fn draw_active_overlay(
             let url_str = st.lan_pairing_url();
             c.draw_text(
                 &url_str,
-                RectF::new(mr.x + 14.0, mr.y + 238.0, mw - 28.0, 20.0),
+                RectF::new(mr.x + 14.0, mr.y + 238.0 + extra_h, mw - 28.0, 20.0),
                 FontRole::Mono10,
                 th.accent,
                 TextAlign::Center,
                 true,
             );
 
-            let btn_y1 = mr.y + 266.0;
+            let btn_y1 = mr.y + 266.0 + extra_h;
             let copy_r = RectF::new(mr.x + 16.0, btn_y1, mw - 32.0, 28.0);
             draw_pill_btn(
                 c,
@@ -789,7 +829,7 @@ pub fn draw_active_overlay(
                     .unwrap_or(false),
                 UiCommand::LanCopyUrl,
             );
-            let btn_y2 = mr.y + 302.0;
+            let btn_y2 = mr.y + 302.0 + extra_h;
             let hw = (mw - 40.0) * 0.5;
             let hide_r = RectF::new(mr.x + 16.0, btn_y2, hw, 28.0);
             let stop_r = RectF::new(mr.x + 24.0 + hw, btn_y2, hw, 28.0);
@@ -1719,5 +1759,102 @@ mod tests {
             diff_wrapped_lines > 50,
             "expected wrapped lines in update overlay notes box, diff={diff_wrapped_lines}"
         );
+    }
+
+    #[test]
+    fn lan_overlay_emits_adapter_switcher_hit_zones_when_multiple_adapters() {
+        let gfx = crate::gfx::GfxContext::new().expect("GfxContext");
+        let settings = AppSettings::default();
+        let stats = DbStats::default();
+        let adapters = vec![
+            crate::contracts::LanAdapterView {
+                label: "WLAN".to_string(),
+                ip: "192.168.6.133".to_string(),
+                is_overlay_vpn: false,
+            },
+            crate::contracts::LanAdapterView {
+                label: "Tailscale".to_string(),
+                ip: "100.64.1.2".to_string(),
+                is_overlay_vpn: true,
+            },
+            crate::contracts::LanAdapterView {
+                label: "ZeroTier".to_string(),
+                ip: "10.147.20.5".to_string(),
+                is_overlay_vpn: true,
+            },
+        ];
+        let model = UiRenderModel {
+            settings: &settings,
+            lang: "zh-CN",
+            cards: &[],
+            custom_tags: &[],
+            stats: &stats,
+            paste_queue: &[],
+            external_batch_items: &[],
+            revealed_masks: &[],
+            active_category: "all",
+            selected_index: 0,
+            hovered_card_idx: None,
+            hovered_card_rect: None,
+            multi_select_mode: false,
+            selected_card_ids: &[],
+            external_batch_active: false,
+            sidebar_view: SidebarView::Clipboard,
+            settings_tab: crate::contracts::SettingsTab::General,
+            overlay: ActiveOverlay::LanSync,
+            focused: FocusedField::None,
+            is_pinned: false,
+            search_input: TextBufferView::default(),
+            scratchpad_input: TextBufferView::default(),
+            scratchpad_expanded: false,
+            blacklist_input: TextBufferView::default(),
+            add_tag_name: TextBufferView::default(),
+            add_tag_icon: TextBufferView::default(),
+            add_tag_template: TextBufferView::default(),
+            list_scroll_y: 0.0,
+            list_max_scroll: 0.0,
+            settings_scroll_y: 0.0,
+            settings_max_scroll: 0.0,
+            actions_scroll_y: 0.0,
+            actions_max_scroll: 0.0,
+            pills_scroll_x: 0.0,
+            pills_max_scroll_x: 0.0,
+            dragging_slider: None,
+            slider_track_rect: RectF::default(),
+            brightness: 50,
+            volume: 50,
+            vol_muted: false,
+            media: MediaView::default(),
+            memory_text: "4 MB",
+            toast: None,
+            lan: Some(crate::contracts::LanView {
+                port: 28560,
+                session_token: "tok",
+                qr: None,
+                status: "http://192.168.6.133:28560/?t=tok",
+                adapters: &adapters,
+                active_ip: "192.168.6.133",
+            }),
+            ocr_backfill_progress: None,
+            update: crate::contracts::UpdateView::default(),
+            switch_anims: &[],
+            caret_anchor_dip: (0.0, 0.0),
+        };
+
+        let mut out = FrameLayoutOutput::default();
+        let _ = gfx
+            .render_offscreen_rgba(360, 620, 1.0, |c| {
+                render_sidebar(c, &model, &mut out, 360.0, 620.0, None);
+            })
+            .expect("render lan overlay with adapters");
+
+        for expected_ip in ["192.168.6.133", "100.64.1.2", "10.147.20.5"] {
+            assert!(
+                out.hit_zones.iter().any(|z| {
+                    matches!(&z.command, UiCommand::LanSelectAdapter(ip) if ip == expected_ip)
+                }),
+                "missing LanSelectAdapter hit zone for {expected_ip}"
+            );
+        }
     }
 }

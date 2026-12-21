@@ -526,6 +526,8 @@ impl Variant {
             session_token: token,
             qr: qr.as_ref().map(|q| &q.matrix),
             status,
+            adapters: &[],
+            active_ip: "",
         });
         UiRenderModel {
             settings: &self.settings,

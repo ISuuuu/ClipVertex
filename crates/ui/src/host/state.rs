@@ -1475,6 +1475,8 @@ impl HostState {
                 session_token: &self.lan_token,
                 qr: self.lan.qr.as_ref(),
                 status: &self.lan.status,
+                adapters: &self.lan.adapters,
+                active_ip: &self.lan.active_ip,
             })
         } else {
             None

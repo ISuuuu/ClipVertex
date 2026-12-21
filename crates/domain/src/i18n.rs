@@ -192,6 +192,7 @@ fn lookup_zh(key: &str) -> Option<&'static str> {
         "LanSyncSubTitle" => "同局域网扫码收发",
         "LanSyncCopyUrl" => "复制链接",
         "LanSyncStopBtn" => "停止服务",
+        "LanSyncAdapterSwitched" => "已切换至 {0} ({1})",
         "LanSyncHttpRiskNotice" => "局域网 HTTP 明文传输，请仅在受信任的私有 Wi-Fi 下使用",
         "LanLegacyPinSkippedNotice" => {
             "旧版局域网 PIN 过弱，跨电脑 UDP 同步已跳过（手机扫码仍可用）"
@@ -452,6 +453,7 @@ fn lookup_en(key: &str) -> Option<&'static str> {
         "LanSyncSubTitle" => "Scan on local Wi-Fi",
         "LanSyncCopyUrl" => "Copy URL",
         "LanSyncStopBtn" => "Stop",
+        "LanSyncAdapterSwitched" => "Switched to {0} ({1})",
         "LanSyncHttpRiskNotice" => "Unencrypted LAN HTTP: use only on trusted private Wi-Fi",
         "LanLegacyPinSkippedNotice" => {
             "Legacy LAN PIN is too weak; UDP peer sync skipped (phone HTTP still active)"

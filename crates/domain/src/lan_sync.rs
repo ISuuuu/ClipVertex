@@ -75,6 +75,21 @@ pub enum LanEvent {
     Status(String),
 }
 
+/// Returns `true` for RFC6598 CGNAT IPv4 addresses (`100.64.0.0/10`, used by
+/// overlay VPNs such as Tailscale), including IPv4-mapped IPv6 addresses.
+pub fn is_cgnat_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            octets[0] == 100 && (octets[1] & 0xC0) == 64
+        }
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().is_some_and(|v4| {
+            let octets = v4.octets();
+            octets[0] == 100 && (octets[1] & 0xC0) == 64
+        }),
+    }
+}
+
 /// Returns `true` only for loopback, RFC1918/ULA private, or link-local LAN peers.
 pub fn is_allowed_lan_peer(ip: IpAddr) -> bool {
     match ip {
@@ -90,6 +105,12 @@ pub fn is_allowed_lan_peer(ip: IpAddr) -> bool {
     }
 }
 
+/// Returns `true` for [`is_allowed_lan_peer`], and additionally permits CGNAT
+/// (`100.64.0.0/10`) peers when `allow_cgnat` is enabled (e.g. Tailscale mode).
+pub fn is_allowed_lan_peer_with_policy(ip: IpAddr, allow_cgnat: bool) -> bool {
+    is_allowed_lan_peer(ip) || (allow_cgnat && is_cgnat_ip(ip))
+}
+
 #[derive(Debug, Clone)]
 pub struct LanSyncOptions {
     pub bind_ip: String,
@@ -97,6 +118,7 @@ pub struct LanSyncOptions {
     pub advertise_ip: String,
     pub preferred_port: u16,
     pub auto_mask: bool,
+    pub allow_cgnat_peers: bool,
     pub lan_peer_pin: Option<String>,
     pub max_connections: usize,
     pub request_timeout: Duration,
@@ -113,6 +135,7 @@ impl Default for LanSyncOptions {
             advertise_ip: String::new(),
             preferred_port: DEFAULT_HTTP_PORT,
             auto_mask: true,
+            allow_cgnat_peers: false,
             lan_peer_pin: None,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
@@ -128,6 +151,7 @@ struct Shared {
     token: String,
     lang: String,
     auto_mask: Arc<AtomicBool>,
+    allow_cgnat_peers: bool,
     request_timeout: Duration,
     running: Arc<AtomicBool>,
     limiter: AuthLimiter,
@@ -323,6 +347,7 @@ impl LanSyncServer {
             token: session_token.clone(),
             lang: options.lang.clone(),
             auto_mask: auto_mask.clone(),
+            allow_cgnat_peers: options.allow_cgnat_peers,
             request_timeout: options.request_timeout,
             running: running.clone(),
             limiter: AuthLimiter::new(AUTH_FAIL_LIMIT, AUTH_FAIL_WINDOW),
@@ -494,6 +519,7 @@ fn start_udp(
 
     let pin = pin.to_string();
     let lang = options.lang.clone();
+    let allow_cgnat_peers = options.allow_cgnat_peers;
     let handle = thread::spawn(move || {
         let mut replay = ReplayGuard::default();
         let udp_limiter = AuthLimiter::new(UDP_RATE_LIMIT, UDP_RATE_WINDOW);
@@ -503,7 +529,7 @@ fn start_udp(
         while running.load(Ordering::Relaxed) {
             match socket.recv_from(&mut buf) {
                 Ok((n, peer)) => {
-                    if !is_allowed_lan_peer(peer.ip()) {
+                    if !is_allowed_lan_peer_with_policy(peer.ip(), allow_cgnat_peers) {
                         continue;
                     }
                     if lan_crypto::peek_packet_sender_id(&buf[..n]) == Some(node_id.as_str()) {
@@ -601,7 +627,7 @@ struct RequestHead {
 }
 
 fn handle_client(mut stream: TcpStream, peer: SocketAddr, shared: &Shared) {
-    if !is_allowed_lan_peer(peer.ip()) {
+    if !is_allowed_lan_peer_with_policy(peer.ip(), shared.allow_cgnat_peers) {
         reject_connection(
             stream,
             "403 Forbidden",

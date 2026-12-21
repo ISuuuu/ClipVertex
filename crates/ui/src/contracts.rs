@@ -174,12 +174,21 @@ pub struct MediaView<'a> {
     pub source_app_id: &'a str,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LanAdapterView {
+    pub label: String,
+    pub ip: String,
+    pub is_overlay_vpn: bool,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct LanView<'a> {
     pub port: u16,
     pub session_token: &'a str,
     pub qr: Option<&'a QrMatrix>,
     pub status: &'a str,
+    pub adapters: &'a [LanAdapterView],
+    pub active_ip: &'a str,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -544,6 +553,7 @@ pub enum UiCommand {
 
     // Overlays
     LanCopyUrl,
+    LanSelectAdapter(String),
     LanHideOverlay,
     LanStopService,
     OverlayCancel,

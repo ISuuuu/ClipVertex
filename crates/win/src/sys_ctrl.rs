@@ -848,15 +848,49 @@ struct AdapterCandidate {
     description: String,
 }
 
-/// Returns `true` for loopback, link-local, Fake-IP/TUN (`198.18.0.0/15`),
-/// CGNAT/Tailscale (`100.64.0.0/10`), and unspecified IPv4 addresses.
-fn is_virtual_or_proxy_ipv4(ip: Ipv4Addr) -> bool {
+/// Selectable LAN/overlay-VPN IPv4 adapter shown in the LAN Drop dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LanAdapterOption {
+    pub label: String,
+    pub ip: String,
+    pub is_overlay_vpn: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverlayVpnKind {
+    Tailscale,
+    ZeroTier,
+}
+
+fn is_cgnat_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    octets[0] == 100 && (octets[1] & 0xC0) == 64
+}
+
+fn is_non_routable_or_fake_ipv4(ip: Ipv4Addr) -> bool {
     let octets = ip.octets();
     ip.is_unspecified()
         || ip.is_loopback()
         || ip.is_link_local()
         || (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19))
-        || (octets[0] == 100 && (octets[1] & 0xC0) == 64)
+}
+
+/// Returns `true` for loopback, link-local, Fake-IP/TUN (`198.18.0.0/15`),
+/// CGNAT/Tailscale (`100.64.0.0/10`), and unspecified IPv4 addresses.
+fn is_virtual_or_proxy_ipv4(ip: Ipv4Addr) -> bool {
+    is_non_routable_or_fake_ipv4(ip) || is_cgnat_ipv4(ip)
+}
+
+fn detect_overlay_vpn(name: &str, desc: &str) -> Option<OverlayVpnKind> {
+    let n = name.to_ascii_lowercase();
+    let d = desc.to_ascii_lowercase();
+    if n.contains("tailscale") || d.contains("tailscale") {
+        Some(OverlayVpnKind::Tailscale)
+    } else if n.contains("zerotier") || d.contains("zerotier") {
+        Some(OverlayVpnKind::ZeroTier)
+    } else {
+        None
+    }
 }
 
 fn is_virtual_adapter_name(name: &str, desc: &str) -> bool {
@@ -888,13 +922,39 @@ fn is_virtual_adapter_name(name: &str, desc: &str) -> bool {
     KEYWORDS.iter().any(|kw| n.contains(kw) || d.contains(kw))
 }
 
+fn score_physical_adapter(c: &AdapterCandidate) -> (i32, std::cmp::Reverse<u32>) {
+    let mut score: i32 = 0;
+    let o = c.ip.octets();
+    if c.ip.is_private() {
+        score += 400;
+        if o[0] == 192 && o[1] == 168 {
+            score += 30;
+        } else if o[0] == 10 {
+            score += 20;
+        } else if o[0] == 172 && (16..=31).contains(&o[1]) {
+            score += 10;
+        }
+    }
+    if c.has_gateway {
+        score += 200;
+    }
+    if c.has_real_mac {
+        score += 100;
+    }
+    if c.if_type == IF_TYPE_IEEE80211 || c.if_type == IF_TYPE_ETHERNET_CSMACD {
+        score += 80;
+    }
+    (score, std::cmp::Reverse(c.metric))
+}
+
+const IF_TYPE_OPER_BLOCKLIST: [u32; 4] = [
+    IF_TYPE_SOFTWARE_LOOPBACK,
+    IF_TYPE_TUNNEL,
+    IF_TYPE_PROP_VIRTUAL,
+    IF_TYPE_PPP,
+];
+
 fn select_best_lan_ip(candidates: &[AdapterCandidate]) -> Option<String> {
-    const IF_TYPE_OPER_BLOCKLIST: [u32; 4] = [
-        IF_TYPE_SOFTWARE_LOOPBACK,
-        IF_TYPE_TUNNEL,
-        IF_TYPE_PROP_VIRTUAL,
-        IF_TYPE_PPP,
-    ];
     candidates
         .iter()
         .filter(|c| {
@@ -903,31 +963,92 @@ fn select_best_lan_ip(candidates: &[AdapterCandidate]) -> Option<String> {
                 && !is_virtual_or_proxy_ipv4(c.ip)
                 && !is_virtual_adapter_name(&c.name, &c.description)
         })
-        .max_by_key(|c| {
-            let mut score: i32 = 0;
-            let o = c.ip.octets();
-            if c.ip.is_private() {
-                score += 400;
-                if o[0] == 192 && o[1] == 168 {
-                    score += 30;
-                } else if o[0] == 10 {
-                    score += 20;
-                } else if o[0] == 172 && (16..=31).contains(&o[1]) {
-                    score += 10;
-                }
-            }
-            if c.has_gateway {
-                score += 200;
-            }
-            if c.has_real_mac {
-                score += 100;
-            }
-            if c.if_type == IF_TYPE_IEEE80211 || c.if_type == IF_TYPE_ETHERNET_CSMACD {
-                score += 80;
-            }
-            (score, std::cmp::Reverse(c.metric))
-        })
+        .max_by_key(|c| score_physical_adapter(c))
         .map(|c| c.ip.to_string())
+}
+
+fn collect_lan_adapters(candidates: &[AdapterCandidate]) -> Vec<LanAdapterOption> {
+    let mut physical: Vec<&AdapterCandidate> = candidates
+        .iter()
+        .filter(|c| {
+            c.oper_up
+                && !IF_TYPE_OPER_BLOCKLIST.contains(&c.if_type)
+                && !is_virtual_or_proxy_ipv4(c.ip)
+                && !is_virtual_adapter_name(&c.name, &c.description)
+        })
+        .collect();
+    physical.sort_by_key(|c| std::cmp::Reverse(score_physical_adapter(c)));
+
+    let mut overlay: Vec<(u8, u32, OverlayVpnKind, &AdapterCandidate)> = candidates
+        .iter()
+        .filter_map(|c| {
+            if !c.oper_up
+                || c.if_type == IF_TYPE_SOFTWARE_LOOPBACK
+                || is_non_routable_or_fake_ipv4(c.ip)
+                || !(c.ip.is_private() || is_cgnat_ipv4(c.ip))
+            {
+                return None;
+            }
+            let kind = detect_overlay_vpn(&c.name, &c.description)?;
+            let kind_rank = match kind {
+                OverlayVpnKind::Tailscale => 0,
+                OverlayVpnKind::ZeroTier => 1,
+            };
+            Some((kind_rank, c.metric, kind, c))
+        })
+        .collect();
+    overlay.sort_by_key(|(rank, metric, _, _)| (*rank, *metric));
+
+    let mut seen_ips = HashSet::new();
+    let mut result = Vec::new();
+
+    for c in physical {
+        let ip = c.ip.to_string();
+        if seen_ips.insert(ip.clone()) {
+            let trimmed = c.name.trim();
+            let label = if trimmed.is_empty() {
+                "LAN".to_string()
+            } else {
+                trimmed.to_string()
+            };
+            result.push(LanAdapterOption {
+                label,
+                ip,
+                is_overlay_vpn: false,
+            });
+        }
+    }
+
+    for (_, _, kind, c) in overlay {
+        let ip = c.ip.to_string();
+        if seen_ips.insert(ip.clone()) {
+            let label = match kind {
+                OverlayVpnKind::Tailscale => "Tailscale",
+                OverlayVpnKind::ZeroTier => "ZeroTier",
+            }
+            .to_string();
+            result.push(LanAdapterOption {
+                label,
+                ip,
+                is_overlay_vpn: true,
+            });
+        }
+    }
+
+    let mut label_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for item in &result {
+        *label_counts.entry(item.label.clone()).or_insert(0) += 1;
+    }
+    for item in &mut result {
+        if label_counts.get(&item.label).copied().unwrap_or(0) > 1 {
+            if let Some(last_octet) = item.ip.rsplit('.').next() {
+                item.label = format!("{} .{last_octet}", item.label);
+            }
+        }
+    }
+
+    result
 }
 
 fn pwstr_to_string(ptr: PWSTR) -> String {
@@ -1006,6 +1127,12 @@ fn enumerate_ipv4_adapters() -> Vec<AdapterCandidate> {
         adapter_ptr = adapter.Next;
     }
     out
+}
+
+/// Lists selectable physical LAN IPv4 adapters followed by active
+/// Tailscale/ZeroTier overlay VPN adapters.
+pub fn list_lan_adapters() -> Vec<LanAdapterOption> {
+    collect_lan_adapters(&enumerate_ipv4_adapters())
 }
 
 /// Physical LAN IPv4 address of the active adapter, skipping virtual/TUN
@@ -1185,6 +1312,167 @@ mod tests {
         assert_eq!(
             select_best_lan_ip(&candidates).as_deref(),
             Some("192.168.31.88")
+        );
+    }
+
+    #[test]
+    fn collect_lan_adapters_includes_physical_tailscale_and_zerotier() {
+        let candidates = vec![
+            AdapterCandidate {
+                ip: Ipv4Addr::new(198, 18, 0, 1),
+                if_type: IF_TYPE_ETHERNET_CSMACD,
+                oper_up: true,
+                has_gateway: true,
+                has_real_mac: false,
+                metric: 1,
+                name: "Meta".to_string(),
+                description: "Mihomo Meta Tunnel".to_string(),
+            },
+            AdapterCandidate {
+                ip: Ipv4Addr::new(172, 24, 128, 1),
+                if_type: IF_TYPE_ETHERNET_CSMACD,
+                oper_up: true,
+                has_gateway: false,
+                has_real_mac: true,
+                metric: 15,
+                name: "vEthernet (WSL)".to_string(),
+                description: "Hyper-V Virtual Ethernet Adapter".to_string(),
+            },
+            AdapterCandidate {
+                ip: Ipv4Addr::new(100, 64, 1, 2),
+                if_type: IF_TYPE_PROP_VIRTUAL,
+                oper_up: true,
+                has_gateway: false,
+                has_real_mac: false,
+                metric: 5,
+                name: "Tailscale".to_string(),
+                description: "Tailscale Tunnel".to_string(),
+            },
+            AdapterCandidate {
+                ip: Ipv4Addr::new(10, 147, 20, 5),
+                if_type: IF_TYPE_ETHERNET_CSMACD,
+                oper_up: true,
+                has_gateway: false,
+                has_real_mac: true,
+                metric: 10,
+                name: "ZeroTier One [abc]".to_string(),
+                description: "ZeroTier Virtual Port".to_string(),
+            },
+            AdapterCandidate {
+                ip: Ipv4Addr::new(192, 168, 31, 88),
+                if_type: IF_TYPE_IEEE80211,
+                oper_up: true,
+                has_gateway: true,
+                has_real_mac: true,
+                metric: 35,
+                name: "WLAN".to_string(),
+                description: "Intel(R) Wi-Fi 6E AX211".to_string(),
+            },
+        ];
+        assert_eq!(
+            collect_lan_adapters(&candidates),
+            vec![
+                LanAdapterOption {
+                    label: "WLAN".to_string(),
+                    ip: "192.168.31.88".to_string(),
+                    is_overlay_vpn: false,
+                },
+                LanAdapterOption {
+                    label: "Tailscale".to_string(),
+                    ip: "100.64.1.2".to_string(),
+                    is_overlay_vpn: true,
+                },
+                LanAdapterOption {
+                    label: "ZeroTier".to_string(),
+                    ip: "10.147.20.5".to_string(),
+                    is_overlay_vpn: true,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn collect_lan_adapters_filters_invalid_overlays_dedups_and_disambiguates() {
+        let candidates = vec![
+            // Down overlay adapter must be excluded.
+            AdapterCandidate {
+                ip: Ipv4Addr::new(100, 64, 9, 9),
+                if_type: IF_TYPE_PROP_VIRTUAL,
+                oper_up: false,
+                has_gateway: false,
+                has_real_mac: false,
+                metric: 1,
+                name: "Tailscale".to_string(),
+                description: "Tailscale Tunnel".to_string(),
+            },
+            // Link-local overlay adapter must be excluded.
+            AdapterCandidate {
+                ip: Ipv4Addr::new(169, 254, 1, 2),
+                if_type: IF_TYPE_ETHERNET_CSMACD,
+                oper_up: true,
+                has_gateway: false,
+                has_real_mac: false,
+                metric: 1,
+                name: "ZeroTier One".to_string(),
+                description: "ZeroTier Virtual Port".to_string(),
+            },
+            // Fake-IP overlay adapter must be excluded.
+            AdapterCandidate {
+                ip: Ipv4Addr::new(198, 18, 0, 2),
+                if_type: IF_TYPE_TUNNEL,
+                oper_up: true,
+                has_gateway: false,
+                has_real_mac: false,
+                metric: 1,
+                name: "Tailscale".to_string(),
+                description: "Tailscale Tunnel".to_string(),
+            },
+            // Two active ZeroTier adapters with duplicate IP entry.
+            AdapterCandidate {
+                ip: Ipv4Addr::new(10, 147, 20, 5),
+                if_type: IF_TYPE_ETHERNET_CSMACD,
+                oper_up: true,
+                has_gateway: false,
+                has_real_mac: true,
+                metric: 10,
+                name: "ZeroTier A".to_string(),
+                description: "ZeroTier Virtual Port".to_string(),
+            },
+            AdapterCandidate {
+                ip: Ipv4Addr::new(10, 147, 20, 5),
+                if_type: IF_TYPE_ETHERNET_CSMACD,
+                oper_up: true,
+                has_gateway: false,
+                has_real_mac: true,
+                metric: 20,
+                name: "ZeroTier Dup".to_string(),
+                description: "ZeroTier Virtual Port".to_string(),
+            },
+            AdapterCandidate {
+                ip: Ipv4Addr::new(10, 147, 21, 9),
+                if_type: IF_TYPE_ETHERNET_CSMACD,
+                oper_up: true,
+                has_gateway: false,
+                has_real_mac: true,
+                metric: 15,
+                name: "ZeroTier B".to_string(),
+                description: "ZeroTier Virtual Port".to_string(),
+            },
+        ];
+        assert_eq!(
+            collect_lan_adapters(&candidates),
+            vec![
+                LanAdapterOption {
+                    label: "ZeroTier .5".to_string(),
+                    ip: "10.147.20.5".to_string(),
+                    is_overlay_vpn: true,
+                },
+                LanAdapterOption {
+                    label: "ZeroTier .9".to_string(),
+                    ip: "10.147.21.9".to_string(),
+                    is_overlay_vpn: true,
+                },
+            ]
         );
     }
 

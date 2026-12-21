@@ -1020,6 +1020,7 @@ fn simple_dispatch(state: &mut HostState, command: UiCommand) {
                 state.set_toast(message);
             }
         }
+        UiCommand::LanSelectAdapter(target_ip) => select_lan_adapter(state, target_ip),
         UiCommand::LanHideOverlay => {
             state.overlay = crate::contracts::ActiveOverlay::None;
             state.invalidate();
@@ -1076,42 +1077,54 @@ fn post_close(state: &HostState) {
     }
 }
 
-fn toggle_lan(state: &mut HostState) {
-    if state.overlay == crate::contracts::ActiveOverlay::LanSync {
-        state.overlay = crate::contracts::ActiveOverlay::None;
-        state.invalidate();
-        return;
+fn refresh_lan_adapters() -> Vec<crate::contracts::LanAdapterView> {
+    win::sys_ctrl::list_lan_adapters()
+        .into_iter()
+        .map(|a| crate::contracts::LanAdapterView {
+            label: a.label,
+            ip: a.ip,
+            is_overlay_vpn: a.is_overlay_vpn,
+        })
+        .collect()
+}
+
+fn start_lan_on_ip(state: &mut HostState, target_ip: String, show_risk_toast: bool) -> bool {
+    let settings = &state.settings_mgr.settings;
+    let trimmed = settings.lan_peer_pin.trim();
+    let (peer_pin, legacy_pin_skipped) = if trimmed.is_empty() {
+        (None, false)
+    } else if let Ok(valid) = domain::lan_crypto::validate_peer_pin(trimmed) {
+        (Some(valid.to_string()), false)
+    } else {
+        // Keep HTTP QR sync available for users upgrading from a legacy 6-digit PIN.
+        (None, true)
+    };
+    let bind_ip = if !target_ip.trim().is_empty() && target_ip != "127.0.0.1" {
+        target_ip.clone()
+    } else {
+        "0.0.0.0".to_string()
+    };
+    let allow_cgnat_peers = target_ip
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(domain::lan_sync::is_cgnat_ip);
+    let config = LanFlowConfig {
+        bind_ip,
+        advertise_ip: target_ip.clone(),
+        preferred_port: domain::lan_sync::DEFAULT_HTTP_PORT,
+        auto_mask: settings.auto_mask_sensitive_data,
+        allow_cgnat_peers,
+        peer_pin,
+        request_timeout_ms: 3_000,
+        lang: state.lang.clone(),
+    };
+    if let Err(err) = state.lan_flow.start(state.db.clone(), state.hwnd, config) {
+        state.set_toast(err);
+        return false;
     }
-    if !state.lan_flow.is_running() {
-        let settings = &state.settings_mgr.settings;
-        let trimmed = settings.lan_peer_pin.trim();
-        let (peer_pin, legacy_pin_skipped) = if trimmed.is_empty() {
-            (None, false)
-        } else if let Ok(valid) = domain::lan_crypto::validate_peer_pin(trimmed) {
-            (Some(valid.to_string()), false)
-        } else {
-            // Keep HTTP QR sync available for users upgrading from a legacy 6-digit PIN.
-            (None, true)
-        };
-        let advertise_ip = win::sys_ctrl::get_best_lan_ip();
-        let bind_ip = if !advertise_ip.trim().is_empty() && advertise_ip != "127.0.0.1" {
-            advertise_ip.clone()
-        } else {
-            "0.0.0.0".to_string()
-        };
-        let config = LanFlowConfig {
-            bind_ip,
-            advertise_ip,
-            preferred_port: domain::lan_sync::DEFAULT_HTTP_PORT,
-            auto_mask: settings.auto_mask_sensitive_data,
-            peer_pin,
-            request_timeout_ms: 3_000,
-            lang: state.lang.clone(),
-        };
-        if let Err(err) = state.lan_flow.start(state.db.clone(), state.hwnd, config) {
-            state.set_toast(err);
-            return;
-        }
+    state.lan.active_ip = target_ip;
+    state.lan_flow.set_paused(state.clip_flow.is_paused());
+    state.sync_lan_view();
+    if show_risk_toast {
         let risk = tr(&state.lang, "LanSyncHttpRiskNotice");
         let notice = if legacy_pin_skipped {
             format!("{} · {risk}", tr(&state.lang, "LanLegacyPinSkippedNotice"))
@@ -1119,6 +1132,58 @@ fn toggle_lan(state: &mut HostState) {
             risk.to_string()
         };
         state.set_toast(notice);
+    }
+    true
+}
+
+fn select_lan_adapter(state: &mut HostState, target_ip: String) {
+    if target_ip.trim().is_empty()
+        || (state.lan_flow.is_running() && state.lan.active_ip == target_ip)
+    {
+        return;
+    }
+    let prev_ip = state.lan.active_ip.clone();
+    let was_running = state.lan_flow.is_running();
+    state.lan_flow.stop();
+    if start_lan_on_ip(state, target_ip.clone(), false) {
+        let label = state
+            .lan
+            .adapters
+            .iter()
+            .find(|a| a.ip == target_ip)
+            .map(|a| a.label.clone())
+            .unwrap_or_else(|| target_ip.clone());
+        let msg = tr_fmt2(&state.lang, "LanSyncAdapterSwitched", &label, &target_ip);
+        state.set_toast(msg);
+        state.overlay = crate::contracts::ActiveOverlay::LanSync;
+        state.invalidate();
+    } else {
+        if was_running && !prev_ip.is_empty() && prev_ip != target_ip {
+            let err_toast = state.toast.clone();
+            let _ = start_lan_on_ip(state, prev_ip, false);
+            state.toast = err_toast;
+        }
+        state.invalidate();
+    }
+}
+
+fn toggle_lan(state: &mut HostState) {
+    if state.overlay == crate::contracts::ActiveOverlay::LanSync {
+        state.overlay = crate::contracts::ActiveOverlay::None;
+        state.invalidate();
+        return;
+    }
+    state.lan.adapters = refresh_lan_adapters();
+    if !state.lan_flow.is_running() {
+        let initial_ip = state
+            .lan
+            .adapters
+            .first()
+            .map(|a| a.ip.clone())
+            .unwrap_or_else(win::sys_ctrl::get_best_lan_ip);
+        if !start_lan_on_ip(state, initial_ip, true) {
+            return;
+        }
     }
     state.lan_flow.set_paused(state.clip_flow.is_paused());
     state.sync_lan_view();

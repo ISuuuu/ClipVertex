@@ -130,17 +130,19 @@ impl LanFlow {
         } else {
             config.bind_ip.clone()
         };
-        let fallback_bind_ip = if bind_ip != "0.0.0.0" && bind_ip != "127.0.0.1" {
-            Some("0.0.0.0".to_string())
-        } else {
-            None
-        };
+        let fallback_bind_ip =
+            if !config.allow_cgnat_peers && bind_ip != "0.0.0.0" && bind_ip != "127.0.0.1" {
+                Some("0.0.0.0".to_string())
+            } else {
+                None
+            };
         let options = LanSyncOptions {
             bind_ip,
             fallback_bind_ip,
             advertise_ip: config.advertise_ip.clone(),
             preferred_port: config.preferred_port,
             auto_mask: config.auto_mask,
+            allow_cgnat_peers: config.allow_cgnat_peers,
             // UDP peer sync stays disabled when no PIN is configured; the port
             // is only claimed in that case and always comes from core.
             udp_port: if peer_pin.is_some() {
@@ -217,6 +219,7 @@ impl LanFlow {
             url: self.pairing_url().unwrap_or_default(),
             qr: self.qr.clone(),
             status: self.status.clone(),
+            ..Default::default()
         }
     }
 

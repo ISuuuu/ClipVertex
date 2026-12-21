@@ -1441,3 +1441,35 @@ fn toggle_takeover_win_v_updates_setting_and_counts_as_wake_path() {
         assert!(st.toast.as_deref().is_some_and(|t| t.contains("Win + V")));
     }
 }
+
+#[test]
+fn lan_select_adapter_starts_and_ignores_redundant_selection() {
+    let mut state = build_state("lan_select_adapter");
+    state.lan.adapters = vec![ui::contracts::LanAdapterView {
+        label: "Loopback".to_string(),
+        ip: "127.0.0.1".to_string(),
+        is_overlay_vpn: false,
+    }];
+    let host = Rc::new(RefCell::new(state));
+
+    commands::dispatch(&host, UiCommand::LanSelectAdapter("127.0.0.1".to_string()));
+    let (token_first, url_first) = {
+        let st = host.borrow();
+        assert!(st.lan_flow.is_running());
+        assert_eq!(st.lan.active_ip, "127.0.0.1");
+        assert!(st.lan.url.starts_with("http://127.0.0.1:"));
+        assert!(st.lan.qr.is_some());
+        (st.lan_token.clone(), st.lan.url.clone())
+    };
+
+    // Selecting the already-active adapter must not restart or rotate the token.
+    commands::dispatch(&host, UiCommand::LanSelectAdapter("127.0.0.1".to_string()));
+    {
+        let st = host.borrow();
+        assert_eq!(st.lan_token, token_first);
+        assert_eq!(st.lan.url, url_first);
+    }
+
+    commands::dispatch(&host, UiCommand::LanStopService);
+    assert!(!host.borrow().lan_flow.is_running());
+}
