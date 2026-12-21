@@ -8,31 +8,47 @@ use crate::gfx::{Canvas, FontRole, RectF, TextAlign};
 use crate::views::icons::{draw_icon, IconKind};
 use crate::views::settings_view::{draw_settings_back_button, draw_settings_view};
 use crate::views::widgets::{
-    draw_card, draw_external_batch_bar, draw_icon_btn, draw_multi_select_bar, draw_pill_btn,
-    draw_scrollbar, draw_search_input, draw_text_input, draw_toast, draw_update_blink_dot,
-    draw_window_chrome, multi_select_bar_height, RgbaAlphaExt, ThemeRuntime,
+    draw_brand_logo, draw_card, draw_external_batch_bar, draw_icon_btn, draw_multi_select_bar,
+    draw_pill_btn, draw_scrollbar, draw_search_input, draw_text_input, draw_toast,
+    draw_update_blink_dot, draw_window_chrome, multi_select_bar_height, RgbaAlphaExt, ThemeRuntime,
 };
 use crate::views::ViewCtx;
+
+pub const SIDEBAR_CARD_GAP: f32 = 8.0;
 
 pub fn card_height_sidebar(item: &CardViewItem) -> f32 {
     if item.is_image() {
         if item.has_ocr_text() {
-            136.0
+            144.0
         } else {
-            118.0
+            124.0
         }
+    } else if item.is_file() {
+        78.0
     } else if domain::card_meta::parse_color_swatch(&item.content).is_some() {
-        80.0
+        86.0
+    } else if item.sensitive.is_some()
+        || domain::card_meta::extract_single_line_url(&item.content).is_some()
+    {
+        76.0
     } else if item.is_code() {
-        98.0
+        110.0
     } else {
-        let lines = item.content.lines().count();
-        if lines >= 3 || item.content.chars().count() > 86 {
-            92.0
-        } else if lines == 2 || item.content.chars().count() > 38 {
-            76.0
-        } else {
-            66.0
+        let mut visual_lines = 0usize;
+        for line in item.content.lines() {
+            let units: f32 = line
+                .chars()
+                .map(|ch| if ch.is_ascii() { 1.0 } else { 1.85 })
+                .sum();
+            visual_lines += (units / 42.0).ceil().max(1.0) as usize;
+            if visual_lines >= 3 {
+                break;
+            }
+        }
+        match visual_lines.max(1) {
+            1 => 70.0,
+            2 => 86.0,
+            _ => 104.0,
         }
     }
 }
@@ -113,33 +129,13 @@ fn render_sidebar_inner(
         }
         st.push_hit(ver_r, UiCommand::OpenUpdateOverlay, true);
     } else {
-        // Compact title chip sized to its content.
+        // Unified brand mark + title (matches Centered & Settings headers)
+        draw_brand_logo(c, 12.0, 13.0);
         let label = tr(&lang, "SidebarClipboard");
-        let tw = c.gfx.measure_text_width(label, FontRole::Ui115Med);
-        let chip_w = 14.0 + 6.0 + tw + 24.0;
-        let chip_r = RectF::new(10.0, 7.0, chip_w, 32.0);
-        c.fill_rounded(chip_r, 8.0, th.card_bg);
-        c.stroke_rounded(
-            chip_r.inset(0.5),
-            8.0,
-            1.0,
-            th.accent.with_alpha_override(125),
-        );
-        draw_icon(
-            c,
-            IconKind::Clipboard,
-            RectF::new(
-                chip_r.x + 12.0,
-                chip_r.y + (chip_r.h - 14.0) * 0.5,
-                14.0,
-                14.0,
-            ),
-            th.accent,
-        );
         c.draw_text(
             label,
-            RectF::new(chip_r.x + 32.0, chip_r.y, tw + 4.0, chip_r.h),
-            FontRole::Ui115Med,
+            RectF::new(40.0, 0.0, (dip_w - 160.0).max(60.0), header_h),
+            FontRole::Title13Semi,
             th.text_primary,
             TextAlign::Left,
             true,
@@ -369,9 +365,9 @@ fn draw_sidebar_clipboard(
     y += search_h + 8.0;
 
     // Filter pills row
-    let pills_r = RectF::new(area.x + pad, y, area.w - pad * 2.0, 24.0);
+    let pills_r = RectF::new(area.x + pad, y, area.w - pad * 2.0, 26.0);
     draw_category_pills(c, st, th, pills_r, hover_pt);
-    y += 32.0;
+    y += 34.0;
 
     // External Batch Copy active status banner
     if st.external_batch_active {
@@ -498,7 +494,7 @@ fn draw_sidebar_clipboard(
 
     // Virtualized Card List
     let list_r = RectF::new(area.x, y, area.w, (area.y + area.h - y).max(40.0));
-    let gap = 7.0;
+    let gap = SIDEBAR_CARD_GAP;
     let total_h: f32 = st
         .cards
         .iter()
@@ -571,17 +567,21 @@ pub fn draw_category_pills(
                     .unwrap_or(false);
                 let (bg, border, fg) = if active {
                     (
-                        th.accent_soft,
-                        th.accent.with_alpha_override(115),
-                        Rgba::new(0xF4, 0x3F, 0x5E, 255),
+                        th.favorite_soft,
+                        th.favorite.with_alpha_override(125),
+                        th.favorite,
                     )
                 } else if hov {
-                    (th.card_hover, th.border, Rgba::new(0xF4, 0x3F, 0x5E, 220))
+                    (
+                        th.card_hover,
+                        th.border,
+                        th.favorite.with_alpha_override(220),
+                    )
                 } else {
                     (th.card_bg, th.border, th.text_secondary)
                 };
-                c.fill_rounded(r, 6.0, bg);
-                c.stroke_rounded(r.inset(0.5), 6.0, 1.0, border);
+                c.fill_rounded(r, 7.0, bg);
+                c.stroke_rounded(r.inset(0.5), 7.0, 1.0, border);
                 draw_icon(
                     c,
                     if active {
@@ -650,6 +650,21 @@ pub fn draw_category_pills(
         x += pw + 5.0;
     }
     st.pills_max_scroll_x = ((x + st.pills_scroll_x) - clip_area.x - clip_area.w).max(0.0);
+    let is_custom_bg = st
+        .settings
+        .theme_mode
+        .as_str()
+        .eq_ignore_ascii_case("Custom")
+        && !st.settings.custom_background_image_path.trim().is_empty();
+    if st.pills_max_scroll_x > st.pills_scroll_x + 1.0 && !is_custom_bg {
+        let fade_w = 24.0_f32.min(clip_area.w * 0.25);
+        let fade_r = RectF::new(clip_area.right() - fade_w, clip_area.y, fade_w, clip_area.h);
+        c.fill_horizontal_fade(
+            fade_r,
+            th.spec.canvas.with_alpha(0),
+            th.spec.canvas.with_alpha(250),
+        );
+    }
     st.out.pills_bar_rect = clip_area;
     st.pop_hit_clip();
     c.pop_clip();

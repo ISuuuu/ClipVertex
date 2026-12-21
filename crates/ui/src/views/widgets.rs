@@ -14,49 +14,163 @@ pub struct ThemeRuntime {
     pub header_bg: Rgba,
     pub card_bg: Rgba,
     pub card_hover: Rgba,
+    pub card_selected: Rgba,
     pub border: Rgba,
     pub text_primary: Rgba,
     pub text_secondary: Rgba,
     pub accent: Rgba,
     pub accent_soft: Rgba,
+    pub link: Rgba,
+    pub warning: Rgba,
+    pub warning_soft: Rgba,
+    pub success: Rgba,
+    pub success_soft: Rgba,
     pub danger: Rgba,
+    pub danger_soft: Rgba,
+    pub favorite: Rgba,
+    pub favorite_soft: Rgba,
     pub code_bg: Rgba,
     pub input_bg: Rgba,
 }
 
 impl ThemeRuntime {
-    pub fn from_model(model: &crate::contracts::UiRenderModel<'_>) -> Self {
-        let s = model.settings;
-        let spec = get_spec(s.theme_mode.as_str());
-        let alphas = compute_alphas(s.backdrop_material.as_str(), s.window_opacity);
+    pub fn from_parts(theme_mode: &str, backdrop_material: &str, window_opacity: f64) -> Self {
+        let spec = get_spec(theme_mode);
+        let alphas = compute_alphas(backdrop_material, window_opacity);
         let accent_soft = if spec.is_light {
             spec.accent.with_alpha(26)
         } else {
-            spec.accent.with_alpha(38)
+            spec.accent.with_alpha(40)
         };
-        let border_a = if spec.is_light { 235 } else { 220 };
+        let border_a = if spec.is_light { 235 } else { 225 };
         let input_a = alphas.card_alpha.max(150);
         let hover_a = alphas.card_alpha.saturating_add(18);
+        let card_selected = if spec.is_light {
+            Rgba::new(0xF6, 0xF9, 0xFF, alphas.card_alpha.max(242))
+        } else {
+            Rgba::new(
+                spec.surface.r.saturating_add(5),
+                spec.surface.g.saturating_add(6),
+                spec.surface.b.saturating_add(9),
+                alphas.card_alpha.saturating_add(12),
+            )
+        };
+        let soft_a = if spec.is_light { 24 } else { 32 };
         Self {
             spec,
             canvas_bg: spec.canvas.with_alpha(alphas.canvas_alpha),
             header_bg: spec.header.with_alpha(alphas.header_alpha),
             card_bg: spec.surface.with_alpha(alphas.card_alpha),
             card_hover: spec.surface_hover.with_alpha(hover_a),
+            card_selected,
             border: spec.border.with_alpha(border_a),
             text_primary: spec.text_primary.with_alpha(255),
             text_secondary: spec.text_secondary.with_alpha(255),
             accent: spec.accent.with_alpha(255),
             accent_soft,
-            danger: Rgba::new(0xEF, 0x44, 0x44, 255),
-            code_bg: spec.code_bg.with_alpha(alphas.card_alpha.max(180)),
+            link: spec.link.with_alpha(255),
+            warning: spec.warning.with_alpha(255),
+            warning_soft: spec.warning.with_alpha(soft_a),
+            success: spec.success.with_alpha(255),
+            success_soft: spec.success.with_alpha(soft_a),
+            danger: spec.danger.with_alpha(255),
+            danger_soft: spec.danger.with_alpha(if spec.is_light { 20 } else { 24 }),
+            favorite: spec.favorite.with_alpha(255),
+            favorite_soft: spec
+                .favorite
+                .with_alpha(if spec.is_light { 22 } else { 28 }),
+            code_bg: spec.code_bg.with_alpha(alphas.card_alpha.max(185)),
             input_bg: spec.input_bg.with_alpha(input_a),
         }
+    }
+
+    pub fn from_model(model: &crate::contracts::UiRenderModel<'_>) -> Self {
+        let s = model.settings;
+        Self::from_parts(
+            s.theme_mode.as_str(),
+            s.backdrop_material.as_str(),
+            s.window_opacity,
+        )
     }
 
     pub fn from_state(st: &ViewCtx<'_, '_>) -> Self {
         Self::from_model(st.model)
     }
+}
+
+/// Shared unified Azure Fluent V layered glass clipboard brand logo mark (20x20 DIP).
+pub fn draw_brand_logo(c: &Canvas<'_>, lx: f32, ly: f32) {
+    let ls = 20.0;
+    c.fill_rounded(
+        RectF::new(lx, ly, ls, ls),
+        5.5,
+        Rgba::new(0x25, 0x63, 0xEB, 255),
+    );
+    c.stroke_rounded(
+        RectF::new(lx + 0.5, ly + 0.5, ls - 1.0, ls - 1.0),
+        5.0,
+        0.9,
+        Rgba::new(0x7D, 0xD3, 0xFC, 155),
+    );
+    c.fill_rounded(
+        RectF::new(lx + 3.4, ly + 6.0, 8.2, 10.2),
+        2.0,
+        Rgba::new(255, 255, 255, 115),
+    );
+    c.fill_rounded(
+        RectF::new(lx + 6.4, ly + 4.8, 9.6, 11.4),
+        2.2,
+        Rgba::new(255, 255, 255, 252),
+    );
+    c.fill_rounded(
+        RectF::new(lx + 8.6, ly + 3.3, 5.2, 2.5),
+        1.2,
+        Rgba::new(0xBA, 0xE6, 0xFD, 255),
+    );
+    c.fill_circle(lx + 11.2, ly + 4.4, 0.75, Rgba::new(0x25, 0x63, 0xEB, 255));
+    c.fill_polygon(
+        &[
+            (lx + 8.1, ly + 7.5),
+            (lx + 9.75, ly + 7.5),
+            (lx + 11.2, ly + 11.0),
+            (lx + 11.2, ly + 13.6),
+        ],
+        Rgba::new(0x25, 0x63, 0xEB, 255),
+    );
+    c.fill_polygon(
+        &[
+            (lx + 14.3, ly + 7.5),
+            (lx + 12.65, ly + 7.5),
+            (lx + 11.2, ly + 11.0),
+            (lx + 11.2, ly + 13.6),
+        ],
+        Rgba::new(0x06, 0xB6, 0xD4, 255),
+    );
+    c.draw_line(
+        lx + 9.3,
+        ly + 14.7,
+        lx + 13.1,
+        ly + 14.7,
+        0.9,
+        Rgba::new(0x93, 0xC5, 0xFD, 185),
+    );
+}
+
+/// Splits a single-line URL into `(scheme, host, rest)` for hierarchical coloring.
+pub fn split_url_parts(raw: &str) -> (&str, &str, &str) {
+    let s = raw.trim();
+    let lower = s.to_ascii_lowercase();
+    let scheme_len = if lower.starts_with("https://") {
+        8
+    } else if lower.starts_with("http://") {
+        7
+    } else {
+        return ("", s, "");
+    };
+    let scheme = &s[..scheme_len];
+    let after = &s[scheme_len..];
+    let path_idx = after.find(['/', '?', '#']).unwrap_or(after.len());
+    (scheme, &after[..path_idx], &after[path_idx..])
 }
 
 pub fn format_relative_time(lang: &str, item: &CardViewItem) -> String {
@@ -133,7 +247,7 @@ pub fn draw_icon_btn(
         c.fill_rounded(rect, 6.0, th.accent_soft);
     } else if hovered {
         let bg = if danger {
-            Rgba::new(0xEF, 0x44, 0x44, 34)
+            th.danger_soft.with_alpha_override(42)
         } else {
             th.card_hover
         };
@@ -200,17 +314,17 @@ pub fn draw_pill_btn(
     } else if danger {
         (
             if hovered {
-                Rgba::new(0xEF, 0x44, 0x44, 42)
+                th.danger.with_alpha_override(42)
             } else {
-                Rgba::new(0xEF, 0x44, 0x44, 22)
+                th.danger_soft
             },
-            Rgba::new(0xEF, 0x44, 0x44, 110),
+            th.danger.with_alpha_override(115),
             th.danger,
         )
     } else if active {
         (
             th.accent_soft,
-            th.accent.with_alpha_override(115),
+            th.accent.with_alpha_override(120),
             th.accent,
         )
     } else if hovered {
@@ -218,8 +332,8 @@ pub fn draw_pill_btn(
     } else {
         (th.card_bg, th.border, th.text_secondary)
     };
-    c.fill_rounded(rect, 6.0, bg);
-    c.stroke_rounded(rect.inset(0.5), 6.0, 1.0, border);
+    c.fill_rounded(rect, 7.0, bg);
+    c.stroke_rounded(rect.inset(0.5), 7.0, 1.0, border);
     c.draw_text(
         label,
         RectF::new(rect.x + 6.0, rect.y, (rect.w - 12.0).max(4.0), rect.h),
@@ -259,8 +373,13 @@ pub fn draw_segmented(
         );
         let hov = hover_pt.map(|(x, y)| cr.contains(x, y)).unwrap_or(false);
         if *active {
-            c.fill_rounded(cr, 5.0, th.card_bg);
-            c.stroke_rounded(cr.inset(0.5), 5.0, 1.0, th.border);
+            if th.spec.is_light {
+                c.fill_rounded(cr, 5.0, th.card_bg);
+                c.stroke_rounded(cr.inset(0.5), 5.0, 1.0, th.accent.with_alpha_override(110));
+            } else {
+                c.fill_rounded(cr, 5.0, th.accent_soft);
+                c.stroke_rounded(cr.inset(0.5), 5.0, 1.0, th.accent.with_alpha_override(125));
+            }
         } else if hov {
             c.fill_rounded(cr, 5.0, th.card_hover);
         }
@@ -272,7 +391,13 @@ pub fn draw_segmented(
             } else {
                 FontRole::Ui115
             },
-            if *active || hov {
+            if *active {
+                if th.spec.is_light {
+                    th.accent
+                } else {
+                    th.text_primary
+                }
+            } else if hov {
                 th.text_primary
             } else {
                 th.text_secondary
@@ -576,9 +701,9 @@ fn draw_text_input_inner(
                                 let x2 = c.gfx.measure_text_width(upto, role);
                                 let sx = (text_rect.x + x1).clamp(text_rect.x, text_rect.right());
                                 let ex = (text_rect.x + x2).clamp(sx, text_rect.right());
-                                let sy = text_rect.y + line_idx as f32 * 17.0;
+                                let sy = text_rect.y + line_idx as f32 * 18.0;
                                 if ex > sx && sy < text_rect.bottom() {
-                                    let sh = 16.0_f32.min(text_rect.bottom() - sy).max(0.0);
+                                    let sh = 17.0_f32.min(text_rect.bottom() - sy).max(0.0);
                                     c.fill_rounded(RectF::new(sx, sy, ex - sx, sh), 3.0, sel_bg);
                                 }
                             }
@@ -609,7 +734,7 @@ fn draw_text_input_inner(
         let cx_off = c.gfx.measure_text_width(last_line, role);
         let cx = (text_rect.x + cx_off).min(text_rect.x + text_rect.w - 1.0);
         let cy1 = if multiline {
-            (text_rect.y + line_idx * 17.0).min(text_rect.y + text_rect.h - 14.0)
+            (text_rect.y + line_idx * 18.0).min(text_rect.y + text_rect.h - 14.0)
         } else {
             rect.y + (rect.h - 15.0) * 0.5
         };
@@ -627,7 +752,7 @@ pub fn draw_card(
     rect: RectF,
     idx: usize,
     hover_pt: Option<(f32, f32)>,
-    _compact_grid: bool,
+    compact_grid: bool,
 ) {
     let item = match st.cards.get(idx) {
         Some(it) => it.clone(),
@@ -644,32 +769,44 @@ pub fn draw_card(
 
     let bg = if is_hovered {
         th.card_hover
+    } else if is_selected && multi_pos.is_none() {
+        th.card_selected
     } else {
         th.card_bg
     };
-    let border = if multi_pos.is_some() || is_selected {
+    let border = if multi_pos.is_some() {
         th.accent
+    } else if is_selected {
+        th.accent
+            .with_alpha_override(if th.spec.is_light { 165 } else { 140 })
     } else if item.is_pinned {
-        th.accent.with_alpha_override(110)
+        th.accent.with_alpha_override(95)
     } else {
         th.border
     };
-    c.fill_rounded(rect, 8.0, bg);
+    c.fill_rounded(rect, 10.0, bg);
     if multi_pos.is_some() {
-        c.fill_rounded(rect, 8.0, th.accent_soft);
+        c.fill_rounded(rect, 10.0, th.accent_soft);
     }
     c.stroke_rounded(
         rect.inset(0.5),
-        8.0,
+        10.0,
         if multi_pos.is_some() {
-            1.6
+            1.5
         } else if is_selected {
-            1.3
+            1.15
         } else {
             1.0
         },
         border,
     );
+    if is_selected && multi_pos.is_none() {
+        c.fill_rounded(
+            RectF::new(rect.x + 2.5, rect.y + 11.0, 3.0, (rect.h - 22.0).max(12.0)),
+            1.5,
+            th.accent,
+        );
+    }
 
     // Base card hit zone (added BEFORE top-right action buttons so buttons win hit-test)
     st.push_card_hit(rect, idx);
@@ -685,8 +822,8 @@ pub fn draw_card(
     let in_queue = st.paste_queue.iter().any(|q| q.id == item.id);
 
     // Top metadata row (20px)
-    let pad_x = 10.0;
-    let top_y = rect.y + 7.0;
+    let pad_x = 12.0;
+    let top_y = rect.y + 8.0;
     let mut chip_x = rect.x + pad_x;
 
     let hover_btn_count = 5usize
@@ -748,16 +885,19 @@ pub fn draw_card(
     // Tag pill (shrinks with ellipsis instead of colliding with right-side controls)
     if item.has_custom_tag() {
         let avail_tag = (right_limit_x - chip_x).max(0.0);
-        let desired_tw =
-            (c.gfx.measure_text_width(&item.custom_tag, FontRole::Ui10) + 12.0).min(86.0);
+        let desired_tw = (c
+            .gfx
+            .measure_text_width(&item.custom_tag, FontRole::Ui105Med)
+            + 12.0)
+            .min(90.0);
         let tw = desired_tw.min(avail_tag);
         if tw >= 24.0 {
-            let tr_rect = RectF::new(chip_x, top_y + 1.0, tw, 16.0);
-            c.fill_rounded(tr_rect, 4.0, th.accent_soft);
+            let tr_rect = RectF::new(chip_x, top_y, tw, 18.0);
+            c.fill_rounded(tr_rect, 5.0, th.accent_soft);
             c.draw_text(
                 &item.custom_tag,
                 RectF::new(tr_rect.x + 5.0, tr_rect.y, tr_rect.w - 10.0, tr_rect.h),
-                FontRole::Ui10,
+                FontRole::Ui105Med,
                 th.accent,
                 TextAlign::Center,
                 true,
@@ -769,15 +909,15 @@ pub fn draw_card(
     // OCR matched badge
     if item.is_ocr_keyword_matched {
         let badge = tr(&lang, "OcrMatchedBadge");
-        let bw = 32.0;
+        let bw = (c.gfx.measure_text_width(badge, FontRole::Ui105Med) + 12.0).max(34.0);
         if chip_x + bw <= right_limit_x {
-            let br = RectF::new(chip_x, top_y + 1.0, bw, 16.0);
-            c.fill_rounded(br, 4.0, Rgba::new(0x10, 0xB9, 0x81, 36));
+            let br = RectF::new(chip_x, top_y, bw, 18.0);
+            c.fill_rounded(br, 5.0, th.success_soft);
             c.draw_text(
                 badge,
                 br,
-                FontRole::Ui10,
-                Rgba::new(0x10, 0xB9, 0x81, 255),
+                FontRole::Ui105Med,
+                th.success,
                 TextAlign::Center,
                 true,
             );
@@ -789,16 +929,16 @@ pub fn draw_card(
     if let Some(sk) = sens {
         let label = tr(&lang, &sk.badge_key);
         let avail_sens = (right_limit_x - chip_x).max(0.0);
-        let desired_bw = (c.gfx.measure_text_width(label, FontRole::Ui10) + 12.0).min(68.0);
+        let desired_bw = (c.gfx.measure_text_width(label, FontRole::Ui105Med) + 12.0).min(72.0);
         let bw = desired_bw.min(avail_sens);
         if bw >= 28.0 {
-            let br = RectF::new(chip_x, top_y + 1.0, bw, 16.0);
-            c.fill_rounded(br, 4.0, Rgba::new(0xF5, 0x9E, 0x0B, 34));
+            let br = RectF::new(chip_x, top_y, bw, 18.0);
+            c.fill_rounded(br, 5.0, th.warning_soft);
             c.draw_text(
                 label,
                 br,
-                FontRole::Ui10,
-                Rgba::new(0xF5, 0x9E, 0x0B, 255),
+                FontRole::Ui105Med,
+                th.warning,
                 TextAlign::Center,
                 true,
             );
@@ -808,9 +948,16 @@ pub fn draw_card(
 
     // Queue badge
     if in_queue && chip_x + 20.0 <= right_limit_x {
-        let br = RectF::new(chip_x, top_y + 1.0, 20.0, 16.0);
-        c.fill_rounded(br, 4.0, th.accent_soft);
-        c.draw_text("Q", br, FontRole::Ui10, th.accent, TextAlign::Center, true);
+        let br = RectF::new(chip_x, top_y, 20.0, 18.0);
+        c.fill_rounded(br, 5.0, th.accent_soft);
+        c.draw_text(
+            "Q",
+            br,
+            FontRole::Ui105Med,
+            th.accent,
+            TextAlign::Center,
+            true,
+        );
         chip_x += 24.0;
     }
 
@@ -823,7 +970,7 @@ pub fn draw_card(
                 &item.source_app,
                 RectF::new(chip_x, top_y, avail, 18.0),
                 FontRole::Ui10,
-                th.text_secondary.with_alpha_override(190),
+                th.text_secondary.with_alpha_override(220),
                 TextAlign::Left,
                 true,
             );
@@ -833,7 +980,7 @@ pub fn draw_card(
     // Right side of top row: permanent favorite heart on far right + hover bar or timestamp + [1..9]
     let heart_r = RectF::new(
         rect.x + rect.w - 8.0 - heart_btn_w,
-        top_y - 2.0,
+        top_y - 1.5,
         heart_btn_w,
         heart_btn_w,
     );
@@ -844,17 +991,18 @@ pub fn draw_card(
         c.fill_rounded(
             heart_r,
             6.0,
-            Rgba::new(0xF4, 0x3F, 0x5E, if heart_h { 44 } else { 24 }),
+            th.favorite
+                .with_alpha_override(if heart_h { 44 } else { 24 }),
         );
     } else if heart_h {
         c.fill_rounded(heart_r, 6.0, th.card_hover);
     }
     let heart_col = if item.is_favorite {
-        Rgba::new(0xF4, 0x3F, 0x5E, 255)
+        th.favorite
     } else if heart_h {
-        Rgba::new(0xF4, 0x3F, 0x5E, 215)
+        th.favorite.with_alpha_override(215)
     } else {
-        th.text_secondary.with_alpha_override(125)
+        th.text_secondary.with_alpha_override(145)
     };
     draw_icon(
         c,
@@ -971,10 +1119,10 @@ pub fn draw_card(
     } else {
         let mut rx = heart_r.x - 4.0;
         if idx < 9 {
-            let bw = 16.0;
-            let br = RectF::new(rx - bw, top_y + 1.0, bw, 16.0);
-            c.fill_rounded(br, 4.0, th.input_bg);
-            c.stroke_rounded(br.inset(0.5), 4.0, 1.0, th.border);
+            let bw = 17.0;
+            let br = RectF::new(rx - bw, top_y + 0.5, bw, 17.0);
+            c.fill_rounded(br, 4.5, th.input_bg);
+            c.stroke_rounded(br.inset(0.5), 4.5, 1.0, th.border);
             c.draw_text(
                 &(idx + 1).to_string(),
                 br,
@@ -990,7 +1138,7 @@ pub fn draw_card(
             &rel,
             RectF::new(rx - 68.0, top_y, 68.0, 18.0),
             FontRole::Ui10,
-            th.text_secondary.with_alpha_override(185),
+            th.text_secondary.with_alpha_override(205),
             TextAlign::Right,
             true,
         );
@@ -999,20 +1147,26 @@ pub fn draw_card(
     // Body region
     let body = RectF::new(
         rect.x + pad_x,
-        rect.y + 30.0,
+        rect.y + 32.0,
         rect.w - pad_x * 2.0,
-        (rect.h - 38.0).max(20.0),
+        (rect.h - 42.0).max(20.0),
     );
 
     if item.is_image() {
         let has_ocr = item.has_ocr_text();
         let img_rect = if has_ocr {
-            RectF::new(body.x, body.y, body.w, (body.h - 18.0).max(32.0))
+            RectF::new(body.x, body.y, body.w, (body.h - 19.0).max(32.0))
         } else {
             body
         };
-        c.fill_rounded(img_rect, 6.0, th.input_bg);
+        c.fill_rounded(img_rect, 7.0, th.input_bg);
         let ok = c.draw_image_fit(&item.full_image_path, img_rect.inset(2.0), 420);
+        c.stroke_rounded(
+            img_rect.inset(0.5),
+            7.0,
+            1.0,
+            th.border.with_alpha_override(130),
+        );
         if !ok {
             c.draw_text(
                 &item.summary,
@@ -1027,7 +1181,7 @@ pub fn draw_card(
             let ocr_line = item.ocr_text.replace(['\r', '\n'], " ");
             c.draw_text(
                 &ocr_line,
-                RectF::new(body.x, img_rect.y + img_rect.h + 3.0, body.w, 15.0),
+                RectF::new(body.x, img_rect.y + img_rect.h + 3.0, body.w, 16.0),
                 FontRole::Ui10,
                 th.text_secondary,
                 TextAlign::Left,
@@ -1035,42 +1189,68 @@ pub fn draw_card(
             );
         }
     } else if let Some(swatch) = meta.color_swatch {
-        let sw = RectF::new(body.x, body.y + 4.0, 36.0, 36.0);
-        c.fill_rounded(sw, 8.0, swatch);
-        c.stroke_rounded(sw.inset(0.5), 8.0, 1.0, th.border);
+        let sw_s = if compact_grid { 44.0 } else { 40.0 };
+        let sw_y = body.y + ((body.h - sw_s) * 0.5).max(0.0);
+        let sw = RectF::new(body.x, sw_y, sw_s, sw_s);
+        c.fill_rounded(sw, 9.0, swatch);
+        c.stroke_rounded(sw.inset(0.5), 9.0, 1.0, th.border);
+        c.stroke_rounded(
+            sw.inset(1.5),
+            8.0,
+            1.0,
+            Rgba::new(255, 255, 255, if th.spec.is_light { 70 } else { 42 }),
+        );
+        let info_x = sw.x + sw.w + 12.0;
+        let info_w = (body.right() - info_x).max(24.0);
+        let info_y = sw_y + ((sw_s - 38.0) * 0.5).max(0.0);
         c.draw_text(
             item.content.trim(),
-            RectF::new(body.x + 46.0, body.y + 4.0, body.w - 46.0, 20.0),
-            FontRole::Mono11,
+            RectF::new(info_x, info_y, info_w, 21.0),
+            FontRole::Mono13Semi,
             th.text_primary,
             TextAlign::Left,
             true,
         );
         c.draw_text(
             &format!("RGB({}, {}, {})", swatch.r, swatch.g, swatch.b),
-            RectF::new(body.x + 46.0, body.y + 24.0, body.w - 46.0, 16.0),
-            FontRole::Ui105,
+            RectF::new(info_x, info_y + 21.0, info_w, 17.0),
+            FontRole::Mono10,
             th.text_secondary,
             TextAlign::Left,
             true,
         );
     } else if is_masked {
         let masked = &sens.as_ref().unwrap().masked_text;
+        let box_h = if compact_grid {
+            body.h.min(36.0)
+        } else {
+            body.h.min(34.0)
+        };
+        let box_y = body.y + ((body.h - box_h) * 0.5).max(0.0);
+        let pill_r = RectF::new(body.x, box_y, body.w, box_h);
+        c.fill_rounded(pill_r, 7.0, th.warning_soft);
+        c.stroke_rounded(
+            pill_r.inset(0.5),
+            7.0,
+            1.0,
+            th.warning
+                .with_alpha_override(if th.spec.is_light { 95 } else { 85 }),
+        );
         c.draw_text(
             masked,
-            body,
+            pill_r.inset(8.0),
             FontRole::Mono11,
-            th.text_secondary,
+            th.text_primary,
             TextAlign::Left,
-            false,
+            true,
         );
     } else if item.is_code() || meta.is_json {
-        c.fill_rounded(body, 6.0, th.code_bg);
+        c.fill_rounded(body, 7.0, th.code_bg);
         c.stroke_rounded(
             body.inset(0.5),
-            6.0,
+            7.0,
             1.0,
-            th.border.with_alpha_override(120),
+            th.border.with_alpha_override(125),
         );
         let tokens = tokenize_code_preview(&item.content);
         let mut runs: Vec<(&str, Rgba)> = Vec::with_capacity(tokens.len());
@@ -1084,17 +1264,101 @@ pub fn draw_card(
             };
             runs.push((tk.text.as_str(), col));
         }
-        c.draw_colored_runs(&runs, body.inset(6.0), FontRole::Mono11);
-    } else {
-        let preview = if item.is_file() {
-            if !item.summary.is_empty() {
-                item.summary.as_str()
-            } else {
-                item.content.as_str()
-            }
+        c.draw_colored_runs(&runs, body.inset(7.0), FontRole::Mono11);
+    } else if let Some(ref url) = meta.extracted_url {
+        let box_h = if compact_grid {
+            body.h.min(42.0)
         } else {
-            item.content.as_str()
+            body.h.min(34.0)
         };
+        let box_y = body.y + ((body.h - box_h) * 0.5).max(0.0);
+        let url_box = RectF::new(body.x, box_y, body.w, box_h);
+        c.fill_rounded(url_box, 7.0, th.input_bg);
+        c.stroke_rounded(
+            url_box.inset(0.5),
+            7.0,
+            1.0,
+            th.border.with_alpha_override(140),
+        );
+        draw_icon(
+            c,
+            IconKind::Link,
+            RectF::new(
+                url_box.x + 9.0,
+                url_box.y + (url_box.h - 13.0) * 0.5,
+                13.0,
+                13.0,
+            ),
+            th.link,
+        );
+        let (scheme, host, rest) = split_url_parts(url);
+        let mut runs: Vec<(&str, Rgba)> = Vec::with_capacity(3);
+        if !scheme.is_empty() {
+            runs.push((scheme, th.text_secondary));
+        }
+        if !host.is_empty() {
+            runs.push((host, th.link));
+        }
+        if !rest.is_empty() {
+            runs.push((rest, th.text_primary.with_alpha_override(220)));
+        }
+        let text_r = RectF::new(
+            url_box.x + 28.0,
+            url_box.y + ((url_box.h - 17.0) * 0.5).max(0.0),
+            (url_box.w - 36.0).max(20.0),
+            18.0,
+        );
+        c.draw_colored_runs(&runs, text_r, FontRole::Mono11);
+    } else if item.is_file() {
+        let files: Vec<&str> = item
+            .content
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let first = files.first().copied().unwrap_or(item.summary.as_str());
+        let first_path = std::path::Path::new(first);
+        let file_name = first_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(first);
+        let sub_text = if files.len() > 1 {
+            tr_fmt1(&lang, "PreviewFilesCount", files.len())
+        } else {
+            first_path
+                .parent()
+                .and_then(|p| p.to_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        let row_h = if sub_text.is_empty() { 20.0 } else { 36.0 };
+        let fy = body.y + ((body.h - row_h) * 0.5).max(0.0);
+        draw_icon(
+            c,
+            IconKind::File,
+            RectF::new(body.x, fy + 3.0, 14.0, 14.0),
+            th.accent,
+        );
+        c.draw_text(
+            file_name,
+            RectF::new(body.x + 20.0, fy, (body.w - 20.0).max(20.0), 19.0),
+            FontRole::Ui12Med,
+            th.text_primary,
+            TextAlign::Left,
+            true,
+        );
+        if !sub_text.is_empty() {
+            c.draw_text(
+                &sub_text,
+                RectF::new(body.x + 20.0, fy + 19.0, (body.w - 20.0).max(20.0), 16.0),
+                FontRole::Ui10,
+                th.text_secondary,
+                TextAlign::Left,
+                true,
+            );
+        }
+    } else {
+        let preview = item.content.as_str();
         let snippet: String = if preview.chars().count() > 260 {
             let mut s: String = preview.chars().take(260).collect();
             s.push_str("...");
@@ -1106,11 +1370,7 @@ pub fn draw_card(
             &snippet,
             body,
             FontRole::Ui12,
-            if meta.extracted_url.is_some() {
-                th.accent
-            } else {
-                th.text_primary
-            },
+            th.text_primary,
             TextAlign::Left,
             false,
         );
@@ -1142,9 +1402,9 @@ pub fn draw_external_batch_bar(
 ) {
     let lang = st.lang().to_string();
     let count = st.external_batch_items.len();
-    let emerald = Rgba::new(0x10, 0xB9, 0x81, 255);
-    c.fill_rounded(rect, 8.0, Rgba::new(0x10, 0xB9, 0x81, 28));
-    c.stroke_rounded(rect.inset(0.5), 8.0, 1.0, Rgba::new(0x10, 0xB9, 0x81, 125));
+    let emerald = th.success;
+    c.fill_rounded(rect, 8.0, th.success_soft);
+    c.stroke_rounded(rect.inset(0.5), 8.0, 1.0, emerald.with_alpha_override(125));
 
     // Active green pulse dot + count title
     c.fill_circle(rect.x + 12.0, rect.y + rect.h * 0.5, 4.0, emerald);

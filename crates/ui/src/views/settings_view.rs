@@ -12,8 +12,8 @@ use crate::contracts::{
 use crate::gfx::{Canvas, FontRole, RectF, TextAlign};
 use crate::views::icons::{draw_icon, IconKind};
 use crate::views::widgets::{
-    draw_icon_btn, draw_pill_btn, draw_scrollbar, draw_segmented, draw_slider_row, draw_text_input,
-    draw_toast, draw_update_blink_dot, RgbaAlphaExt, ThemeRuntime,
+    draw_brand_logo, draw_icon_btn, draw_pill_btn, draw_scrollbar, draw_segmented, draw_slider_row,
+    draw_text_input, draw_toast, draw_update_blink_dot, RgbaAlphaExt, ThemeRuntime,
 };
 use crate::views::ViewCtx;
 
@@ -27,7 +27,7 @@ pub const SETTINGS_WIDE_BREAKPOINT: f32 = 640.0;
 
 const WIDE_NAV_W: f32 = 164.0;
 const MAX_CONTENT_W: f32 = 600.0;
-const CARD_RADIUS: f32 = 9.0;
+const CARD_RADIUS: f32 = 10.0;
 const CARD_INNER_PAD_X: f32 = 10.0;
 const CARD_PAD_Y: f32 = 4.0;
 const SECTION_GAP: f32 = 14.0;
@@ -81,63 +81,6 @@ pub fn draw_settings_back_button(
     st.push_hit(rect, UiCommand::CloseSettings, true);
 }
 
-fn draw_settings_logo(c: &Canvas<'_>, lx: f32, ly: f32) {
-    let ls = 20.0;
-    c.fill_rounded(
-        RectF::new(lx, ly, ls, ls),
-        5.5,
-        Rgba::new(0x25, 0x63, 0xEB, 255),
-    );
-    c.stroke_rounded(
-        RectF::new(lx + 0.5, ly + 0.5, ls - 1.0, ls - 1.0),
-        5.0,
-        0.9,
-        Rgba::new(0x7D, 0xD3, 0xFC, 155),
-    );
-    c.fill_rounded(
-        RectF::new(lx + 3.4, ly + 6.0, 8.2, 10.2),
-        2.0,
-        Rgba::new(255, 255, 255, 115),
-    );
-    c.fill_rounded(
-        RectF::new(lx + 6.4, ly + 4.8, 9.6, 11.4),
-        2.2,
-        Rgba::new(255, 255, 255, 252),
-    );
-    c.fill_rounded(
-        RectF::new(lx + 8.6, ly + 3.3, 5.2, 2.5),
-        1.2,
-        Rgba::new(0xBA, 0xE6, 0xFD, 255),
-    );
-    c.fill_circle(lx + 11.2, ly + 4.4, 0.75, Rgba::new(0x25, 0x63, 0xEB, 255));
-    c.fill_polygon(
-        &[
-            (lx + 8.1, ly + 7.5),
-            (lx + 9.75, ly + 7.5),
-            (lx + 11.2, ly + 11.0),
-            (lx + 11.2, ly + 13.6),
-        ],
-        Rgba::new(0x25, 0x63, 0xEB, 255),
-    );
-    c.fill_polygon(
-        &[
-            (lx + 14.3, ly + 7.5),
-            (lx + 12.65, ly + 7.5),
-            (lx + 11.2, ly + 11.0),
-            (lx + 11.2, ly + 13.6),
-        ],
-        Rgba::new(0x06, 0xB6, 0xD4, 255),
-    );
-    c.draw_line(
-        lx + 9.3,
-        ly + 14.7,
-        lx + 13.1,
-        ly + 14.7,
-        0.9,
-        Rgba::new(0x93, 0xC5, 0xFD, 185),
-    );
-}
-
 /// Full-window renderer for the standalone QQ-style two-column Settings window.
 pub fn render_settings_window(
     c: &mut Canvas<'_>,
@@ -185,7 +128,7 @@ pub fn render_settings_window(
     let drag_r = RectF::new(0.0, 0.0, (ver_r.x - 6.0).max(80.0), header_h);
     st.push_hit(drag_r, UiCommand::DragWindowHeader, false);
 
-    draw_settings_logo(c, 14.0, 13.0);
+    draw_brand_logo(c, 14.0, 13.0);
     c.draw_text(
         tr(&lang, "SettingsTitle"),
         RectF::new(42.0, 0.0, (ver_r.x - 48.0).max(80.0), header_h),
@@ -1410,9 +1353,9 @@ fn draw_card_group(
         c.draw_text(
             card.title,
             RectF::new(x + 2.0, y, w - 4.0, 18.0),
-            FontRole::Ui105,
+            FontRole::Ui105Med,
             if card.danger {
-                th.danger.with_alpha_override(215)
+                th.danger.with_alpha_override(220)
             } else {
                 th.text_secondary
             },
@@ -1427,10 +1370,7 @@ fn draw_card_group(
     let card_r = RectF::new(x, y, w, card_h);
 
     let (bg, border) = if card.danger {
-        (
-            Rgba::new(0xEF, 0x44, 0x44, 14),
-            Rgba::new(0xEF, 0x44, 0x44, 95),
-        )
+        (th.danger_soft, th.danger.with_alpha_override(95))
     } else {
         (th.card_bg, th.border)
     };

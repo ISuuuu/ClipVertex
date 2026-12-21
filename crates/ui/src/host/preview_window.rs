@@ -22,7 +22,6 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 
 use domain::models::{BackdropMode, MonitorStrategy, ThemeKind};
-use domain::theme::{compute_alphas, get_spec, Rgba};
 use win::window_fx::get_target_monitor_bounds;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -372,31 +371,7 @@ fn compute_is_masked(request: &PreviewRequest) -> bool {
 }
 
 fn theme_runtime(theme: ThemeKind, backdrop: BackdropMode, window_opacity: f64) -> ThemeRuntime {
-    let spec = get_spec(theme.as_str());
-    let alphas = compute_alphas(backdrop.as_str(), window_opacity);
-    let accent_soft = if spec.is_light {
-        spec.accent.with_alpha(26)
-    } else {
-        spec.accent.with_alpha(38)
-    };
-    let border_alpha = if spec.is_light { 235 } else { 220 };
-    let input_alpha = alphas.card_alpha.max(150);
-    let hover_alpha = alphas.card_alpha.saturating_add(18);
-    ThemeRuntime {
-        spec,
-        canvas_bg: spec.canvas.with_alpha(alphas.canvas_alpha),
-        header_bg: spec.header.with_alpha(alphas.header_alpha),
-        card_bg: spec.surface.with_alpha(alphas.card_alpha),
-        card_hover: spec.surface_hover.with_alpha(hover_alpha),
-        border: spec.border.with_alpha(border_alpha),
-        text_primary: spec.text_primary.with_alpha(255),
-        text_secondary: spec.text_secondary.with_alpha(255),
-        accent: spec.accent.with_alpha(255),
-        accent_soft,
-        danger: Rgba::new(0xEF, 0x44, 0x44, 255),
-        code_bg: spec.code_bg.with_alpha(alphas.card_alpha.max(180)),
-        input_bg: spec.input_bg.with_alpha(input_alpha),
-    }
+    ThemeRuntime::from_parts(theme.as_str(), backdrop.as_str(), window_opacity)
 }
 
 /// Resolves the work area of the monitor containing the owner window centre,

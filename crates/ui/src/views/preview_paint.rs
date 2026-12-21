@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Imaging::WICDecodeMetadataCacheOnLoad;
 
 use crate::contracts::CardViewItem;
 use crate::gfx::{Canvas, FontRole, GfxContext, RectF, TextAlign};
-use crate::views::widgets::{format_relative_time, RgbaAlphaExt, ThemeRuntime};
+use crate::views::widgets::{format_relative_time, split_url_parts, RgbaAlphaExt, ThemeRuntime};
 
 const SHADOW_PAD: f32 = 5.0;
 const CARD_RADIUS: f32 = 12.0;
@@ -105,11 +105,11 @@ pub fn compute_preview_dip_size(
 
     if item.is_code() || meta.is_json {
         let snippet = truncate_chars(&item.content, 1800);
-        let dip_w = 424.0;
-        let text_w = dip_w - SHADOW_PAD * 2.0 - 38.0;
-        let measured = gfx.measure_text_height(&snippet, FontRole::Mono11, text_w);
-        // Body vertical margin (18px) + code box inset (14px) + 8px breathing room.
-        let h = (chrome_overhead + 42.0 + measured).clamp(132.0, 468.0);
+        let dip_w = 428.0;
+        let text_w = dip_w - SHADOW_PAD * 2.0 - 42.0;
+        let measured = gfx.measure_text_height(&snippet, FontRole::Mono12, text_w);
+        // Body vertical margin (18px) + code box inset (18px) + 8px breathing room.
+        let h = (chrome_overhead + 44.0 + measured).clamp(136.0, 468.0);
         return (dip_w, h.round());
     }
 
@@ -210,13 +210,14 @@ pub fn render_preview_card(
     } else {
         tr(lang, "SidebarFilterText")
     };
-    let pill_w = (c.gfx.measure_text_width(type_label, FontRole::Ui10) + 14.0).clamp(38.0, 74.0);
-    let pill_r = RectF::new(card_r.x + 12.0, card_r.y + 8.0, pill_w, 18.0);
+    let pill_w =
+        (c.gfx.measure_text_width(type_label, FontRole::Ui105Med) + 16.0).clamp(40.0, 78.0);
+    let pill_r = RectF::new(card_r.x + 12.0, card_r.y + 7.0, pill_w, 20.0);
     c.fill_rounded(pill_r, 5.0, th.accent_soft);
     c.draw_text(
         type_label,
         pill_r,
-        FontRole::Ui10,
+        FontRole::Ui105Med,
         th.accent,
         TextAlign::Center,
         true,
@@ -311,12 +312,18 @@ pub fn render_preview_card(
         let sw = RectF::new(body.x, body.y + 2.0, 62.0, 62.0);
         c.fill_rounded(sw, 10.0, swatch);
         c.stroke_rounded(sw.inset(0.5), 10.0, 1.0, th.border);
+        c.stroke_rounded(
+            sw.inset(1.5),
+            9.0,
+            1.0,
+            Rgba::new(255, 255, 255, if th.spec.is_light { 70 } else { 42 }),
+        );
         let info_x = sw.x + sw.w + 14.0;
         let info_w = (body.x + body.w - info_x).max(40.0);
         c.draw_text(
             item.content.trim(),
             RectF::new(info_x, body.y + 4.0, info_w, 22.0),
-            FontRole::Title13Semi,
+            FontRole::Mono13Semi,
             th.text_primary,
             TextAlign::Left,
             true,
@@ -344,11 +351,17 @@ pub fn render_preview_card(
             .map(|s| s.masked_text.as_str())
             .unwrap_or("");
         let box_r = RectF::new(body.x, body.y, body.w, body.h);
-        c.fill_rounded(box_r, 7.0, Rgba::new(0xF5, 0x9E, 0x0B, 22));
-        c.stroke_rounded(box_r.inset(0.5), 7.0, 1.0, Rgba::new(0xF5, 0x9E, 0x0B, 90));
+        c.fill_rounded(box_r, 7.0, th.warning_soft);
+        c.stroke_rounded(
+            box_r.inset(0.5),
+            7.0,
+            1.0,
+            th.warning
+                .with_alpha_override(if th.spec.is_light { 95 } else { 90 }),
+        );
         c.draw_text(
             masked,
-            box_r.inset(8.0),
+            box_r.inset(9.0),
             FontRole::Mono11,
             th.text_primary,
             TextAlign::Left,
@@ -417,18 +430,27 @@ pub fn render_preview_card(
             };
             runs.push((tk.text.as_str(), col));
         }
-        c.draw_colored_runs(&runs, body.inset(7.0), FontRole::Mono11);
+        c.draw_colored_runs(&runs, body.inset(9.0), FontRole::Mono12);
+    } else if let Some(ref url) = meta.extracted_url {
+        let (scheme, host, rest) = split_url_parts(url);
+        let mut runs: Vec<(&str, Rgba)> = Vec::with_capacity(3);
+        if !scheme.is_empty() {
+            runs.push((scheme, th.text_secondary));
+        }
+        if !host.is_empty() {
+            runs.push((host, th.link));
+        }
+        if !rest.is_empty() {
+            runs.push((rest, th.text_primary.with_alpha_override(225)));
+        }
+        c.draw_colored_runs_wrapped(&runs, body, FontRole::Mono11);
     } else {
         let snippet = truncate_chars(&item.content, 2000);
         c.draw_text(
             &snippet,
             body,
             FontRole::Ui12,
-            if meta.extracted_url.is_some() {
-                th.accent
-            } else {
-                th.text_primary
-            },
+            th.text_primary,
             TextAlign::Left,
             false,
         );
@@ -468,7 +490,7 @@ pub fn render_preview_card(
     c.draw_text(
         &meta_left,
         RectF::new(footer_r.x + 12.0, footer_r.y, footer_r.w * 0.65, footer_h),
-        FontRole::Mono10,
+        FontRole::Ui105,
         th.text_secondary,
         TextAlign::Left,
         true,
@@ -478,7 +500,7 @@ pub fn render_preview_card(
         c.draw_text(
             &format!("#{}", item.custom_tag),
             RectF::new(footer_r.x + footer_r.w - 112.0, footer_r.y, 100.0, footer_h),
-            FontRole::Ui10,
+            FontRole::Ui105Med,
             th.accent,
             TextAlign::Right,
             true,

@@ -7,11 +7,14 @@ use crate::views::icons::IconKind;
 use crate::views::settings_view::{draw_settings_back_button, draw_settings_view};
 use crate::views::sidebar_view::{draw_active_overlay, draw_category_pills};
 use crate::views::widgets::{
-    draw_card, draw_external_batch_bar, draw_icon_btn, draw_multi_select_bar, draw_pill_btn,
-    draw_scrollbar, draw_search_input, draw_text_input, draw_toast, draw_update_blink_dot,
-    draw_window_chrome, multi_select_bar_height, ThemeRuntime,
+    draw_brand_logo, draw_card, draw_external_batch_bar, draw_icon_btn, draw_multi_select_bar,
+    draw_pill_btn, draw_scrollbar, draw_search_input, draw_text_input, draw_toast,
+    draw_update_blink_dot, draw_window_chrome, multi_select_bar_height, ThemeRuntime,
 };
 use crate::views::ViewCtx;
+
+pub const CENTERED_CARD_H: f32 = 114.0;
+pub const CENTERED_CARD_GAP: f32 = 10.0;
 
 /// Computes the responsive card grid column count (1..=4) for Centered mode.
 pub fn centered_grid_cols(dip_w: f32) -> usize {
@@ -175,64 +178,7 @@ fn render_centered_inner(
     st.push_hit(drag_r, UiCommand::DragWindowHeader, false);
 
     // Unified Azure Fluent V layered glass clipboard logo mark + title
-    let lx = 14.0;
-    let ly = 13.0;
-    let ls = 20.0;
-    c.fill_rounded(
-        RectF::new(lx, ly, ls, ls),
-        5.5,
-        Rgba::new(0x25, 0x63, 0xEB, 255),
-    );
-    c.stroke_rounded(
-        RectF::new(lx + 0.5, ly + 0.5, ls - 1.0, ls - 1.0),
-        5.0,
-        0.9,
-        Rgba::new(0x7D, 0xD3, 0xFC, 155),
-    );
-    // Frosted back card peeking to the left
-    c.fill_rounded(
-        RectF::new(lx + 3.4, ly + 6.0, 8.2, 10.2),
-        2.0,
-        Rgba::new(255, 255, 255, 115),
-    );
-    // Crisp pure-white front clipboard card + top pill clip + two-tone V vertex mark
-    c.fill_rounded(
-        RectF::new(lx + 6.4, ly + 4.8, 9.6, 11.4),
-        2.2,
-        Rgba::new(255, 255, 255, 252),
-    );
-    c.fill_rounded(
-        RectF::new(lx + 8.6, ly + 3.3, 5.2, 2.5),
-        1.2,
-        Rgba::new(0xBA, 0xE6, 0xFD, 255),
-    );
-    c.fill_circle(lx + 11.2, ly + 4.4, 0.75, Rgba::new(0x25, 0x63, 0xEB, 255));
-    c.fill_polygon(
-        &[
-            (lx + 8.1, ly + 7.5),
-            (lx + 9.75, ly + 7.5),
-            (lx + 11.2, ly + 11.0),
-            (lx + 11.2, ly + 13.6),
-        ],
-        Rgba::new(0x25, 0x63, 0xEB, 255),
-    );
-    c.fill_polygon(
-        &[
-            (lx + 14.3, ly + 7.5),
-            (lx + 12.65, ly + 7.5),
-            (lx + 11.2, ly + 11.0),
-            (lx + 11.2, ly + 13.6),
-        ],
-        Rgba::new(0x06, 0xB6, 0xD4, 255),
-    );
-    c.draw_line(
-        lx + 9.3,
-        ly + 14.7,
-        lx + 13.1,
-        ly + 14.7,
-        0.9,
-        Rgba::new(0x93, 0xC5, 0xFD, 185),
-    );
+    draw_brand_logo(c, 14.0, 13.0);
     c.draw_text(
         tr(&lang, "AppTitle"),
         RectF::new(42.0, 0.0, 120.0, header_h),
@@ -329,11 +275,11 @@ fn render_centered_inner(
     let btn_w = 30.0;
     let btn_gap = 5.0;
     let right_btns_w = btn_w * 3.0 + btn_gap * 2.0;
-    let compact_toolbar = dip_w < 640.0;
+    let compact_toolbar = dip_w < 1040.0;
     let search_w = if compact_toolbar {
         (dip_w - pad * 2.0 - right_btns_w - 10.0).max(120.0)
     } else {
-        (dip_w * 0.34).clamp(220.0, 310.0)
+        (dip_w * 0.34).clamp(220.0, 340.0)
     };
     let search_r = RectF::new(pad, y, search_w, 32.0);
     let search_state = st.search_input;
@@ -391,17 +337,17 @@ fn render_centered_inner(
     );
 
     if compact_toolbar {
-        y += 38.0;
-        let pills_r = RectF::new(pad, y, (dip_w - pad * 2.0).max(80.0), 24.0);
+        y += 40.0;
+        let pills_r = RectF::new(pad, y, (dip_w - pad * 2.0).max(80.0), 26.0);
         draw_category_pills(c, st, &th, pills_r, hover_pt);
-        y += 32.0;
+        y += 34.0;
     } else {
         let pills_x = search_r.x + search_r.w + 12.0;
         let pills_r = RectF::new(
             pills_x,
-            y + 4.0,
+            y + 3.0,
             (multi_r.x - 10.0 - pills_x).max(80.0),
-            24.0,
+            26.0,
         );
         draw_category_pills(c, st, &th, pills_r, hover_pt);
         y += 42.0;
@@ -531,9 +477,9 @@ fn render_centered_inner(
     let footer_h = 30.0;
     let grid_r = RectF::new(0.0, y, dip_w, (dip_h - footer_h - y).max(60.0));
     let cols = centered_grid_cols(dip_w);
-    let gap = 10.0;
+    let gap = CENTERED_CARD_GAP;
     let col_w = (dip_w - pad * 2.0 - gap * (cols.saturating_sub(1) as f32)) / cols as f32;
-    let card_h = 122.0;
+    let card_h = CENTERED_CARD_H;
     let rows = st.cards.len().div_ceil(cols);
     let total_h = rows as f32 * (card_h + gap) + 12.0;
     st.list_max_scroll = (total_h - grid_r.h).max(0.0);
@@ -773,11 +719,11 @@ mod tests {
         assert_eq!(r1.len(), 5);
         assert_eq!(r1[0].x, r1[1].x, "narrow mode must stack cards in 1 column");
 
-        // 2 columns + single-row toolbar
+        // 2 columns + two-row toolbar so category pills expand cleanly at 860px
         let medium = render_at(860.0, 580.0, &cards);
         assert!(
-            medium.pills_bar_rect.y < 70.0,
-            "medium mode uses single-row toolbar"
+            medium.pills_bar_rect.y > 90.0,
+            "medium mode wraps pills onto second row"
         );
         let r2 = card_rects(&medium);
         assert_eq!(
@@ -786,8 +732,12 @@ mod tests {
         );
         assert!(r2[2].y > r2[0].y, "third card wraps to row 1 in 2-col mode");
 
-        // 3 columns
+        // 3 columns + single-row toolbar
         let wide3 = render_at(1280.0, 720.0, &cards);
+        assert!(
+            wide3.pills_bar_rect.y < 70.0,
+            "wide mode uses single-row toolbar"
+        );
         let r3 = card_rects(&wide3);
         assert_eq!(r3[0].y, r3[1].y);
         assert_eq!(

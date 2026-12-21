@@ -54,8 +54,10 @@ use crate::host::types::{
 
 pub(crate) const WM_CLOSE_REQ: u32 = WM_CLOSE;
 use crate::host::{host_from, show_window_host, take_host_slot, toggle_window_host};
-use crate::views::centered_view::{centered_grid_cols, render_centered};
-use crate::views::sidebar_view::{card_height_sidebar, render_sidebar};
+use crate::views::centered_view::{
+    centered_grid_cols, render_centered, CENTERED_CARD_GAP, CENTERED_CARD_H,
+};
+use crate::views::sidebar_view::{card_height_sidebar, render_sidebar, SIDEBAR_CARD_GAP};
 
 fn main_window_overlay(state: &HostState) -> ActiveOverlay {
     if state.settings_win.is_open() && state.overlay == ActiveOverlay::Update {
@@ -658,10 +660,10 @@ fn ensure_selected_card_in_view(state: &mut HostState) {
         return;
     }
     if state.is_sidebar() {
-        const GAP: f32 = 7.0;
+        const GAP: f32 = SIDEBAR_CARD_GAP;
         let mut cur_y = 2.0f32;
         let mut card_top = 2.0f32;
-        let mut card_h = 66.0f32;
+        let mut card_h = 70.0f32;
         let mut total_h = 10.0f32;
         for (i, card) in state.cards.iter().enumerate() {
             let h = card_height_sidebar(card);
@@ -680,8 +682,8 @@ fn ensure_selected_card_in_view(state: &mut HostState) {
         }
     } else {
         let cols = centered_grid_cols(centered_dip_width(state));
-        const CARD_H: f32 = 122.0;
-        const GAP: f32 = 10.0;
+        const CARD_H: f32 = CENTERED_CARD_H;
+        const GAP: f32 = CENTERED_CARD_GAP;
         let row = state.selected_index / cols;
         let card_top = 2.0 + row as f32 * (CARD_H + GAP);
         let total_rows = n.div_ceil(cols);

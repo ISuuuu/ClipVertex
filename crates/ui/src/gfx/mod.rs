@@ -27,25 +27,27 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
-    D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
+    D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1Geometry, ID2D1HwndRenderTarget, ID2D1Layer,
     ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
-    D2D1_FACTORY_TYPE_MULTI_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LAYER_OPTIONS_NONE,
-    D2D1_LAYER_PARAMETERS, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_MULTI_THREADED, D2D1_GAMMA_2_2,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-    DWRITE_TRIMMING_GRANULARITY_NONE, DWRITE_WORD_WRAPPING_EMERGENCY_BREAK,
-    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+    DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_MEASURING_MODE_NATURAL,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_TRIMMING_GRANULARITY_NONE,
+    DWRITE_WORD_WRAPPING_EMERGENCY_BREAK, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Imaging::{
@@ -96,10 +98,14 @@ pub enum TextAlign {
 pub enum FontRole {
     Title13Semi,
     Ui12,
+    Ui12Med,
     Ui115,
     Ui115Med,
     Ui105,
+    Ui105Med,
     Ui10,
+    Mono13Semi,
+    Mono12,
     Mono11,
     Mono10,
 }
@@ -156,16 +162,39 @@ unsafe fn create_shared_factories() -> windows::core::Result<SharedFactories> {
     Ok(SharedFactories { d2d, dwrite })
 }
 
+unsafe fn pick_installed_font(dwrite: &IDWriteFactory, candidates: &[PCWSTR]) -> PCWSTR {
+    let mut collection = None;
+    if dwrite
+        .GetSystemFontCollection(&mut collection, false)
+        .is_ok()
+    {
+        if let Some(col) = collection {
+            for &name in candidates {
+                let mut idx = 0u32;
+                let mut exists = false.into();
+                if col.FindFamilyName(name, &mut idx, &mut exists).is_ok() && exists.as_bool() {
+                    return name;
+                }
+            }
+        }
+    }
+    candidates[candidates.len() - 1]
+}
+
 pub struct GfxContext {
     pub d2d: ID2D1Factory,
     pub dwrite: IDWriteFactory,
     pub wic: IWICImagingFactory,
     fmt_title_13: IDWriteTextFormat,
     fmt_ui_12: IDWriteTextFormat,
+    fmt_ui_12_med: IDWriteTextFormat,
     fmt_ui_115: IDWriteTextFormat,
     fmt_ui_115_med: IDWriteTextFormat,
     fmt_ui_105: IDWriteTextFormat,
+    fmt_ui_105_med: IDWriteTextFormat,
     fmt_ui_10: IDWriteTextFormat,
+    fmt_mono_13_semi: IDWriteTextFormat,
+    fmt_mono_12: IDWriteTextFormat,
     fmt_mono_11: IDWriteTextFormat,
     fmt_mono_10: IDWriteTextFormat,
     /// Declared last so it drops after the apartment-bound WIC factory above.
@@ -186,7 +215,8 @@ impl GfxContext {
             let mk = |family: PCWSTR,
                       weight,
                       size: f32,
-                      wrap: bool|
+                      wrap: bool,
+                      line_spacing: Option<(f32, f32)>|
              -> windows::core::Result<IDWriteTextFormat> {
                 let f = dwrite.CreateTextFormat(
                     family,
@@ -210,21 +240,55 @@ impl GfxContext {
                 if let Ok(ellipsis) = dwrite.CreateEllipsisTrimmingSign(&f) {
                     let _ = f.SetTrimming(&trim, &ellipsis);
                 }
+                if let Some((line_h, baseline)) = line_spacing {
+                    let _ = f.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, line_h, baseline);
+                }
                 Ok(f)
             };
 
-            let ui = w!("Microsoft YaHei UI");
-            let mono = w!("Cascadia Mono");
+            let ui = pick_installed_font(&dwrite, &[w!("Microsoft YaHei UI"), w!("Segoe UI")]);
+            let mono = pick_installed_font(
+                &dwrite,
+                &[w!("Cascadia Mono"), w!("Consolas"), w!("Courier New")],
+            );
 
             Ok(Self {
-                fmt_title_13: mk(ui, DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.0, false)?,
-                fmt_ui_12: mk(ui, DWRITE_FONT_WEIGHT_REGULAR, 12.0, true)?,
-                fmt_ui_115: mk(ui, DWRITE_FONT_WEIGHT_REGULAR, 11.5, false)?,
-                fmt_ui_115_med: mk(ui, DWRITE_FONT_WEIGHT_MEDIUM, 11.5, false)?,
-                fmt_ui_105: mk(ui, DWRITE_FONT_WEIGHT_REGULAR, 10.5, false)?,
-                fmt_ui_10: mk(ui, DWRITE_FONT_WEIGHT_REGULAR, 10.0, false)?,
-                fmt_mono_11: mk(mono, DWRITE_FONT_WEIGHT_REGULAR, 11.0, true)?,
-                fmt_mono_10: mk(mono, DWRITE_FONT_WEIGHT_REGULAR, 10.0, false)?,
+                fmt_title_13: mk(ui, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.5, false, None)?,
+                fmt_ui_12: mk(
+                    ui,
+                    DWRITE_FONT_WEIGHT_REGULAR,
+                    12.5,
+                    true,
+                    Some((18.0, 14.0)),
+                )?,
+                fmt_ui_12_med: mk(
+                    ui,
+                    DWRITE_FONT_WEIGHT_MEDIUM,
+                    12.5,
+                    true,
+                    Some((18.0, 14.0)),
+                )?,
+                fmt_ui_115: mk(ui, DWRITE_FONT_WEIGHT_REGULAR, 12.0, false, None)?,
+                fmt_ui_115_med: mk(ui, DWRITE_FONT_WEIGHT_MEDIUM, 12.0, false, None)?,
+                fmt_ui_105: mk(ui, DWRITE_FONT_WEIGHT_REGULAR, 11.0, false, None)?,
+                fmt_ui_105_med: mk(ui, DWRITE_FONT_WEIGHT_MEDIUM, 11.0, false, None)?,
+                fmt_ui_10: mk(ui, DWRITE_FONT_WEIGHT_REGULAR, 10.5, false, None)?,
+                fmt_mono_13_semi: mk(mono, DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.5, false, None)?,
+                fmt_mono_12: mk(
+                    mono,
+                    DWRITE_FONT_WEIGHT_REGULAR,
+                    12.0,
+                    true,
+                    Some((17.5, 13.5)),
+                )?,
+                fmt_mono_11: mk(
+                    mono,
+                    DWRITE_FONT_WEIGHT_REGULAR,
+                    11.5,
+                    true,
+                    Some((16.5, 12.8)),
+                )?,
+                fmt_mono_10: mk(mono, DWRITE_FONT_WEIGHT_REGULAR, 10.5, false, None)?,
                 d2d,
                 dwrite,
                 wic,
@@ -237,10 +301,14 @@ impl GfxContext {
         match role {
             FontRole::Title13Semi => &self.fmt_title_13,
             FontRole::Ui12 => &self.fmt_ui_12,
+            FontRole::Ui12Med => &self.fmt_ui_12_med,
             FontRole::Ui115 => &self.fmt_ui_115,
             FontRole::Ui115Med => &self.fmt_ui_115_med,
             FontRole::Ui105 => &self.fmt_ui_105,
+            FontRole::Ui105Med => &self.fmt_ui_105_med,
             FontRole::Ui10 => &self.fmt_ui_10,
+            FontRole::Mono13Semi => &self.fmt_mono_13_semi,
+            FontRole::Mono12 => &self.fmt_mono_12,
             FontRole::Mono11 => &self.fmt_mono_11,
             FontRole::Mono10 => &self.fmt_mono_10,
         }
@@ -721,6 +789,46 @@ impl<'a> Canvas<'a> {
         self.with_primary_brush(color, |b| unsafe {
             self.rt.FillRectangle(&rect.to_d2d(), b);
         });
+    }
+
+    /// Draws a horizontal linear gradient fill from `left` to `right`.
+    pub fn fill_horizontal_fade(&self, rect: RectF, left: Rgba, right: Rgba) {
+        if rect.w <= 0.5 || rect.h <= 0.5 {
+            return;
+        }
+        unsafe {
+            let stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: d2d_color(left),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: d2d_color(right),
+                },
+            ];
+            let Ok(collection) = self.rt.CreateGradientStopCollection(
+                &stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            ) else {
+                return;
+            };
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: D2D_POINT_2F {
+                    x: rect.x,
+                    y: rect.y,
+                },
+                endPoint: D2D_POINT_2F {
+                    x: rect.x + rect.w,
+                    y: rect.y,
+                },
+            };
+            let Ok(brush) = self.rt.CreateLinearGradientBrush(&props, None, &collection) else {
+                return;
+            };
+            self.rt.FillRectangle(&rect.to_d2d(), &brush);
+        }
     }
 
     pub fn fill_rounded(&self, rect: RectF, radius: f32, color: Rgba) {
