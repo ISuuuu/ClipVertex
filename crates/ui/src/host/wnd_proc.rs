@@ -49,7 +49,7 @@ use crate::host::types::{
     TIMER_IDLE_TRIM, TIMER_MEM_REFRESH, TIMER_TRAY_TASKBAR_SYNC, TIMER_UPDATE_BLINK,
     WM_APP_ANIM_TICK, WM_APP_AUTOSTART_RESULT, WM_APP_BACKFILL_DONE, WM_APP_BACKFILL_PROGRESS,
     WM_APP_HARDWARE_SYNC, WM_APP_LAN_EVENT, WM_APP_OCR_DONE, WM_APP_OUTSIDE_CLICK,
-    WM_APP_TRAY_EVENT, WM_APP_UPDATE_EVENT, WM_APP_WORKER_EVENT,
+    WM_APP_TRAY_EVENT, WM_APP_UPDATE_EVENT, WM_APP_WIN_V_TOGGLE, WM_APP_WORKER_EVENT,
 };
 
 pub(crate) const WM_CLOSE_REQ: u32 = WM_CLOSE;
@@ -1843,6 +1843,14 @@ pub(crate) unsafe extern "system" fn main_wnd_proc(
             if let Some(host) = host_from(hwnd) {
                 if let Ok(mut guard) = host.try_borrow_mut() {
                     guard.drain_autostart_results();
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_WIN_V_TOGGLE => {
+            if let Some(host) = host_from(hwnd) {
+                if let Ok(mut guard) = host.try_borrow_mut() {
+                    guard.on_win_v_hook_toggle();
                 }
             }
             LRESULT(0)

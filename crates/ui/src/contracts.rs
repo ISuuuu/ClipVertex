@@ -90,6 +90,7 @@ pub enum DraggingSlider {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BoolSetting {
     StartWithWindows,
+    TakeoverWinV,
     HideTrayAndTaskbar,
     HoverPreview,
     HideOnDeactivate,
@@ -108,6 +109,7 @@ impl BoolSetting {
     pub fn get(self, s: &AppSettings) -> bool {
         match self {
             BoolSetting::StartWithWindows => s.start_with_windows,
+            BoolSetting::TakeoverWinV => s.takeover_win_v,
             BoolSetting::HideTrayAndTaskbar => s.hide_tray_and_taskbar,
             BoolSetting::HoverPreview => s.enable_hover_preview,
             BoolSetting::HideOnDeactivate => s.hide_on_deactivate,
@@ -126,6 +128,7 @@ impl BoolSetting {
     pub fn set(self, s: &mut AppSettings, value: bool) {
         match self {
             BoolSetting::StartWithWindows => s.start_with_windows = value,
+            BoolSetting::TakeoverWinV => s.takeover_win_v = value,
             BoolSetting::HideTrayAndTaskbar => s.hide_tray_and_taskbar = value,
             BoolSetting::HoverPreview => s.enable_hover_preview = value,
             BoolSetting::HideOnDeactivate => s.hide_on_deactivate = value,

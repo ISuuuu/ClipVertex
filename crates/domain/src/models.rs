@@ -275,6 +275,8 @@ pub struct AppSettings {
     pub lan_auto_broadcast_text: bool,
     #[serde(default)]
     pub hide_tray_and_taskbar: bool,
+    #[serde(default)]
+    pub takeover_win_v: bool,
     #[serde(default = "default_history_retention_days")]
     pub history_retention_days: i32,
     #[serde(default = "default_true")]
@@ -327,6 +329,7 @@ impl Default for AppSettings {
             lan_peer_pin: String::new(),
             lan_auto_broadcast_text: false,
             hide_tray_and_taskbar: false,
+            takeover_win_v: false,
             history_retention_days: default_history_retention_days(),
             auto_check_update: true,
             last_update_check_ts: 0,
@@ -722,6 +725,7 @@ mod tests {
 
         let def = AppSettings::default();
         assert!(!def.hide_tray_and_taskbar);
+        assert!(!def.takeover_win_v);
         assert_eq!(def.history_retention_days, 180);
         assert!(def.auto_check_update);
         assert_eq!(def.last_update_check_ts, 0);
@@ -729,18 +733,21 @@ mod tests {
         let legacy_json = r#"{"ThemeMode": "Dark", "MaxHistoryCount": 500}"#;
         let parsed: AppSettings = serde_json::from_str(legacy_json).expect("deserialize legacy");
         assert!(!parsed.hide_tray_and_taskbar);
+        assert!(!parsed.takeover_win_v);
         assert_eq!(parsed.history_retention_days, 180);
         assert!(parsed.auto_check_update);
         assert_eq!(parsed.last_update_check_ts, 0);
 
         let custom_json = r#"{
             "HideTrayAndTaskbar": true,
+            "TakeoverWinV": true,
             "HistoryRetentionDays": 90,
             "AutoCheckUpdate": false,
             "LastUpdateCheckTs": 1735689600
         }"#;
         let custom: AppSettings = serde_json::from_str(custom_json).expect("deserialize custom");
         assert!(custom.hide_tray_and_taskbar);
+        assert!(custom.takeover_win_v);
         assert_eq!(custom.history_retention_days, 90);
         assert!(!custom.auto_check_update);
         assert_eq!(custom.last_update_check_ts, 1_735_689_600);

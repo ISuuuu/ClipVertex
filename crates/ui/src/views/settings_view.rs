@@ -248,7 +248,7 @@ pub fn render_settings_window(
     );
 
     let body_r = RectF::new(0.0, header_h, dip_w, (dip_h - header_h).max(40.0));
-    draw_settings_view(c, &mut st, &th, body_r, hover_pt);
+    draw_settings_view_inner(c, &mut st, &th, body_r, hover_pt, true);
 
     draw_toast(c, &mut st, &th, bounds);
 
@@ -266,6 +266,17 @@ pub fn draw_settings_view(
     th: &ThemeRuntime,
     area: RectF,
     hover_pt: Option<(f32, f32)>,
+) {
+    draw_settings_view_inner(c, st, th, area, hover_pt, false);
+}
+
+fn draw_settings_view_inner(
+    c: &mut Canvas<'_>,
+    st: &mut ViewCtx<'_, '_>,
+    th: &ThemeRuntime,
+    area: RectF,
+    hover_pt: Option<(f32, f32)>,
+    standalone: bool,
 ) {
     let lang = st.lang().to_string();
     let active_tab = st.settings_tab;
@@ -308,7 +319,7 @@ pub fn draw_settings_view(
     let col_x = scroll_area.x + pad_x;
     let inner_w = (col_w - CARD_INNER_PAD_X * 2.0).max(80.0);
 
-    let cards = build_tab_cards(c, st, &lang, active_tab, inner_w, wide);
+    let cards = build_tab_cards(c, st, &lang, active_tab, inner_w, wide, standalone);
     let start_y = scroll_area.y + 12.0 - st.settings_scroll_y;
     let mut y = start_y;
 
@@ -738,124 +749,128 @@ fn build_tab_cards<'a>(
     tab: SettingsTab,
     inner_w: f32,
     wide: bool,
+    standalone: bool,
 ) -> Vec<CardGroup<'a>> {
     let s = st.settings;
     match tab {
         SettingsTab::General => {
             let mut groups = Vec::new();
             let cur_hk = format!("{}+{}", s.hotkey_modifiers, s.hotkey_key);
+            let mut window_rows = vec![
+                seg_row(
+                    c,
+                    tr(lang, "WindowModeLabel"),
+                    inner_w,
+                    vec![
+                        (
+                            tr(lang, "WindowModeSidebar"),
+                            s.window_mode == WindowMode::Sidebar,
+                            UiCommand::UpdateSetting(SettingPatch::WindowMode(WindowMode::Sidebar)),
+                        ),
+                        (
+                            tr(lang, "WindowModeCentered"),
+                            s.window_mode == WindowMode::Centered,
+                            UiCommand::UpdateSetting(SettingPatch::WindowMode(
+                                WindowMode::Centered,
+                            )),
+                        ),
+                    ],
+                ),
+                seg_row(
+                    c,
+                    tr(lang, "LangSectionTitle"),
+                    inner_w,
+                    vec![
+                        (
+                            tr(lang, "LangZh"),
+                            s.language != "en-US",
+                            UiCommand::UpdateSetting(SettingPatch::Language("zh-CN".to_string())),
+                        ),
+                        (
+                            tr(lang, "LangEn"),
+                            s.language == "en-US",
+                            UiCommand::UpdateSetting(SettingPatch::Language("en-US".to_string())),
+                        ),
+                    ],
+                ),
+                seg_row(
+                    c,
+                    tr(lang, "MonitorStrategyLabel"),
+                    inner_w,
+                    vec![
+                        (
+                            tr(lang, "MonitorFollowCursor"),
+                            s.monitor_strategy != MonitorStrategy::PrimaryOnly,
+                            UiCommand::UpdateSetting(SettingPatch::MonitorStrategy(
+                                MonitorStrategy::FollowCursor,
+                            )),
+                        ),
+                        (
+                            tr(lang, "MonitorPrimaryOnly"),
+                            s.monitor_strategy == MonitorStrategy::PrimaryOnly,
+                            UiCommand::UpdateSetting(SettingPatch::MonitorStrategy(
+                                MonitorStrategy::PrimaryOnly,
+                            )),
+                        ),
+                    ],
+                ),
+                seg_row(
+                    c,
+                    tr(lang, "HotkeyLabel"),
+                    inner_w,
+                    vec![
+                        (
+                            "Alt+V",
+                            cur_hk.eq_ignore_ascii_case("Alt+V"),
+                            UiCommand::UpdateSetting(SettingPatch::Hotkey {
+                                modifiers: "Alt".to_string(),
+                                key: "V".to_string(),
+                            }),
+                        ),
+                        (
+                            "Ctrl+Shift+V",
+                            cur_hk.eq_ignore_ascii_case("Ctrl+Shift+V")
+                                || cur_hk.eq_ignore_ascii_case("Control+Shift+V"),
+                            UiCommand::UpdateSetting(SettingPatch::Hotkey {
+                                modifiers: "Ctrl+Shift".to_string(),
+                                key: "V".to_string(),
+                            }),
+                        ),
+                        (
+                            "Alt+Q",
+                            cur_hk.eq_ignore_ascii_case("Alt+Q"),
+                            UiCommand::UpdateSetting(SettingPatch::Hotkey {
+                                modifiers: "Alt".to_string(),
+                                key: "Q".to_string(),
+                            }),
+                        ),
+                    ],
+                ),
+            ];
+            if standalone {
+                window_rows.push(CardRow::Toggle {
+                    label: tr(lang, "TakeoverWinV"),
+                    hint: Some(tr(lang, "TakeoverWinVHint")),
+                    checked: s.takeover_win_v,
+                    setting: BoolSetting::TakeoverWinV,
+                });
+            }
+            window_rows.push(CardRow::Toggle {
+                label: tr(lang, "StartWithWindows"),
+                hint: None,
+                checked: s.start_with_windows,
+                setting: BoolSetting::StartWithWindows,
+            });
+            window_rows.push(CardRow::Toggle {
+                label: tr(lang, "ChkHideTrayTaskbar"),
+                hint: None,
+                checked: s.hide_tray_and_taskbar,
+                setting: BoolSetting::HideTrayAndTaskbar,
+            });
             groups.push(CardGroup {
                 title: tr(lang, "SettingsCardWindow"),
                 danger: false,
-                rows: vec![
-                    seg_row(
-                        c,
-                        tr(lang, "WindowModeLabel"),
-                        inner_w,
-                        vec![
-                            (
-                                tr(lang, "WindowModeSidebar"),
-                                s.window_mode == WindowMode::Sidebar,
-                                UiCommand::UpdateSetting(SettingPatch::WindowMode(
-                                    WindowMode::Sidebar,
-                                )),
-                            ),
-                            (
-                                tr(lang, "WindowModeCentered"),
-                                s.window_mode == WindowMode::Centered,
-                                UiCommand::UpdateSetting(SettingPatch::WindowMode(
-                                    WindowMode::Centered,
-                                )),
-                            ),
-                        ],
-                    ),
-                    seg_row(
-                        c,
-                        tr(lang, "LangSectionTitle"),
-                        inner_w,
-                        vec![
-                            (
-                                tr(lang, "LangZh"),
-                                s.language != "en-US",
-                                UiCommand::UpdateSetting(SettingPatch::Language(
-                                    "zh-CN".to_string(),
-                                )),
-                            ),
-                            (
-                                tr(lang, "LangEn"),
-                                s.language == "en-US",
-                                UiCommand::UpdateSetting(SettingPatch::Language(
-                                    "en-US".to_string(),
-                                )),
-                            ),
-                        ],
-                    ),
-                    seg_row(
-                        c,
-                        tr(lang, "MonitorStrategyLabel"),
-                        inner_w,
-                        vec![
-                            (
-                                tr(lang, "MonitorFollowCursor"),
-                                s.monitor_strategy != MonitorStrategy::PrimaryOnly,
-                                UiCommand::UpdateSetting(SettingPatch::MonitorStrategy(
-                                    MonitorStrategy::FollowCursor,
-                                )),
-                            ),
-                            (
-                                tr(lang, "MonitorPrimaryOnly"),
-                                s.monitor_strategy == MonitorStrategy::PrimaryOnly,
-                                UiCommand::UpdateSetting(SettingPatch::MonitorStrategy(
-                                    MonitorStrategy::PrimaryOnly,
-                                )),
-                            ),
-                        ],
-                    ),
-                    seg_row(
-                        c,
-                        tr(lang, "HotkeyLabel"),
-                        inner_w,
-                        vec![
-                            (
-                                "Alt+V",
-                                cur_hk.eq_ignore_ascii_case("Alt+V"),
-                                UiCommand::UpdateSetting(SettingPatch::Hotkey {
-                                    modifiers: "Alt".to_string(),
-                                    key: "V".to_string(),
-                                }),
-                            ),
-                            (
-                                "Ctrl+Shift+V",
-                                cur_hk.eq_ignore_ascii_case("Ctrl+Shift+V")
-                                    || cur_hk.eq_ignore_ascii_case("Control+Shift+V"),
-                                UiCommand::UpdateSetting(SettingPatch::Hotkey {
-                                    modifiers: "Ctrl+Shift".to_string(),
-                                    key: "V".to_string(),
-                                }),
-                            ),
-                            (
-                                "Alt+Q",
-                                cur_hk.eq_ignore_ascii_case("Alt+Q"),
-                                UiCommand::UpdateSetting(SettingPatch::Hotkey {
-                                    modifiers: "Alt".to_string(),
-                                    key: "Q".to_string(),
-                                }),
-                            ),
-                        ],
-                    ),
-                    CardRow::Toggle {
-                        label: tr(lang, "StartWithWindows"),
-                        hint: None,
-                        checked: s.start_with_windows,
-                        setting: BoolSetting::StartWithWindows,
-                    },
-                    CardRow::Toggle {
-                        label: tr(lang, "ChkHideTrayTaskbar"),
-                        hint: None,
-                        checked: s.hide_tray_and_taskbar,
-                        setting: BoolSetting::HideTrayAndTaskbar,
-                    },
-                ],
+                rows: window_rows,
             });
 
             if s.window_mode == WindowMode::Sidebar {
@@ -3271,6 +3286,7 @@ let ok = true;
             (
                 SettingsTab::General,
                 &[
+                    BoolSetting::TakeoverWinV,
                     BoolSetting::StartWithWindows,
                     BoolSetting::HideTrayAndTaskbar,
                     BoolSetting::HoverPreview,
@@ -3296,12 +3312,12 @@ let ok = true;
 
         let mut total_checked = 0;
         for (tab, bool_settings) in expected {
-            let out = render_settings_at(
-                &gfx,
-                &settings_model(&settings, &stats, "zh-CN", tab),
-                760.0,
-                900.0,
-            );
+            let model = settings_model(&settings, &stats, "zh-CN", tab);
+            let mut out = FrameLayoutOutput::default();
+            gfx.render_offscreen_rgba(SETTINGS_WIN_DIP_W as u32, 900, 1.0, |c| {
+                render_settings_window(c, &model, &mut out, SETTINGS_WIN_DIP_W, 900.0, None);
+            })
+            .expect("render standalone settings window");
             for &setting in bool_settings {
                 assert!(
                     out.hit_zones
@@ -3312,7 +3328,7 @@ let ok = true;
                 total_checked += 1;
             }
         }
-        assert_eq!(total_checked, 12);
+        assert_eq!(total_checked, 13);
     }
 
     #[test]
@@ -3380,7 +3396,7 @@ let ok = true;
         let inner_w = 240.0_f32;
         gfx.render_offscreen_rgba(320, 600, 1.0, |c| {
             let st = ViewCtx::new(&model, &mut out);
-            let cards = build_tab_cards(c, &st, "zh-CN", SettingsTab::About, inner_w, false);
+            let cards = build_tab_cards(c, &st, "zh-CN", SettingsTab::About, inner_w, false, true);
             let inline_status_h = cards[0]
                 .rows
                 .iter()

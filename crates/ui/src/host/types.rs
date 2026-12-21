@@ -35,6 +35,8 @@ pub const WM_APP_TRAY_EVENT: u32 = 0x8000 + 18;
 pub const WM_APP_UPDATE_EVENT: u32 = 0x8000 + 19;
 /// Posted by background autostart registry sync thread when a write finishes.
 pub const WM_APP_AUTOSTART_RESULT: u32 = 0x8000 + 20;
+/// Posted by the Track 2 `WH_KEYBOARD_LL` hook when `Win + V` is intercepted.
+pub const WM_APP_WIN_V_TOGGLE: u32 = 0x8000 + 21;
 
 pub const TIMER_EDGE_POLL: usize = 1;
 pub const TIMER_MEM_REFRESH: usize = 2;

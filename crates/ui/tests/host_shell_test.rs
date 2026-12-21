@@ -1407,3 +1407,37 @@ fn hide_tray_lockout_guard_keeps_tray_when_hotkey_unavailable_in_centered_mode()
     state.main_hotkey_registered = true;
     assert!(state.effective_hide_tray());
 }
+
+#[test]
+fn toggle_takeover_win_v_updates_setting_and_counts_as_wake_path() {
+    let state = build_state("takeover_win_v");
+    let host = Rc::new(RefCell::new(state));
+
+    commands::dispatch(&host, UiCommand::ToggleSetting(BoolSetting::TakeoverWinV));
+    {
+        let st = host.borrow();
+        assert!(st.settings_mgr.settings.takeover_win_v);
+        assert!(st.toast.as_deref().is_some_and(|t| t.contains("Win + V")));
+    }
+
+    // Even when main hotkey failed in Centered mode, active Win+V takeover
+    // counts as a valid wake path so hiding the tray is allowed.
+    {
+        let mut st = host.borrow_mut();
+        st.settings_mgr.settings.hide_tray_and_taskbar = true;
+        st.settings_mgr.settings.window_mode = WindowMode::Centered;
+        st.main_hotkey_registered = false;
+        st.win_v_via_reg = false;
+        assert!(!st.effective_hide_tray());
+
+        st.win_v_via_reg = true;
+        assert!(st.effective_hide_tray());
+    }
+
+    commands::dispatch(&host, UiCommand::ToggleSetting(BoolSetting::TakeoverWinV));
+    {
+        let st = host.borrow();
+        assert!(!st.settings_mgr.settings.takeover_win_v);
+        assert!(st.toast.as_deref().is_some_and(|t| t.contains("Win + V")));
+    }
+}

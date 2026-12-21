@@ -1601,6 +1601,25 @@ fn toggle_bool_setting(state: &mut HostState, setting: BoolSetting) {
                 state.schedule_autostart_sync(next);
             }
         }
+        BoolSetting::TakeoverWinV => {
+            setting.set(&mut state.settings_mgr.settings, next);
+            state.sync_win_v_takeover();
+            state.sync_tray_visibility();
+            state.mark_settings_dirty();
+            state.invalidate_settings_only();
+            let message = if state.lang == "en-US" {
+                if next {
+                    "Win + V takeover enabled (registry-free; turn off to restore Windows clipboard)"
+                } else {
+                    "Restored native Windows Win + V"
+                }
+            } else if next {
+                "已接管 Win + V（免改注册表，关闭即恢复系统剪贴板）"
+            } else {
+                "已恢复系统原生 Win + V"
+            };
+            state.set_toast(message);
+        }
         BoolSetting::HideTrayAndTaskbar => {
             setting.set(&mut state.settings_mgr.settings, next);
             state.apply_taskbar_ex_style();

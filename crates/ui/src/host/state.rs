@@ -710,6 +710,12 @@ pub struct HostState {
     pub undo_delete: Option<UndoDeleteBatch>,
     /// Tracks whether the main global hotkey (or `Alt+V` fallback) succeeded.
     pub main_hotkey_registered: bool,
+    /// `true` when `Win + V` is registered via Track 1 (`RegisterHotKey`).
+    pub win_v_via_reg: bool,
+    /// Active Track 2 `WH_KEYBOARD_LL` hook guard for registry-free `Win + V`.
+    pub win_v_hook: Option<win::hotkey::WinVHookGuard>,
+    /// Debounce timestamp for Track 2 `Win + V` hook toggle messages.
+    pub last_win_v_toggle_at: Instant,
 }
 
 impl HostState {
@@ -856,6 +862,9 @@ impl HostState {
             wheel_scroll_lines: win::sys_ctrl::get_wheel_scroll_lines(),
             undo_delete: None,
             main_hotkey_registered: true,
+            win_v_via_reg: false,
+            win_v_hook: None,
+            last_win_v_toggle_at: Instant::now() - Duration::from_secs(10),
         };
         state
             .pool

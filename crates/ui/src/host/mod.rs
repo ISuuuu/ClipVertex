@@ -32,8 +32,9 @@ use domain::models::{BackdropMode, WindowMode};
 use domain::theme::normalize_window_opacity;
 use win::clipboard::attach_clipboard_listener;
 use win::hotkey::{
-    parse_main_hotkey, register_hotkey, register_hotkey_gesture, unregister_hotkey,
-    CUSTOM_ACTION_HOTKEY_BASE, EXT_BATCH_HOTKEY_ID, MAIN_HOTKEY_ID,
+    parse_main_hotkey, register_hotkey, register_hotkey_gesture, register_win_v_hotkey,
+    unregister_hotkey, WinVHookGuard, CUSTOM_ACTION_HOTKEY_BASE, EXT_BATCH_HOTKEY_ID,
+    MAIN_HOTKEY_ID, WIN_V_HOTKEY_ID,
 };
 use win::memory::{get_formatted_memory_usage, trim_working_set};
 use win::paste::record_foreground_window;
@@ -1249,31 +1250,67 @@ impl HostState {
             }
             self.registered_custom_hotkeys = index + 1;
         }
+        self.sync_win_v_takeover();
+    }
+
+    /// Synchronizes registry-free dual-track `Win + V` takeover:
+    /// - Track 1 tries `RegisterHotKey(MOD_WIN | MOD_NOREPEAT, 'V')` first;
+    /// - Track 2 falls back to `WH_KEYBOARD_LL` + `0xE8` Start-Menu mask key.
+    pub fn sync_win_v_takeover(&mut self) {
+        if !self.hwnd.0.is_null() {
+            unregister_hotkey(self.hwnd, WIN_V_HOTKEY_ID);
+        }
+        self.win_v_via_reg = false;
+        self.win_v_hook = None;
+
+        if self.config.self_test
+            || self.hwnd.0.is_null()
+            || !self.settings_mgr.settings.takeover_win_v
+        {
+            return;
+        }
+
+        if register_win_v_hotkey(self.hwnd).is_ok() {
+            self.win_v_via_reg = true;
+            return;
+        }
+        if let Some(guard) = WinVHookGuard::install(self.hwnd, WM_APP_WIN_V_TOGGLE) {
+            self.win_v_hook = Some(guard);
+            return;
+        }
+
+        let message = if self.lang == "en-US" {
+            "Failed to take over Win + V; main hotkey remains active"
+        } else {
+            "接管 Win + V 失败，主热键仍可正常呼出"
+        };
+        self.set_toast(message);
     }
 
     /// Unregisters every global hotkey owned by the host.
     pub(crate) fn detach_hotkeys(&mut self) {
-        if self.hwnd.0.is_null() {
-            return;
+        if !self.hwnd.0.is_null() {
+            unregister_hotkey(self.hwnd, MAIN_HOTKEY_ID);
+            unregister_hotkey(self.hwnd, WIN_V_HOTKEY_ID);
+            unregister_hotkey(self.hwnd, EXT_BATCH_HOTKEY_ID);
+            for index in 0..self.registered_custom_hotkeys {
+                unregister_hotkey(self.hwnd, CUSTOM_ACTION_HOTKEY_BASE + index as i32);
+            }
         }
-        unregister_hotkey(self.hwnd, MAIN_HOTKEY_ID);
-        unregister_hotkey(self.hwnd, EXT_BATCH_HOTKEY_ID);
-        for index in 0..self.registered_custom_hotkeys {
-            unregister_hotkey(self.hwnd, CUSTOM_ACTION_HOTKEY_BASE + index as i32);
-        }
+        self.win_v_via_reg = false;
+        self.win_v_hook = None;
         self.registered_custom_hotkeys = 0;
     }
 
     /// Returns whether the system tray icon should actually be hidden, keeping
-    /// it visible as a lockout guard if global hotkeys failed in Centered mode.
+    /// it visible as a lockout guard if no global wake hotkey is active in Centered mode.
     pub fn effective_hide_tray(&self) -> bool {
         if !self.settings_mgr.settings.hide_tray_and_taskbar {
             return false;
         }
-        if !self.main_hotkey_registered && !self.is_sidebar() {
-            return false;
-        }
-        true
+        let has_wake_hotkey =
+            self.main_hotkey_registered || self.win_v_via_reg || self.win_v_hook.is_some();
+        has_wake_hotkey || self.is_sidebar()
     }
 
     fn create_tray(&mut self) {
@@ -2118,7 +2155,7 @@ impl HostState {
 
     /// Applies a `WM_HOTKEY` id.
     pub(crate) fn on_hotkey(&mut self, id: i32) {
-        if id == MAIN_HOTKEY_ID {
+        if id == MAIN_HOTKEY_ID || id == WIN_V_HOTKEY_ID {
             self.toggle_window();
         } else if id == EXT_BATCH_HOTKEY_ID {
             commands::toggle_external_batch(self);
@@ -2141,6 +2178,15 @@ impl HostState {
                 }
             }
         }
+    }
+
+    pub(crate) fn on_win_v_hook_toggle(&mut self) {
+        let now = Instant::now();
+        if now.duration_since(self.last_win_v_toggle_at) < Duration::from_millis(150) {
+            return;
+        }
+        self.last_win_v_toggle_at = now;
+        self.toggle_window();
     }
 }
 

@@ -1,17 +1,32 @@
 //! Global hotkey registration with explicit conflict reporting.
 
+use std::ffi::c_void;
 use std::fmt;
+use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
-    MOD_SHIFT, MOD_WIN,
+    GetAsyncKeyState, RegisterHotKey, SendInput, UnregisterHotKey, HOT_KEY_MODIFIERS, INPUT,
+    INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+    MOD_SHIFT, MOD_WIN, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, PostMessageW, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT,
+    LLKHF_ALTDOWN, LLKHF_INJECTED, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN,
+    WM_SYSKEYUP,
 };
 
 pub const MAIN_HOTKEY_ID: i32 = 9001;
 pub const SIDEBAR_HOTKEY_ID: i32 = 9002;
 pub const EXT_BATCH_HOTKEY_ID: i32 = 9003;
+pub const WIN_V_HOTKEY_ID: i32 = 9004;
 pub const CUSTOM_ACTION_HOTKEY_BASE: i32 = 9100;
+
+static WIN_V_TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
+static WIN_V_TOGGLE_MSG: AtomicU32 = AtomicU32::new(0);
+static WIN_V_HELD: AtomicBool = AtomicBool::new(false);
+static WIN_V_SUPPRESS_START: AtomicBool = AtomicBool::new(false);
 
 /// Why a hotkey could not be registered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,6 +192,191 @@ pub fn unregister_hotkey(hwnd: HWND, id: i32) {
     }
 }
 
+/// Registers `Win + V` via Track 1 (`RegisterHotKey`), avoiding any keyboard
+/// hook when Explorer has not claimed it.
+pub fn register_win_v_hotkey(hwnd: HWND) -> Result<(), HotkeyError> {
+    register_hotkey(hwnd, WIN_V_HOTKEY_ID, MOD_WIN.0, b'V' as u32)
+}
+
+/// Sends an unassigned virtual key (`0xE8`) down + up so Windows Shell cancels
+/// Start Menu activation when `Win` is released after intercepting `Win + V`.
+pub fn send_win_menu_mask_key() {
+    unsafe {
+        let vk_mask = VIRTUAL_KEY(0xE8);
+        let inputs = [
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk_mask,
+                        ..Default::default()
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk_mask,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        ..Default::default()
+                    },
+                },
+            },
+        ];
+        SendInput(&inputs, size_of::<INPUT>() as i32);
+    }
+}
+
+/// Pure decision returned by [`eval_win_v_hook_event`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WinVAction {
+    PassThrough,
+    SwallowOnly,
+    SwallowAndToggle,
+    PassWithMaskKey,
+}
+
+/// Pure state machine for Track 2 registry-free `Win + V` interception.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_win_v_hook_event(
+    msg: u32,
+    vk: u16,
+    injected: bool,
+    win_down: bool,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    held: &AtomicBool,
+    suppress_start: &AtomicBool,
+) -> WinVAction {
+    if injected {
+        return WinVAction::PassThrough;
+    }
+    let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+    let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+
+    if vk == b'V' as u16 {
+        if is_down {
+            if win_down && !ctrl && !alt && !shift {
+                if !held.swap(true, Ordering::SeqCst) {
+                    suppress_start.store(true, Ordering::SeqCst);
+                    return WinVAction::SwallowAndToggle;
+                }
+                return WinVAction::SwallowOnly;
+            }
+        } else if is_up && held.swap(false, Ordering::SeqCst) {
+            return WinVAction::SwallowOnly;
+        }
+        return WinVAction::PassThrough;
+    }
+
+    if (vk == VK_LWIN.0 || vk == VK_RWIN.0) && is_up {
+        held.store(false, Ordering::SeqCst);
+        if suppress_start.swap(false, Ordering::SeqCst) {
+            return WinVAction::PassWithMaskKey;
+        }
+    }
+
+    WinVAction::PassThrough
+}
+
+unsafe extern "system" fn win_v_ll_kb_proc(n_code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if n_code >= 0 && lparam.0 != 0 {
+        let raw_hwnd = WIN_V_TARGET_HWND.load(Ordering::Relaxed);
+        if raw_hwnd != 0 {
+            let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+            let msg = wparam.0 as u32;
+            let vk = kb.vkCode as u16;
+            let injected = (kb.flags.0 & LLKHF_INJECTED.0) != 0;
+            let ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+            let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+            let alt = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0
+                || (kb.flags.0 & LLKHF_ALTDOWN.0) != 0;
+            let win_down = ((GetAsyncKeyState(VK_LWIN.0 as i32)
+                | GetAsyncKeyState(VK_RWIN.0 as i32)) as u16
+                & 0x8000)
+                != 0;
+            match eval_win_v_hook_event(
+                msg,
+                vk,
+                injected,
+                win_down,
+                ctrl,
+                alt,
+                shift,
+                &WIN_V_HELD,
+                &WIN_V_SUPPRESS_START,
+            ) {
+                WinVAction::SwallowAndToggle => {
+                    let hwnd = HWND(raw_hwnd as *mut c_void);
+                    let toggle_msg = WIN_V_TOGGLE_MSG.load(Ordering::Relaxed);
+                    let _ = PostMessageW(hwnd, toggle_msg, WPARAM(0), LPARAM(0));
+                    return LRESULT(1);
+                }
+                WinVAction::SwallowOnly => {
+                    return LRESULT(1);
+                }
+                WinVAction::PassWithMaskKey => {
+                    send_win_menu_mask_key();
+                }
+                WinVAction::PassThrough => {}
+            }
+        }
+    }
+    CallNextHookEx(None, n_code, wparam, lparam)
+}
+
+/// RAII guard owning the Track 2 `WH_KEYBOARD_LL` hook used for registry-free
+/// `Win + V` takeover when `RegisterHotKey` is already claimed by Explorer.
+pub struct WinVHookGuard {
+    hhook: HHOOK,
+}
+
+impl fmt::Debug for WinVHookGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WinVHookGuard")
+            .field("active", &(!self.hhook.0.is_null()))
+            .finish()
+    }
+}
+
+impl WinVHookGuard {
+    /// Installs the low-level keyboard hook and posts `toggle_msg` to `target_hwnd`
+    /// whenever the user presses `Win + V`.
+    pub fn install(target_hwnd: HWND, toggle_msg: u32) -> Option<Self> {
+        if target_hwnd.0.is_null() {
+            return None;
+        }
+        WIN_V_TARGET_HWND.store(target_hwnd.0 as isize, Ordering::SeqCst);
+        WIN_V_TOGGLE_MSG.store(toggle_msg, Ordering::SeqCst);
+        WIN_V_HELD.store(false, Ordering::SeqCst);
+        WIN_V_SUPPRESS_START.store(false, Ordering::SeqCst);
+        match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(win_v_ll_kb_proc), None, 0) } {
+            Ok(hhook) => Some(Self { hhook }),
+            Err(_) => {
+                WIN_V_TARGET_HWND.store(0, Ordering::SeqCst);
+                WIN_V_HELD.store(false, Ordering::SeqCst);
+                WIN_V_SUPPRESS_START.store(false, Ordering::SeqCst);
+                None
+            }
+        }
+    }
+}
+
+impl Drop for WinVHookGuard {
+    fn drop(&mut self) {
+        WIN_V_TARGET_HWND.store(0, Ordering::SeqCst);
+        WIN_V_HELD.store(false, Ordering::SeqCst);
+        WIN_V_SUPPRESS_START.store(false, Ordering::SeqCst);
+        if !self.hhook.0.is_null() {
+            unsafe {
+                let _ = UnhookWindowsHookEx(self.hhook);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,5 +429,149 @@ mod tests {
     fn win32_hresult_facility_extracts_low_word_error() {
         assert_eq!(extract_os_error(0x8007_0581), 1409);
         assert_eq!(extract_os_error(0x8000_4005), 0x8000_4005);
+    }
+
+    #[test]
+    fn win_v_state_machine_handles_inject_modifiers_repeat_and_mask() {
+        let held = AtomicBool::new(false);
+        let suppress = AtomicBool::new(false);
+
+        // 1. Injected events are always passed through.
+        assert_eq!(
+            eval_win_v_hook_event(
+                WM_KEYDOWN,
+                b'V' as u16,
+                true,
+                true,
+                false,
+                false,
+                false,
+                &held,
+                &suppress
+            ),
+            WinVAction::PassThrough
+        );
+
+        // 2. Extra modifiers (Ctrl/Alt/Shift + Win + V) are passed through.
+        for (c, a, s) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            assert_eq!(
+                eval_win_v_hook_event(
+                    WM_KEYDOWN,
+                    b'V' as u16,
+                    false,
+                    true,
+                    c,
+                    a,
+                    s,
+                    &held,
+                    &suppress
+                ),
+                WinVAction::PassThrough
+            );
+        }
+
+        // 3. Plain V without Win is passed through.
+        assert_eq!(
+            eval_win_v_hook_event(
+                WM_KEYDOWN,
+                b'V' as u16,
+                false,
+                false,
+                false,
+                false,
+                false,
+                &held,
+                &suppress
+            ),
+            WinVAction::PassThrough
+        );
+
+        // 4. First Win+V triggers SwallowAndToggle; auto-repeat is SwallowOnly.
+        assert_eq!(
+            eval_win_v_hook_event(
+                WM_KEYDOWN,
+                b'V' as u16,
+                false,
+                true,
+                false,
+                false,
+                false,
+                &held,
+                &suppress
+            ),
+            WinVAction::SwallowAndToggle
+        );
+        assert_eq!(
+            eval_win_v_hook_event(
+                WM_KEYDOWN,
+                b'V' as u16,
+                false,
+                true,
+                false,
+                false,
+                false,
+                &held,
+                &suppress
+            ),
+            WinVAction::SwallowOnly
+        );
+
+        // 5. Matching V keyup is swallowed cleanly.
+        assert_eq!(
+            eval_win_v_hook_event(
+                WM_KEYUP,
+                b'V' as u16,
+                false,
+                true,
+                false,
+                false,
+                false,
+                &held,
+                &suppress
+            ),
+            WinVAction::SwallowOnly
+        );
+
+        // 6. Releasing LWin emits PassWithMaskKey once; subsequent Win release passes through.
+        assert_eq!(
+            eval_win_v_hook_event(
+                WM_KEYUP, VK_LWIN.0, false, false, false, false, false, &held, &suppress
+            ),
+            WinVAction::PassWithMaskKey
+        );
+        assert_eq!(
+            eval_win_v_hook_event(
+                WM_KEYUP, VK_LWIN.0, false, false, false, false, false, &held, &suppress
+            ),
+            WinVAction::PassThrough
+        );
+
+        // 7. Works identically for RWin even if V keyup wasn't seen yet.
+        assert_eq!(
+            eval_win_v_hook_event(
+                WM_KEYDOWN,
+                b'V' as u16,
+                false,
+                true,
+                false,
+                false,
+                false,
+                &held,
+                &suppress
+            ),
+            WinVAction::SwallowAndToggle
+        );
+        assert_eq!(
+            eval_win_v_hook_event(
+                WM_KEYUP, VK_RWIN.0, false, false, false, false, false, &held, &suppress
+            ),
+            WinVAction::PassWithMaskKey
+        );
+        assert!(!held.load(Ordering::SeqCst));
+        assert!(!suppress.load(Ordering::SeqCst));
     }
 }
