@@ -51,47 +51,119 @@ pub const TIMER_SETTINGS_FLUSH: usize = 8;
 pub const TIMER_TOAST_EXPIRE: usize = 9;
 /// Hard page size of the card query (audit R-12: explicit, configurable limit).
 pub const CARD_QUERY_LIMIT: usize = 150;
+/// Minimum dynamic query limit.
+pub const CARD_QUERY_MIN_LIMIT: usize = 150;
+/// Maximum dynamic query limit when users configure 500/1000/unlimited history.
+pub const CARD_QUERY_MAX_LIMIT: usize = 2000;
+/// Window during which a deleted card batch can be restored with `Ctrl+Z`.
+pub const UNDO_DELETE_WINDOW: Duration = Duration::from_secs(5);
 
-/// Single text input buffer with a character-indexed cursor.
+/// Deleted items retained briefly for `Ctrl+Z` undo.
+#[derive(Debug, Clone)]
+pub struct UndoDeleteBatch {
+    pub items: Vec<domain::models::ClipboardItem>,
+    pub expires_at: Instant,
+}
+
+/// Single text input buffer with a character-indexed cursor and optional selection.
 #[derive(Debug, Clone, Default)]
 pub struct TextBuffer {
     pub text: String,
     pub cursor: usize,
+    pub anchor: Option<usize>,
 }
 
 impl TextBuffer {
     pub fn from_text(text: impl Into<String>) -> Self {
         let text = text.into();
         let cursor = text.chars().count();
-        Self { text, cursor }
+        Self {
+            text,
+            cursor,
+            anchor: None,
+        }
     }
 
     pub fn view(&self) -> TextBufferView<'_> {
         TextBufferView {
             text: &self.text,
             cursor: self.cursor,
+            selection: self.selection_range(),
         }
     }
 
     pub fn set_text(&mut self, text: impl Into<String>) {
         self.text = text.into();
         self.cursor = self.text.chars().count();
+        self.anchor = None;
     }
 
     pub fn clear(&mut self) {
         self.text.clear();
         self.cursor = 0;
+        self.anchor = None;
     }
 
-    fn byte_index(&self) -> usize {
+    pub fn selection_range(&self) -> Option<(usize, usize)> {
+        let anchor = self.anchor?;
+        let len = self.text.chars().count();
+        let a = anchor.min(len);
+        let c = self.cursor.min(len);
+        if a == c {
+            None
+        } else {
+            Some((a.min(c), a.max(c)))
+        }
+    }
+
+    pub fn selected_text(&self) -> Option<&str> {
+        let (start, end) = self.selection_range()?;
+        let s_byte = self.char_to_byte(start);
+        let e_byte = self.char_to_byte(end);
+        self.text.get(s_byte..e_byte)
+    }
+
+    pub fn select_all(&mut self) -> bool {
+        let len = self.text.chars().count();
+        if len == 0 {
+            return false;
+        }
+        self.anchor = Some(0);
+        self.cursor = len;
+        true
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.anchor = None;
+    }
+
+    pub fn delete_selection(&mut self) -> bool {
+        let Some((start, end)) = self.selection_range() else {
+            self.anchor = None;
+            return false;
+        };
+        let s_byte = self.char_to_byte(start);
+        let e_byte = self.char_to_byte(end);
+        self.text.replace_range(s_byte..e_byte, "");
+        self.cursor = start;
+        self.anchor = None;
+        true
+    }
+
+    fn char_to_byte(&self, char_idx: usize) -> usize {
         self.text
             .char_indices()
-            .nth(self.cursor)
+            .nth(char_idx)
             .map(|(byte, _)| byte)
             .unwrap_or(self.text.len())
     }
 
+    fn byte_index(&self) -> usize {
+        self.char_to_byte(self.cursor)
+    }
+
     pub fn insert_char(&mut self, ch: char) {
+        self.delete_selection();
         let index = self.byte_index();
         self.text.insert(index, ch);
         self.cursor += 1;
@@ -101,22 +173,21 @@ impl TextBuffer {
         if text.is_empty() {
             return;
         }
+        self.delete_selection();
         let index = self.byte_index();
         self.text.insert_str(index, text);
         self.cursor += text.chars().count();
     }
 
     pub fn backspace(&mut self) -> bool {
+        if self.delete_selection() {
+            return true;
+        }
         if self.cursor == 0 {
             return false;
         }
         let previous = self.cursor - 1;
-        let start = self
-            .text
-            .char_indices()
-            .nth(previous)
-            .map(|(byte, _)| byte)
-            .unwrap_or(0);
+        let start = self.char_to_byte(previous);
         let end = self.byte_index();
         self.text.replace_range(start..end, "");
         self.cursor = previous;
@@ -124,50 +195,133 @@ impl TextBuffer {
     }
 
     pub fn delete_forward(&mut self) -> bool {
+        if self.delete_selection() {
+            return true;
+        }
         let start = self.byte_index();
         if start >= self.text.len() {
             return false;
         }
-        let end = self
-            .text
-            .char_indices()
-            .nth(self.cursor + 1)
-            .map(|(byte, _)| byte)
-            .unwrap_or(self.text.len());
+        let end = self.char_to_byte(self.cursor + 1);
         self.text.replace_range(start..end, "");
         true
     }
 
     pub fn move_left(&mut self) -> bool {
-        if self.cursor == 0 {
-            return false;
-        }
-        self.cursor -= 1;
-        true
+        self.move_left_ext(false)
     }
 
     pub fn move_right(&mut self) -> bool {
-        if self.cursor >= self.text.chars().count() {
-            return false;
-        }
-        self.cursor += 1;
-        true
+        self.move_right_ext(false)
     }
 
     pub fn move_home(&mut self) -> bool {
-        if self.cursor == 0 {
-            return false;
-        }
-        self.cursor = 0;
-        true
+        self.move_home_ext(false)
     }
 
     pub fn move_end(&mut self) -> bool {
+        self.move_end_ext(false)
+    }
+
+    pub fn move_left_ext(&mut self, extend: bool) -> bool {
+        if !extend {
+            if let Some((start, _)) = self.selection_range() {
+                self.cursor = start;
+                self.anchor = None;
+                return true;
+            }
+            self.anchor = None;
+            if self.cursor == 0 {
+                return false;
+            }
+            self.cursor -= 1;
+            return true;
+        }
+        if self.cursor == 0 {
+            return false;
+        }
+        if self.anchor.is_none() {
+            self.anchor = Some(self.cursor);
+        }
+        self.cursor -= 1;
+        if self.anchor == Some(self.cursor) {
+            self.anchor = None;
+        }
+        true
+    }
+
+    pub fn move_right_ext(&mut self, extend: bool) -> bool {
+        let len = self.text.chars().count();
+        if !extend {
+            if let Some((_, end)) = self.selection_range() {
+                self.cursor = end;
+                self.anchor = None;
+                return true;
+            }
+            self.anchor = None;
+            if self.cursor >= len {
+                return false;
+            }
+            self.cursor += 1;
+            return true;
+        }
+        if self.cursor >= len {
+            return false;
+        }
+        if self.anchor.is_none() {
+            self.anchor = Some(self.cursor);
+        }
+        self.cursor += 1;
+        if self.anchor == Some(self.cursor) {
+            self.anchor = None;
+        }
+        true
+    }
+
+    pub fn move_home_ext(&mut self, extend: bool) -> bool {
+        if !extend {
+            let had_sel = self.selection_range().is_some();
+            self.anchor = None;
+            if self.cursor == 0 && !had_sel {
+                return false;
+            }
+            self.cursor = 0;
+            return true;
+        }
+        if self.cursor == 0 {
+            return false;
+        }
+        if self.anchor.is_none() {
+            self.anchor = Some(self.cursor);
+        }
+        self.cursor = 0;
+        if self.anchor == Some(0) {
+            self.anchor = None;
+        }
+        true
+    }
+
+    pub fn move_end_ext(&mut self, extend: bool) -> bool {
         let end = self.text.chars().count();
+        if !extend {
+            let had_sel = self.selection_range().is_some();
+            self.anchor = None;
+            if self.cursor == end && !had_sel {
+                return false;
+            }
+            self.cursor = end;
+            return true;
+        }
         if self.cursor == end {
             return false;
         }
+        if self.anchor.is_none() {
+            self.anchor = Some(self.cursor);
+        }
         self.cursor = end;
+        if self.anchor == Some(end) {
+            self.anchor = None;
+        }
         true
     }
 }
@@ -550,6 +704,12 @@ pub struct HostState {
     pub anim_generation: AtomicU64,
     /// One-shot flag so `WM_CAPTURECHANGED` releases a slider drag exactly once.
     pub slider_capture_lost: bool,
+    /// Cached Windows `SPI_GETWHEELSCROLLLINES` value (synced on `WM_SETTINGCHANGE`).
+    pub wheel_scroll_lines: u32,
+    /// Last deleted items available for `Ctrl+Z` undo within [`UNDO_DELETE_WINDOW`].
+    pub undo_delete: Option<UndoDeleteBatch>,
+    /// Tracks whether the main global hotkey (or `Alt+V` fallback) succeeded.
+    pub main_hotkey_registered: bool,
 }
 
 impl HostState {
@@ -693,6 +853,9 @@ impl HostState {
             autostart_sync: AutostartSyncState::default(),
             anim_generation: AtomicU64::new(0),
             slider_capture_lost: false,
+            wheel_scroll_lines: win::sys_ctrl::get_wheel_scroll_lines(),
+            undo_delete: None,
+            main_hotkey_registered: true,
         };
         state
             .pool
@@ -732,10 +895,56 @@ impl HostState {
         self.refresh_stats();
     }
 
+    pub fn effective_card_query_limit(&self) -> usize {
+        let max_count = self.settings_mgr.settings.max_history_count;
+        if max_count <= 0 {
+            CARD_QUERY_MAX_LIMIT
+        } else {
+            (max_count as usize)
+                .saturating_add(100)
+                .clamp(CARD_QUERY_MIN_LIMIT, CARD_QUERY_MAX_LIMIT)
+        }
+    }
+
+    pub fn refresh_wheel_scroll_lines(&mut self) {
+        self.wheel_scroll_lines = win::sys_ctrl::get_wheel_scroll_lines();
+    }
+
+    pub fn wheel_scroll_step(&self, delta: i32, page_dip: f32) -> f32 {
+        let notches = delta as f32 / 120.0;
+        if self.wheel_scroll_lines == u32::MAX {
+            notches * (page_dip * 0.85).max(60.0)
+        } else {
+            let lines = self.wheel_scroll_lines.clamp(1, 30) as f32;
+            notches * (lines * 20.0)
+        }
+    }
+
+    pub fn record_undo_delete(&mut self, items: Vec<domain::models::ClipboardItem>) {
+        if items.is_empty() {
+            self.undo_delete = None;
+            return;
+        }
+        self.undo_delete = Some(UndoDeleteBatch {
+            items,
+            expires_at: Instant::now() + UNDO_DELETE_WINDOW,
+        });
+    }
+
+    pub fn take_valid_undo_delete(&mut self) -> Option<Vec<domain::models::ClipboardItem>> {
+        let batch = self.undo_delete.take()?;
+        if Instant::now() <= batch.expires_at {
+            Some(batch.items)
+        } else {
+            None
+        }
+    }
+
     pub fn refresh_cards(&mut self) {
         let search = self.search.text.clone();
         let category = self.category_filter();
-        let Ok(items) = self.db.get_items(&search, &category, CARD_QUERY_LIMIT) else {
+        let limit = self.effective_card_query_limit();
+        let Ok(items) = self.db.get_items(&search, &category, limit) else {
             return;
         };
         self.cards = items.iter().map(card_view_item).collect();
@@ -1544,5 +1753,44 @@ mod tests {
         );
         drop(recovered);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn text_buffer_selection_edit_and_cjk_safety() {
+        let mut buf = TextBuffer::from_text("你好世界");
+        assert!(buf.selection_range().is_none());
+        assert!(buf.select_all());
+        assert_eq!(buf.selection_range(), Some((0, 4)));
+        assert_eq!(buf.selected_text(), Some("你好世界"));
+
+        // Collapse to start with left arrow (without Shift).
+        assert!(buf.move_left_ext(false));
+        assert_eq!(buf.cursor, 0);
+        assert!(buf.selection_range().is_none());
+
+        // Extend forward by two CJK characters.
+        assert!(buf.move_right_ext(true));
+        assert!(buf.move_right_ext(true));
+        assert_eq!(buf.selected_text(), Some("你好"));
+
+        // Overwrite selection with pasted string.
+        buf.insert_str("ABC");
+        assert_eq!(buf.text, "ABC世界");
+        assert_eq!(buf.cursor, 3);
+        assert!(buf.selection_range().is_none());
+
+        // Shift+Home selects prefix; Backspace deletes it.
+        assert!(buf.move_home_ext(true));
+        assert_eq!(buf.selected_text(), Some("ABC"));
+        assert!(buf.backspace());
+        assert_eq!(buf.text, "世界");
+        assert_eq!(buf.cursor, 0);
+
+        // Shift+End selects all remaining; delete_selection clears it.
+        assert!(buf.move_end_ext(true));
+        assert_eq!(buf.selected_text(), Some("世界"));
+        assert!(buf.delete_selection());
+        assert_eq!(buf.text, "");
+        assert_eq!(buf.cursor, 0);
     }
 }

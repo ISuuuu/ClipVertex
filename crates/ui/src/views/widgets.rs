@@ -461,6 +461,27 @@ pub fn draw_search_input(
     }
 }
 
+fn slice_chars(text: &str, start_char: usize, end_char: usize) -> &str {
+    if start_char >= end_char || text.is_empty() {
+        return "";
+    }
+    let start_byte = text
+        .char_indices()
+        .nth(start_char)
+        .map(|(b, _)| b)
+        .unwrap_or(text.len());
+    let end_byte = text
+        .char_indices()
+        .nth(end_char)
+        .map(|(b, _)| b)
+        .unwrap_or(text.len());
+    if start_byte >= end_byte {
+        ""
+    } else {
+        &text[start_byte..end_byte]
+    }
+}
+
 fn draw_text_input_inner(
     c: &Canvas<'_>,
     st: &mut ViewCtx<'_, '_>,
@@ -526,6 +547,47 @@ fn draw_text_input_inner(
             !multiline,
         );
     } else {
+        if focused {
+            if let Some((sel_s, sel_e)) = state.selection {
+                if sel_s < sel_e {
+                    let sel_bg = th.accent.with_alpha_override(85);
+                    if !multiline {
+                        let s_str = slice_chars(state.text, 0, sel_s);
+                        let e_str = slice_chars(state.text, 0, sel_e);
+                        let x1 = c.gfx.measure_text_width(s_str, role);
+                        let x2 = c.gfx.measure_text_width(e_str, role);
+                        let sx = (text_rect.x + x1).clamp(text_rect.x, text_rect.right());
+                        let ex = (text_rect.x + x2).clamp(sx, text_rect.right());
+                        if ex > sx {
+                            let sy = rect.y + (rect.h - 16.0) * 0.5;
+                            c.fill_rounded(RectF::new(sx, sy, ex - sx, 16.0), 3.0, sel_bg);
+                        }
+                    } else {
+                        let mut char_pos = 0usize;
+                        for (line_idx, line) in state.text.split('\n').enumerate() {
+                            let line_len = line.chars().count();
+                            let line_end = char_pos + line_len;
+                            let ov_s = sel_s.max(char_pos);
+                            let ov_e = sel_e.min(line_end);
+                            if ov_s < ov_e {
+                                let prefix = slice_chars(line, 0, ov_s - char_pos);
+                                let upto = slice_chars(line, 0, ov_e - char_pos);
+                                let x1 = c.gfx.measure_text_width(prefix, role);
+                                let x2 = c.gfx.measure_text_width(upto, role);
+                                let sx = (text_rect.x + x1).clamp(text_rect.x, text_rect.right());
+                                let ex = (text_rect.x + x2).clamp(sx, text_rect.right());
+                                let sy = text_rect.y + line_idx as f32 * 17.0;
+                                if ex > sx && sy < text_rect.bottom() {
+                                    let sh = 16.0_f32.min(text_rect.bottom() - sy).max(0.0);
+                                    c.fill_rounded(RectF::new(sx, sy, ex - sx, sh), 3.0, sel_bg);
+                                }
+                            }
+                            char_pos = line_end + 1;
+                        }
+                    }
+                }
+            }
+        }
         c.draw_text(
             state.text,
             text_rect,

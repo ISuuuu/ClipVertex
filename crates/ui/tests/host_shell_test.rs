@@ -788,7 +788,8 @@ fn hide_tray_and_taskbar_switches_centered_ex_style() {
     let _hwnd_guard = DummyHwndGuard(hwnd);
 
     let root = temp_root("hide_tray_taskbar");
-    let config = HostRuntimeConfig::new(root.clone(), root);
+    let mut config = HostRuntimeConfig::new(root.clone(), root);
+    config.self_test = true;
     let state = HostState::try_new(config, hwnd).expect("host state");
     let host = Rc::new(RefCell::new(state));
 
@@ -1335,6 +1336,8 @@ fn toggle_hide_tray_and_taskbar_updates_ex_style_and_coalesces_sync() {
         assert_ne!(ex_style & WS_EX_TOOLWINDOW.0, 0);
     }
 
+    // Isolate tray-hide coalescing verification from OS-global Alt+V contention.
+    host.borrow_mut().main_hotkey_registered = true;
     host.borrow_mut().flush_tray_taskbar_sync();
     {
         let st = host.borrow();
@@ -1343,4 +1346,64 @@ fn toggle_hide_tray_and_taskbar_updates_ex_style_and_coalesces_sync() {
     }
 
     drop(host);
+}
+
+#[test]
+fn card_delete_supports_5s_undo_even_when_list_is_empty() {
+    let mut state = build_state("undo_delete");
+    let _ = state.db.clear_all();
+    let item = insert_text(&state, "precious snippet");
+    state.reload_all();
+    assert_eq!(state.cards.len(), 1);
+
+    let host = Rc::new(RefCell::new(state));
+    commands::dispatch(&host, UiCommand::CardDelete(item.id));
+    assert!(host.borrow().cards.is_empty());
+    assert!(host
+        .borrow()
+        .toast
+        .as_deref()
+        .is_some_and(|t| t.contains("Ctrl+Z")));
+
+    let restored = commands::undo_last_delete(&mut host.borrow_mut());
+    assert!(restored);
+    assert_eq!(host.borrow().cards.len(), 1);
+    assert_eq!(host.borrow().cards[0].content, "precious snippet");
+}
+
+#[test]
+fn dynamic_card_query_limit_and_wheel_scroll_step() {
+    let mut state = build_state("limit_and_wheel");
+    state.settings_mgr.settings.max_history_count = 1000;
+    assert_eq!(state.effective_card_query_limit(), 1100);
+
+    state.settings_mgr.settings.max_history_count = 0;
+    assert_eq!(state.effective_card_query_limit(), 2000);
+
+    state.wheel_scroll_lines = 3;
+    assert!((state.wheel_scroll_step(120, 400.0) - 60.0).abs() < 0.01);
+    state.wheel_scroll_lines = 6;
+    assert!((state.wheel_scroll_step(120, 400.0) - 120.0).abs() < 0.01);
+    state.wheel_scroll_lines = u32::MAX; // WHEEL_PAGESCROLL
+    assert!((state.wheel_scroll_step(120, 400.0) - 340.0).abs() < 0.01);
+}
+
+#[test]
+fn hide_tray_lockout_guard_keeps_tray_when_hotkey_unavailable_in_centered_mode() {
+    let mut state = build_state("tray_lockout_guard");
+    state.settings_mgr.settings.hide_tray_and_taskbar = true;
+
+    // Sidebar mode still has edge-hover wake, so hiding tray is allowed.
+    state.settings_mgr.settings.window_mode = WindowMode::Sidebar;
+    state.main_hotkey_registered = false;
+    assert!(state.effective_hide_tray());
+
+    // Centered mode with unavailable global hotkey must keep tray icon visible.
+    state.settings_mgr.settings.window_mode = WindowMode::Centered;
+    state.main_hotkey_registered = false;
+    assert!(!state.effective_hide_tray());
+
+    // Centered mode with working global hotkey allows hiding the tray icon.
+    state.main_hotkey_registered = true;
+    assert!(state.effective_hide_tray());
 }

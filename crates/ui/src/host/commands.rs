@@ -867,13 +867,7 @@ fn simple_dispatch(state: &mut HostState, command: UiCommand) {
             if ids.is_empty() {
                 return;
             }
-            for id in &ids {
-                let _ = state.db.delete_item(*id);
-            }
-            state.cascade_remove(&ids);
-            state.pool.request_gc();
-            let message = tr_fmt1(&lang, "MultiDeletedToast", ids.len());
-            state.set_toast(message);
+            delete_cards_with_undo(state, &ids);
         }
         UiCommand::ClearMultiSelect => {
             state.clear_multi_select();
@@ -958,9 +952,7 @@ fn simple_dispatch(state: &mut HostState, command: UiCommand) {
         }
         UiCommand::CardAssignTagMenu(_) | UiCommand::CardContextMenu(_) => {}
         UiCommand::CardDelete(id) => {
-            let _ = state.db.delete_item(id);
-            state.cascade_remove(&[id]);
-            state.pool.request_gc();
+            delete_cards_with_undo(state, &[id]);
             state.invalidate();
         }
 
@@ -1318,12 +1310,80 @@ fn apply_card_choice(state: &mut HostState, id: i64, choice: CardMenuChoice) {
             state.focused = crate::contracts::FocusedField::AddTagName;
         }
         CardMenuChoice::Delete => {
-            let _ = state.db.delete_item(id);
-            state.cascade_remove(&[id]);
-            state.pool.request_gc();
+            delete_cards_with_undo(state, &[id]);
         }
     }
     state.invalidate();
+}
+
+fn delete_cards_with_undo(state: &mut HostState, ids: &[i64]) {
+    if ids.is_empty() {
+        return;
+    }
+    let snapshots = state.db.get_items_by_ids(ids).unwrap_or_default();
+    let mut deleted_items = Vec::new();
+    let mut removed_ids = Vec::new();
+    let mut has_image = false;
+    for id in ids {
+        if state.db.delete_item(*id).is_ok() {
+            removed_ids.push(*id);
+            if let Some(item) = snapshots.iter().find(|it| it.id == *id) {
+                if item.is_image() {
+                    has_image = true;
+                }
+                deleted_items.push(item.clone());
+            }
+        }
+    }
+    if removed_ids.is_empty() {
+        return;
+    }
+    state.cascade_remove(&removed_ids);
+    if !deleted_items.is_empty() {
+        let count = deleted_items.len();
+        state.record_undo_delete(deleted_items);
+        let message = if state.lang == "en-US" {
+            format!("Deleted {count} item(s) — press Ctrl+Z within 5s to undo")
+        } else {
+            format!("已删除 {count} 条，5 秒内按 Ctrl+Z 撤销")
+        };
+        state.set_toast(message);
+    }
+    // Keep image files around during the 5s undo window (orphan GC also enforces
+    // a 15s minimum age); immediately schedule GC only for non-image deletions.
+    if !has_image {
+        state.pool.request_gc();
+    }
+}
+
+/// Restores the most recently deleted card batch if still within the 5s undo window.
+pub fn undo_last_delete(state: &mut HostState) -> bool {
+    let Some(items) = state.take_valid_undo_delete() else {
+        return false;
+    };
+    let count = items.len();
+    match state.db.restore_items(&items) {
+        Ok(restored) if restored > 0 => {
+            state.reload_all();
+            let message = if state.lang == "en-US" {
+                format!("Restored {restored} deleted item(s)")
+            } else {
+                format!("已撤销删除，恢复 {restored} 条记录")
+            };
+            state.set_toast(message);
+            true
+        }
+        Ok(_) => false,
+        Err(err) => {
+            let message = if state.lang == "en-US" {
+                format!("Failed to restore {count} item(s): {err}")
+            } else {
+                format!("撤销删除失败：{err}")
+            };
+            state.set_toast(message);
+            false
+        }
+    }
 }
 
 fn toggle_queue(state: &mut HostState, id: i64) {

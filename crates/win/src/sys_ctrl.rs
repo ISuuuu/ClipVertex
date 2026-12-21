@@ -12,18 +12,26 @@
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::net::UdpSocket;
-use std::path::Path;
+use std::net::{Ipv4Addr, UdpSocket};
+use std::path::{Path, PathBuf};
 use std::ptr;
 
 use domain::models::CustomActionItem;
 use windows::core::{w, GUID, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, LocalFree, BOOL, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, LocalFree, BOOL, ERROR_BUFFER_OVERFLOW, HWND, LPARAM, NO_ERROR, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
     eCapture, eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator,
 };
+use windows::Win32::NetworkManagement::IpHelper::{
+    GetAdaptersAddresses, GAA_FLAG_INCLUDE_GATEWAYS, IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211,
+    IF_TYPE_PPP, IF_TYPE_PROP_VIRTUAL, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL,
+    IP_ADAPTER_ADDRESSES_LH,
+};
+use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 use windows::Win32::System::Power::{
     GetSystemPowerStatus, PowerGetActiveScheme, PowerReadACValueIndex, PowerReadDCValueIndex,
@@ -40,8 +48,10 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, SendMessageTimeoutW, GWL_EXSTYLE,
-    GW_OWNER, HWND_BROADCAST, SMTO_ABORTIFHUNG, SW_SHOWNORMAL, WM_SETTINGCHANGE, WS_EX_TOOLWINDOW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, SendMessageTimeoutW,
+    SystemParametersInfoW, GWL_EXSTYLE, GW_OWNER, HWND_BROADCAST, SMTO_ABORTIFHUNG,
+    SPI_GETWHEELSCROLLLINES, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_SETTINGCHANGE,
+    WS_EX_TOOLWINDOW,
 };
 
 use crate::com::ComGuard;
@@ -737,15 +747,281 @@ pub fn set_start_with_windows(enable: bool) -> bool {
     }
 }
 
-/// Physical LAN IPv4 address of the active adapter, `127.0.0.1` as fallback.
+/// Queries Windows' configured mouse wheel scroll lines (`SPI_GETWHEELSCROLLLINES`).
+///
+/// Returns `3` if the query fails, or `u32::MAX` (`WHEEL_PAGESCROLL`) when
+/// configured to scroll one full screen at a time.
+pub fn get_wheel_scroll_lines() -> u32 {
+    let mut lines: u32 = 3;
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETWHEELSCROLLLINES,
+            0,
+            Some((&mut lines as *mut u32).cast::<c_void>()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+    };
+    if !ok || lines == 0 {
+        3
+    } else {
+        lines
+    }
+}
+
+/// Extracts the executable path from a `HKCU\...\Run` command line.
+fn parse_run_command_exe(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        let exe = rest[..end].trim();
+        return (!exe.is_empty()).then(|| PathBuf::from(exe));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(pos) = lower.find(".exe") {
+        let end = pos + 4;
+        if end == trimmed.len() || trimmed.as_bytes()[end].is_ascii_whitespace() {
+            return Some(PathBuf::from(trimmed[..end].trim()));
+        }
+    }
+    let first = trimmed.split_whitespace().next()?;
+    (!first.is_empty()).then(|| PathBuf::from(first))
+}
+
+/// Auto-heals the `HKCU\...\Run\ClipVertex` entry when the portable folder was
+/// moved to a new location and the previously registered executable no longer
+/// exists. Never hijacks a different working copy whose file still exists.
+pub fn repair_autostart_path_if_needed() -> bool {
+    let Ok(current_exe) = std::env::current_exe() else {
+        return false;
+    };
+    let registered_raw = unsafe {
+        let subkey = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey, 0, KEY_READ, &mut hkey).0 != 0 {
+            return false;
+        }
+        let mut buf = vec![0u16; 1024];
+        let mut byte_len = (buf.len() * 2) as u32;
+        let mut value_type = REG_SZ;
+        let status = RegQueryValueExW(
+            hkey,
+            w!("ClipVertex"),
+            None,
+            Some(&mut value_type),
+            Some(buf.as_mut_ptr().cast::<u8>()),
+            Some(&mut byte_len),
+        );
+        let _ = RegCloseKey(hkey);
+        if status.0 != 0 || value_type != REG_SZ {
+            return false;
+        }
+        let u16_len = (byte_len as usize / 2).min(buf.len());
+        let slice = &buf[..u16_len];
+        let nul = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        String::from_utf16_lossy(&slice[..nul])
+    };
+
+    let Some(registered_exe) = parse_run_command_exe(&registered_raw) else {
+        return false;
+    };
+    let reg_norm = registered_exe.to_string_lossy().to_ascii_lowercase();
+    let cur_norm = current_exe.to_string_lossy().to_ascii_lowercase();
+    if reg_norm == cur_norm || registered_exe.exists() {
+        return false;
+    }
+    set_start_with_windows(true)
+}
+
+#[derive(Debug, Clone)]
+struct AdapterCandidate {
+    ip: Ipv4Addr,
+    if_type: u32,
+    oper_up: bool,
+    has_gateway: bool,
+    has_real_mac: bool,
+    metric: u32,
+    name: String,
+    description: String,
+}
+
+/// Returns `true` for loopback, link-local, Fake-IP/TUN (`198.18.0.0/15`),
+/// CGNAT/Tailscale (`100.64.0.0/10`), and unspecified IPv4 addresses.
+fn is_virtual_or_proxy_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19))
+        || (octets[0] == 100 && (octets[1] & 0xC0) == 64)
+}
+
+fn is_virtual_adapter_name(name: &str, desc: &str) -> bool {
+    const KEYWORDS: &[&str] = &[
+        "mihomo",
+        "meta",
+        "clash",
+        "flclash",
+        "sing-box",
+        "wintun",
+        "wireguard",
+        "tailscale",
+        "zerotier",
+        "wsl",
+        "hyper-v",
+        "vethernet",
+        "vmware",
+        "virtualbox",
+        "docker",
+        "bluetooth",
+        "tap-windows",
+        "npcap",
+        "vpn",
+        "tun",
+        "loopback",
+    ];
+    let n = name.to_ascii_lowercase();
+    let d = desc.to_ascii_lowercase();
+    KEYWORDS.iter().any(|kw| n.contains(kw) || d.contains(kw))
+}
+
+fn select_best_lan_ip(candidates: &[AdapterCandidate]) -> Option<String> {
+    const IF_TYPE_OPER_BLOCKLIST: [u32; 4] = [
+        IF_TYPE_SOFTWARE_LOOPBACK,
+        IF_TYPE_TUNNEL,
+        IF_TYPE_PROP_VIRTUAL,
+        IF_TYPE_PPP,
+    ];
+    candidates
+        .iter()
+        .filter(|c| {
+            c.oper_up
+                && !IF_TYPE_OPER_BLOCKLIST.contains(&c.if_type)
+                && !is_virtual_or_proxy_ipv4(c.ip)
+                && !is_virtual_adapter_name(&c.name, &c.description)
+        })
+        .max_by_key(|c| {
+            let mut score: i32 = 0;
+            let o = c.ip.octets();
+            if c.ip.is_private() {
+                score += 400;
+                if o[0] == 192 && o[1] == 168 {
+                    score += 30;
+                } else if o[0] == 10 {
+                    score += 20;
+                } else if o[0] == 172 && (16..=31).contains(&o[1]) {
+                    score += 10;
+                }
+            }
+            if c.has_gateway {
+                score += 200;
+            }
+            if c.has_real_mac {
+                score += 100;
+            }
+            if c.if_type == IF_TYPE_IEEE80211 || c.if_type == IF_TYPE_ETHERNET_CSMACD {
+                score += 80;
+            }
+            (score, std::cmp::Reverse(c.metric))
+        })
+        .map(|c| c.ip.to_string())
+}
+
+fn pwstr_to_string(ptr: PWSTR) -> String {
+    if ptr.0.is_null() {
+        return String::new();
+    }
+    unsafe { ptr.to_string().unwrap_or_default() }
+}
+
+fn enumerate_ipv4_adapters() -> Vec<AdapterCandidate> {
+    let mut size: u32 = 16_384;
+    let mut buf: Vec<u8> = vec![0u8; size as usize];
+
+    let ok = unsafe {
+        let mut status = GetAdaptersAddresses(
+            AF_INET.0 as u32,
+            GAA_FLAG_INCLUDE_GATEWAYS,
+            None,
+            Some(buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>()),
+            &mut size,
+        );
+        if status == ERROR_BUFFER_OVERFLOW.0 && size > 0 {
+            buf.resize(size as usize, 0);
+            status = GetAdaptersAddresses(
+                AF_INET.0 as u32,
+                GAA_FLAG_INCLUDE_GATEWAYS,
+                None,
+                Some(buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>()),
+                &mut size,
+            );
+        }
+        status == NO_ERROR.0
+    };
+
+    if !ok {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    let mut adapter_ptr = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+    while !adapter_ptr.is_null() {
+        let adapter = unsafe { &*adapter_ptr };
+        let oper_up = adapter.OperStatus.0 == 1; // IfOperStatusUp
+        let has_gateway = !adapter.FirstGatewayAddress.is_null();
+        let mac_len = (adapter.PhysicalAddressLength as usize).min(adapter.PhysicalAddress.len());
+        let has_real_mac = mac_len == 6 && adapter.PhysicalAddress[..6].iter().any(|&b| b != 0);
+        let name = pwstr_to_string(adapter.FriendlyName);
+        let description = pwstr_to_string(adapter.Description);
+        let metric = adapter.Ipv4Metric;
+        let if_type = adapter.IfType;
+
+        let mut unicast_ptr = adapter.FirstUnicastAddress;
+        while !unicast_ptr.is_null() {
+            let unicast = unsafe { &*unicast_ptr };
+            let sa_ptr = unicast.Address.lpSockaddr;
+            if !sa_ptr.is_null() {
+                let family = unsafe { (*sa_ptr).sa_family };
+                if family == AF_INET {
+                    let sin = unsafe { &*sa_ptr.cast::<SOCKADDR_IN>() };
+                    let bytes = unsafe { sin.sin_addr.S_un.S_addr.to_ne_bytes() };
+                    let ip = Ipv4Addr::from(bytes);
+                    out.push(AdapterCandidate {
+                        ip,
+                        if_type,
+                        oper_up,
+                        has_gateway,
+                        has_real_mac,
+                        metric,
+                        name: name.clone(),
+                        description: description.clone(),
+                    });
+                }
+            }
+            unicast_ptr = unicast.Next;
+        }
+        adapter_ptr = adapter.Next;
+    }
+    out
+}
+
+/// Physical LAN IPv4 address of the active adapter, skipping virtual/TUN
+/// adapters (mihomo/Clash/Tailscale/WSL/VMware, etc.); `127.0.0.1` as fallback.
 pub fn get_best_lan_ip() -> String {
+    if let Some(ip) = select_best_lan_ip(&enumerate_ipv4_adapters()) {
+        return ip;
+    }
     for probe in ["192.168.1.1:80", "10.0.0.1:80", "8.8.8.8:80"] {
         if let Ok(socket) = UdpSocket::bind("0.0.0.0:0") {
             if socket.connect(probe).is_ok() {
                 if let Ok(address) = socket.local_addr() {
-                    let ip = address.ip().to_string();
-                    if !ip.starts_with("127.") && !ip.starts_with("169.254.") {
-                        return ip;
+                    if let std::net::IpAddr::V4(v4) = address.ip() {
+                        if !is_virtual_or_proxy_ipv4(v4) {
+                            return v4.to_string();
+                        }
                     }
                 }
             }
@@ -860,5 +1136,73 @@ mod tests {
         // `None` is a valid result (no audio endpoint in CI); the point is that
         // the COM guard keeps the read-only query safe without altering host audio.
         let _ = get_master_volume();
+    }
+
+    #[test]
+    fn select_best_lan_ip_skips_virtual_and_tun_adapters() {
+        let candidates = vec![
+            AdapterCandidate {
+                ip: Ipv4Addr::new(198, 18, 0, 1),
+                if_type: IF_TYPE_ETHERNET_CSMACD,
+                oper_up: true,
+                has_gateway: true,
+                has_real_mac: false,
+                metric: 1,
+                name: "Meta".to_string(),
+                description: "Mihomo Meta Tunnel".to_string(),
+            },
+            AdapterCandidate {
+                ip: Ipv4Addr::new(100, 64, 1, 2),
+                if_type: IF_TYPE_ETHERNET_CSMACD,
+                oper_up: true,
+                has_gateway: false,
+                has_real_mac: false,
+                metric: 5,
+                name: "Tailscale".to_string(),
+                description: "Tailscale Tunnel".to_string(),
+            },
+            AdapterCandidate {
+                ip: Ipv4Addr::new(172, 24, 128, 1),
+                if_type: IF_TYPE_ETHERNET_CSMACD,
+                oper_up: true,
+                has_gateway: false,
+                has_real_mac: true,
+                metric: 15,
+                name: "vEthernet (WSL)".to_string(),
+                description: "Hyper-V Virtual Ethernet Adapter".to_string(),
+            },
+            AdapterCandidate {
+                ip: Ipv4Addr::new(192, 168, 31, 88),
+                if_type: IF_TYPE_IEEE80211,
+                oper_up: true,
+                has_gateway: true,
+                has_real_mac: true,
+                metric: 35,
+                name: "WLAN".to_string(),
+                description: "Intel(R) Wi-Fi 6E AX211".to_string(),
+            },
+        ];
+        assert_eq!(
+            select_best_lan_ip(&candidates).as_deref(),
+            Some("192.168.31.88")
+        );
+    }
+
+    #[test]
+    fn parse_run_command_exe_handles_quotes_and_spaces() {
+        assert_eq!(
+            parse_run_command_exe(r#""C:\My Tools\ClipVertex.exe" --silent"#),
+            Some(PathBuf::from(r"C:\My Tools\ClipVertex.exe"))
+        );
+        assert_eq!(
+            parse_run_command_exe(r"D:\Portable\ClipVertex.exe --silent"),
+            Some(PathBuf::from(r"D:\Portable\ClipVertex.exe"))
+        );
+        assert_eq!(parse_run_command_exe("   "), None);
+    }
+
+    #[test]
+    fn wheel_scroll_lines_is_nonzero() {
+        assert!(get_wheel_scroll_lines() > 0);
     }
 }

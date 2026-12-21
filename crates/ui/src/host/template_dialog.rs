@@ -170,6 +170,7 @@ impl TextBuffer {
         TextBufferView {
             text: &self.text,
             cursor: self.cursor,
+            selection: None,
         }
     }
 }

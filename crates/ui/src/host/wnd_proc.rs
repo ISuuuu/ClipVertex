@@ -25,7 +25,7 @@ use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_A,
     VK_C, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F, VK_HOME, VK_LEFT, VK_MENU,
-    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP, VK_V,
+    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP, VK_V, VK_X,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyWindow, GetClassNameW, GetClientRect, GetCursorPos, GetWindowLongPtrW,
@@ -36,7 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
     WM_HOTKEY, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WS_THICKFRAME,
+    WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WS_THICKFRAME,
 };
 
 use crate::contracts::{ActiveOverlay, DraggingSlider, FocusedField, SidebarView, UiCommand};
@@ -533,10 +533,22 @@ fn on_double_click(host: &Rc<RefCell<HostState>>, lparam: LPARAM) {
         let Ok(mut guard) = host.try_borrow_mut() else {
             return;
         };
+        guard.cancel_hover_preview();
+        if let Some(zone) = hit_zone_at_zone(&guard, px, py).cloned() {
+            if let UiCommand::FocusField(field) = zone.command {
+                if guard.focused == field {
+                    if let Some(buf) = guard.focused_buffer_mut() {
+                        if buf.select_all() {
+                            guard.invalidate();
+                        }
+                    }
+                    return;
+                }
+            }
+        }
         if guard.overlay != ActiveOverlay::None {
             return;
         }
-        guard.cancel_hover_preview();
         let id = hit_zone_at_zone(&guard, px, py)
             .and_then(|zone| zone.card_idx)
             .and_then(|index| guard.cards.get(index).map(|card| card.id));
@@ -564,7 +576,18 @@ fn on_mouse_wheel(state: &mut HostState, wparam: WPARAM) {
         return;
     }
     state.cancel_hover_preview();
-    let step = (delta as f32 / 120.0) * 60.0;
+    let page_dip = if !state.hwnd.0.is_null() {
+        let mut rect = RECT::default();
+        if unsafe { GetClientRect(state.hwnd, &mut rect) }.is_ok() {
+            let dip_h = (rect.bottom - rect.top).max(1) as f32 / state.dpi_scale.max(0.5);
+            (dip_h - 140.0).max(120.0)
+        } else {
+            420.0
+        }
+    } else {
+        420.0
+    };
+    let step = state.wheel_scroll_step(delta, page_dip);
     let before = (
         state.list_scroll_y,
         state.settings_scroll_y,
@@ -729,7 +752,34 @@ fn on_key_down(host: &Rc<RefCell<HostState>>, wparam: WPARAM) {
             }
             KeyPostAction::None
         } else if state.focused != FocusedField::None {
-            if control && !alt && key == VK_V.0 {
+            if control && !alt && key == VK_A.0 {
+                if let Some(buf) = state.focused_buffer_mut() {
+                    if buf.select_all() {
+                        state.invalidate();
+                    }
+                }
+                KeyPostAction::None
+            } else if control && !alt && key == VK_C.0 {
+                let selected = state
+                    .focused_buffer_mut()
+                    .and_then(|buf| buf.selected_text().map(str::to_string));
+                if let Some(text) = selected {
+                    let _ = win::clipboard::set_clipboard_text(&text);
+                }
+                KeyPostAction::None
+            } else if control && !alt && key == VK_X.0 {
+                let cut = state.focused_buffer_mut().and_then(|buf| {
+                    let text = buf.selected_text().map(str::to_string)?;
+                    buf.delete_selection();
+                    Some(text)
+                });
+                if let Some(text) = cut {
+                    let _ = win::clipboard::set_clipboard_text(&text);
+                    sync_focused_text_change(state);
+                    state.invalidate();
+                }
+                KeyPostAction::None
+            } else if control && !alt && key == VK_V.0 {
                 if let Some(clip) = win::clipboard::get_clipboard_text() {
                     let multiline = matches!(
                         state.focused,
@@ -800,13 +850,13 @@ fn on_key_down(host: &Rc<RefCell<HostState>>, wparam: WPARAM) {
                 let mut moved = false;
                 if let Some(buf) = state.focused_buffer_mut() {
                     if key == VK_LEFT.0 {
-                        moved = buf.move_left();
+                        moved = buf.move_left_ext(shift);
                     } else if key == VK_RIGHT.0 {
-                        moved = buf.move_right();
+                        moved = buf.move_right_ext(shift);
                     } else if key == VK_HOME.0 {
-                        moved = buf.move_home();
+                        moved = buf.move_home_ext(shift);
                     } else if key == VK_END.0 {
-                        moved = buf.move_end();
+                        moved = buf.move_end_ext(shift);
                     } else if key == VK_DELETE.0 {
                         edited = buf.delete_forward();
                     }
@@ -825,6 +875,10 @@ fn on_key_down(host: &Rc<RefCell<HostState>>, wparam: WPARAM) {
             let on_clipboard_view = state.overlay == ActiveOverlay::None
                 && (!state.is_sidebar() || state.sidebar_view == SidebarView::Clipboard);
             if !on_clipboard_view {
+                return;
+            }
+            if control && !alt && key == b'Z' as u16 {
+                let _ = commands::undo_last_delete(state);
                 return;
             }
             let n = state.cards.len();
@@ -1717,6 +1771,14 @@ pub(crate) unsafe extern "system" fn main_wnd_proc(
                 }
             }
             LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            if let Some(host) = host_from(hwnd) {
+                if let Ok(mut guard) = host.try_borrow_mut() {
+                    guard.refresh_wheel_scroll_lines();
+                }
+            }
+            DefWindowProcW(hwnd, message, wparam, lparam)
         }
         WM_KEYDOWN => {
             if let Some(host) = host_from(hwnd) {

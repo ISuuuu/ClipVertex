@@ -1204,16 +1204,25 @@ impl HostState {
         unregister_hotkey(self.hwnd, MAIN_HOTKEY_ID);
         unregister_hotkey(self.hwnd, EXT_BATCH_HOTKEY_ID);
         let (mods, vk) = parse_main_hotkey(&modifiers, &key);
-        if register_hotkey(self.hwnd, MAIN_HOTKEY_ID, mods, vk).is_err() {
+        let mut main_ok = register_hotkey(self.hwnd, MAIN_HOTKEY_ID, mods, vk).is_ok();
+        if !main_ok {
             let (fallback_mods, fallback_vk) = parse_main_hotkey("Alt", "V");
-            let _ = register_hotkey(self.hwnd, MAIN_HOTKEY_ID, fallback_mods, fallback_vk);
+            main_ok =
+                register_hotkey(self.hwnd, MAIN_HOTKEY_ID, fallback_mods, fallback_vk).is_ok();
             let message = if self.lang == "en-US" {
-                "Hotkey unavailable; using Alt+V"
-            } else {
+                if main_ok {
+                    "Hotkey unavailable; using Alt+V"
+                } else {
+                    "Global hotkey and Alt+V fallback are unavailable"
+                }
+            } else if main_ok {
                 "热键被占用，已回退到 Alt+V"
+            } else {
+                "全局热键与 Alt+V 回退均不可用"
             };
             self.set_toast(message);
         }
+        self.main_hotkey_registered = main_ok;
         let _ = register_hotkey(
             self.hwnd,
             EXT_BATCH_HOTKEY_ID,
@@ -1255,8 +1264,20 @@ impl HostState {
         self.registered_custom_hotkeys = 0;
     }
 
+    /// Returns whether the system tray icon should actually be hidden, keeping
+    /// it visible as a lockout guard if global hotkeys failed in Centered mode.
+    pub fn effective_hide_tray(&self) -> bool {
+        if !self.settings_mgr.settings.hide_tray_and_taskbar {
+            return false;
+        }
+        if !self.main_hotkey_registered && !self.is_sidebar() {
+            return false;
+        }
+        true
+    }
+
     fn create_tray(&mut self) {
-        if self.settings_mgr.settings.hide_tray_and_taskbar {
+        if self.effective_hide_tray() {
             return;
         }
         let tooltip = self.formatted_tray_tooltip();
@@ -1264,7 +1285,15 @@ impl HostState {
     }
 
     pub(crate) fn sync_tray_visibility(&mut self) {
-        if self.settings_mgr.settings.hide_tray_and_taskbar {
+        if self.settings_mgr.settings.hide_tray_and_taskbar && !self.effective_hide_tray() {
+            let message = if self.lang == "en-US" {
+                "Global hotkey unavailable in Centered mode; keeping tray icon to prevent lockout"
+            } else {
+                "全局热键不可用且非贴边模式，已保留系统托盘图标防止无法唤出"
+            };
+            self.set_toast(message);
+        }
+        if self.effective_hide_tray() {
             self.tray = None;
         } else if self.tray.is_none() && !self.config.self_test && !self.hwnd.0.is_null() {
             self.create_tray();
@@ -1469,7 +1498,7 @@ impl HostState {
 
     /// Rebuilds the tray icon after an Explorer restart (`TaskbarCreated`).
     pub(crate) fn rebuild_tray(&mut self) {
-        if self.settings_mgr.settings.hide_tray_and_taskbar {
+        if self.effective_hide_tray() {
             self.tray = None;
             return;
         }
@@ -1492,8 +1521,11 @@ impl HostState {
         }
         attach_clipboard_listener(self.hwnd);
         if !self.config.self_test {
+            if self.settings_mgr.settings.start_with_windows {
+                let _ = win::sys_ctrl::repair_autostart_path_if_needed();
+            }
             self.register_hotkeys();
-            if !self.settings_mgr.settings.hide_tray_and_taskbar {
+            if !self.effective_hide_tray() {
                 self.create_tray();
             }
             unsafe {
@@ -1958,6 +1990,12 @@ impl HostState {
         }
         if !self.config.self_test {
             self.register_hotkeys();
+            if self.settings_mgr.settings.hide_tray_and_taskbar
+                && !self.effective_hide_tray()
+                && self.tray.is_none()
+            {
+                self.sync_tray_visibility();
+            }
         }
         self.restyle_window_styles();
         self.update_tray_tooltip();

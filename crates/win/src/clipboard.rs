@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use domain::card_meta::detect_is_code;
 use domain::models::{sha256_hex, AppSettings};
-use windows::core::PCWSTR;
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HANDLE, HGLOBAL, HWND};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA,
@@ -36,6 +36,9 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::UI::Shell::{DragQueryFileW, DROPFILES, HDROP};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
+};
 
 use crate::com::{ComGuard, HGlobalGuard};
 use crate::window_fx::{get_foreground_app_info, get_window_app_info};
@@ -356,13 +359,60 @@ pub fn clipboard_sequence_number() -> u32 {
 // Clipboard session / format helpers
 // ---------------------------------------------------------------------------
 
+/// Thread-local message-only owner window for `OpenClipboard` so multi-format
+/// `EmptyClipboard` + `SetClipboardData` writes never hit
+/// `ERROR_CLIPBOARD_NOT_OPEN (1418)` (unlike `OpenClipboard(NULL)`).
+struct ClipboardOwnerWindow(HWND);
+
+impl ClipboardOwnerWindow {
+    fn create() -> Self {
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("ClipVertexClipboardOwner"),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                None,
+                None,
+                None,
+            )
+            .unwrap_or_default()
+        };
+        Self(hwnd)
+    }
+
+    fn hwnd(&self) -> HWND {
+        self.0
+    }
+}
+
+impl Drop for ClipboardOwnerWindow {
+    fn drop(&mut self) {
+        if !self.0 .0.is_null() {
+            unsafe {
+                let _ = DestroyWindow(self.0);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static CLIPBOARD_OWNER: ClipboardOwnerWindow = ClipboardOwnerWindow::create();
+}
+
 /// Clipboard open/close RAII session.
 struct ClipboardSession;
 
 impl ClipboardSession {
     fn open() -> Option<Self> {
+        let owner = CLIPBOARD_OWNER.with(ClipboardOwnerWindow::hwnd);
         for _ in 0..5 {
-            if unsafe { OpenClipboard(HWND::default()) }.is_ok() {
+            if unsafe { OpenClipboard(owner) }.is_ok() {
                 return Some(Self);
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -1666,5 +1716,11 @@ mod tests {
         assert!(!is_valid_clipboard_text_byte_len(
             MAX_CLIPBOARD_TEXT_BYTES + 2
         ));
+    }
+
+    #[test]
+    fn clipboard_owner_window_is_created() {
+        let hwnd = CLIPBOARD_OWNER.with(ClipboardOwnerWindow::hwnd);
+        assert!(!hwnd.0.is_null(), "message-only clipboard owner must exist");
     }
 }

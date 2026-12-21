@@ -774,3 +774,151 @@ fn secure_delete_enabled_and_clear_all_scrubs_canary_from_db_and_wal() {
         );
     }
 }
+
+#[test]
+fn managed_image_filename_whitelist() {
+    use domain::database::is_managed_image_filename;
+
+    let sha64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let uuid32 = "0123456789abcdef0123456789abcdef";
+    assert!(is_managed_image_filename(&format!("{sha64}.png")));
+    assert!(is_managed_image_filename(&format!("{sha64}.webp")));
+    assert!(is_managed_image_filename(&format!("{uuid32}.JPG")));
+
+    // User files, uppercase hex, wrong lengths or non-image extensions are rejected.
+    assert!(!is_managed_image_filename("my_photo.png"));
+    assert!(!is_managed_image_filename("ref.png"));
+    assert!(!is_managed_image_filename(&format!(
+        "{}.png",
+        sha64.to_ascii_uppercase()
+    )));
+    assert!(!is_managed_image_filename(&format!("{uuid32}.txt")));
+    assert!(!is_managed_image_filename("noext"));
+}
+
+#[test]
+fn search_shortcut_syntax_filters_app_tag_regex_and_date() {
+    let dir = TempDir::new("search_syntax");
+    let db = DatabaseService::open(&dir).expect("open db");
+    db.clear_all().expect("clear seed cards");
+
+    let mut a = ClipboardItem {
+        item_type: ItemType::Text,
+        content: "hello sk-abc12345 world".to_string(),
+        summary: "hello key".to_string(),
+        source_app: "WeChat".to_string(),
+        source_process: "WeChat.exe".to_string(),
+        custom_tag: "工作".to_string(),
+        created_at: domain::models::now_iso_string(),
+        sha256: "s1".to_string(),
+        ..Default::default()
+    };
+    db.insert_item(&mut a).expect("insert a");
+
+    let mut b = ClipboardItem {
+        item_type: ItemType::Text,
+        content: "old note sk-xyz999".to_string(),
+        summary: "old note".to_string(),
+        source_app: "VS Code".to_string(),
+        source_process: "Code.exe".to_string(),
+        custom_tag: "学习".to_string(),
+        created_at: (chrono::Local::now() - chrono::Duration::days(45))
+            .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, false),
+        sha256: "s2".to_string(),
+        ..Default::default()
+    };
+    db.insert_item(&mut b).expect("insert b");
+
+    let by_app = db
+        .get_items("@wechat", &CategoryFilter::All, 50)
+        .expect("app query");
+    assert_eq!(by_app.len(), 1);
+    assert_eq!(by_app[0].id, a.id);
+
+    let by_tag = db
+        .get_items("#工作", &CategoryFilter::All, 50)
+        .expect("tag query");
+    assert_eq!(by_tag.len(), 1);
+    assert_eq!(by_tag[0].id, a.id);
+
+    let by_regex = db
+        .get_items("/sk-[a-z0-9]+/", &CategoryFilter::All, 50)
+        .expect("regex query");
+    assert_eq!(by_regex.len(), 2);
+
+    let by_today = db
+        .get_items("@today", &CategoryFilter::All, 50)
+        .expect("today query");
+    assert_eq!(by_today.len(), 1);
+    assert_eq!(by_today[0].id, a.id);
+
+    let by_cn_today = db
+        .get_items("@今天", &CategoryFilter::All, 50)
+        .expect("cn today query");
+    assert_eq!(by_cn_today.len(), 1);
+    assert_eq!(by_cn_today[0].id, a.id);
+
+    let by_7d = db
+        .get_items("@7d", &CategoryFilter::All, 50)
+        .expect("7d query");
+    assert_eq!(by_7d.len(), 1);
+    assert_eq!(by_7d[0].id, a.id);
+
+    let by_date_60d = db
+        .get_items("date:60d", &CategoryFilter::All, 50)
+        .expect("60d query");
+    assert_eq!(by_date_60d.len(), 2);
+
+    let combined = db
+        .get_items("@wechat #工作 hello", &CategoryFilter::All, 50)
+        .expect("combined query");
+    assert_eq!(combined.len(), 1);
+    assert_eq!(combined[0].id, a.id);
+
+    // Invalid regex must gracefully degrade to plain text without erroring.
+    let bad_re = db
+        .get_items("/[unclosed", &CategoryFilter::All, 50)
+        .expect("invalid regex degrades");
+    assert!(bad_re.is_empty());
+}
+
+#[test]
+fn restore_items_preserves_metadata_after_delete() {
+    let dir = TempDir::new("restore_items");
+    let db = DatabaseService::open(&dir).expect("open db");
+
+    let mut item = ClipboardItem {
+        item_type: ItemType::Text,
+        content: "important note".to_string(),
+        summary: "important".to_string(),
+        source_app: "Notepad".to_string(),
+        source_process: "notepad.exe".to_string(),
+        created_at: "2026-10-01T08:00:00+08:00".to_string(),
+        is_pinned: true,
+        is_favorite: true,
+        char_count: 14,
+        sha256: "restore-sha-1".to_string(),
+        custom_tag: "重要".to_string(),
+        ocr_text: "ocr sample".to_string(),
+        ocr_status: OcrStatus::Done,
+        ..Default::default()
+    };
+    db.insert_item(&mut item).expect("insert");
+    let snapshot = db.get_item_by_id(item.id).expect("get").expect("exists");
+    db.delete_item(item.id).expect("delete");
+    assert!(db.get_item_by_id(item.id).expect("get gone").is_none());
+
+    let restored = db.restore_items(&[snapshot]).expect("restore");
+    assert_eq!(restored, 1);
+
+    let all = db
+        .get_items("important", &CategoryFilter::All, 10)
+        .expect("list");
+    assert_eq!(all.len(), 1);
+    assert!(all[0].is_pinned);
+    assert!(all[0].is_favorite);
+    assert_eq!(all[0].custom_tag, "重要");
+    assert_eq!(all[0].created_at, "2026-10-01T08:00:00+08:00");
+    assert_eq!(all[0].ocr_text, "ocr sample");
+    assert_eq!(all[0].ocr_status, OcrStatus::Done);
+}

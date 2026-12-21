@@ -21,19 +21,20 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-    VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_V,
+    VK_A, VK_C, VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU, VK_RETURN,
+    VK_RIGHT, VK_SHIFT, VK_V, VK_X,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos, GetWindowLongPtrW,
     IsIconic, IsWindow, KillTimer, LoadCursorW, RegisterClassW, SendMessageW, SetCursor,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW,
-    CS_VREDRAW, GWLP_USERDATA, HTCAPTION, HTCLIENT, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND,
-    SIZE_MINIMIZED, SWP_NOACTIVATE, SWP_NOZORDER, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_DBLCLKS,
+    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCAPTION, HTCLIENT, ICON_BIG, ICON_SMALL, IDC_ARROW,
+    IDC_HAND, SIZE_MINIMIZED, SWP_NOACTIVATE, SWP_NOZORDER, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
     WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT, WM_SETCURSOR, WM_SETICON, WM_SIZE,
-    WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_POPUP,
-    WS_SYSMENU,
+    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT,
+    WM_SETCURSOR, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW,
+    WS_EX_LAYERED, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
 };
 
 use crate::contracts::{ActiveOverlay, DraggingSlider, FocusedField, SidebarView, UiCommand};
@@ -142,7 +143,7 @@ pub fn open_settings_window(host: &Rc<RefCell<HostState>>) {
     };
     SETTINGS_CLASS.call_once(|| {
         let class = WNDCLASSW {
-            style: CS_HREDRAW | CS_VREDRAW,
+            style: CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(settings_wnd_proc),
             hInstance: instance.into(),
             hIcon: app_icon.unwrap_or_default(),
@@ -597,7 +598,7 @@ fn on_settings_mouse_wheel(host: &Rc<RefCell<HostState>>, hwnd: HWND, wparam: WP
     let Ok(mut guard) = host.try_borrow_mut() else {
         return;
     };
-    let step = (delta as f32 / 120.0) * 60.0;
+    let step = guard.wheel_scroll_step(delta, SETTINGS_WIN_DIP_H - 80.0);
     let max_scroll = guard.settings_win.layout.settings_max_scroll.max(0.0);
     let next = (guard.settings_scroll_y - step).clamp(0.0, max_scroll);
     if (next - guard.settings_scroll_y).abs() > 0.01 {
@@ -611,6 +612,7 @@ fn on_settings_mouse_wheel(host: &Rc<RefCell<HostState>>, hwnd: HWND, wparam: WP
 fn on_settings_key_down(host: &Rc<RefCell<HostState>>, hwnd: HWND, wparam: WPARAM) {
     let key = wparam.0 as u16;
     let control = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
+    let shift = unsafe { (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 };
     let alt = unsafe { (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 };
 
     let should_destroy = {
@@ -631,7 +633,24 @@ fn on_settings_key_down(host: &Rc<RefCell<HostState>>, hwnd: HWND, wparam: WPARA
                 true
             }
         } else if state.focused == FocusedField::Blacklist {
-            if control && !alt && key == VK_V.0 {
+            if control && !alt && key == VK_A.0 {
+                if state.blacklist.select_all() {
+                    state.invalidate();
+                }
+            } else if control && !alt && key == VK_C.0 {
+                if let Some(text) = state.blacklist.selected_text() {
+                    let _ = win::clipboard::set_clipboard_text(text);
+                }
+            } else if control && !alt && key == VK_X.0 {
+                if let Some(text) = state.blacklist.selected_text().map(str::to_string) {
+                    let _ = win::clipboard::set_clipboard_text(&text);
+                    state.blacklist.delete_selection();
+                    state.settings_mgr.settings.custom_privacy_blacklist =
+                        state.blacklist.text.clone();
+                    state.mark_settings_dirty();
+                    state.invalidate();
+                }
+            } else if control && !alt && key == VK_V.0 {
                 if let Some(clip) = win::clipboard::get_clipboard_text() {
                     let clean = clip.replace(['\r', '\n'], " ");
                     state.blacklist.insert_str(&clean);
@@ -647,13 +666,13 @@ fn on_settings_key_down(host: &Rc<RefCell<HostState>>, hwnd: HWND, wparam: WPARA
                 let mut edited = false;
                 let mut moved = false;
                 if key == VK_LEFT.0 {
-                    moved = state.blacklist.move_left();
+                    moved = state.blacklist.move_left_ext(shift);
                 } else if key == VK_RIGHT.0 {
-                    moved = state.blacklist.move_right();
+                    moved = state.blacklist.move_right_ext(shift);
                 } else if key == VK_HOME.0 {
-                    moved = state.blacklist.move_home();
+                    moved = state.blacklist.move_home_ext(shift);
                 } else if key == VK_END.0 {
-                    moved = state.blacklist.move_end();
+                    moved = state.blacklist.move_end_ext(shift);
                 } else if key == VK_DELETE.0 {
                     edited = state.blacklist.delete_forward();
                 }
@@ -780,6 +799,22 @@ unsafe extern "system" fn settings_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_LBUTTONDBLCLK => {
+            if let Some(host) = settings_host_from(hwnd) {
+                if let Ok(mut guard) = host.try_borrow_mut() {
+                    let (px, py) = (low_word(lparam), high_word(lparam));
+                    if let Some(zone) = hit_zone_at(&guard, px, py) {
+                        if zone.command == UiCommand::FocusField(FocusedField::Blacklist)
+                            && guard.focused == FocusedField::Blacklist
+                            && guard.blacklist.select_all()
+                        {
+                            guard.invalidate();
+                        }
+                    }
+                }
+            }
+            LRESULT(0)
+        }
         WM_MOUSEMOVE => {
             if let Some(host) = settings_host_from(hwnd) {
                 on_settings_mouse_move(&host, hwnd, lparam);
@@ -813,6 +848,14 @@ unsafe extern "system" fn settings_wnd_proc(
                 on_settings_mouse_wheel(&host, hwnd, wparam);
             }
             LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            if let Some(host) = settings_host_from(hwnd) {
+                if let Ok(mut guard) = host.try_borrow_mut() {
+                    guard.refresh_wheel_scroll_lines();
+                }
+            }
+            DefWindowProcW(hwnd, message, wparam, lparam)
         }
         WM_KEYDOWN => {
             if let Some(host) = settings_host_from(hwnd) {

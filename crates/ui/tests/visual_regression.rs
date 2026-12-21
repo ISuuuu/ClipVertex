@@ -512,6 +512,7 @@ impl Variant {
         let buf = |text: &'a str| TextBufferView {
             text,
             cursor: text.chars().count(),
+            selection: None,
         };
         let media = MediaView {
             has_media: true,

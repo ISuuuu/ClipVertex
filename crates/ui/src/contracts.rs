@@ -147,6 +147,7 @@ impl BoolSetting {
 pub struct TextBufferView<'a> {
     pub text: &'a str,
     pub cursor: usize,
+    pub selection: Option<(usize, usize)>,
 }
 
 impl<'a> TextBufferView<'a> {

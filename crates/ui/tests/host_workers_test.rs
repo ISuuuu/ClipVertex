@@ -475,18 +475,22 @@ fn gc_removes_only_orphan_images() {
     let mut harness = Harness::new("gc");
     let images = harness.images_dir();
     let keep = harness.write_png("keep.png", 4, 4);
-    let orphan = harness.write_png("orphan.png", 4, 4);
+    let orphan_name = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png";
+    let orphan = harness.write_png(orphan_name, 4, 4);
+    let user_photo = harness.write_png("user_photo.png", 4, 4);
     harness.insert_image("keep.png");
 
     // `collect_orphan_image_paths` skips files younger than the grace window.
     let old = SystemTime::now() - Duration::from_secs(3_600);
-    let file = fs::File::options()
-        .write(true)
-        .open(&orphan)
-        .expect("open orphan");
-    file.set_times(fs::FileTimes::new().set_modified(old))
-        .expect("age the orphan file");
-    drop(file);
+    for path in [&orphan, &user_photo] {
+        let file = fs::File::options()
+            .write(true)
+            .open(path)
+            .expect("open aged image");
+        file.set_times(fs::FileTimes::new().set_modified(old))
+            .expect("age the image file");
+        drop(file);
+    }
 
     harness
         .pool_mut()
@@ -507,6 +511,10 @@ fn gc_removes_only_orphan_images() {
     assert_eq!(removed, 1);
     assert!(!orphan.exists(), "the orphan must be deleted");
     assert!(keep.exists(), "a referenced image must be kept");
+    assert!(
+        user_photo.exists(),
+        "a non-managed user image filename must never be deleted by GC"
+    );
     assert!(images.is_dir());
 }
 
@@ -745,7 +753,8 @@ fn persist_clipboard_prunes_old_unprotected_items_and_triggers_gc() {
         .set_gc_debounce(Duration::from_millis(20));
     harness.pool_mut().set_max_history_count(2);
 
-    let stale_path = harness.write_png("stale.png", 4, 4);
+    let stale_name = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.png";
+    let stale_path = harness.write_png(stale_name, 4, 4);
     let old = SystemTime::now() - Duration::from_secs(3_600);
     let file = fs::File::options()
         .write(true)
@@ -757,7 +766,7 @@ fn persist_clipboard_prunes_old_unprotected_items_and_triggers_gc() {
 
     let mut stale_item = ClipboardItem {
         item_type: ItemType::Image,
-        content: "images/stale.png".to_string(),
+        content: format!("images/{stale_name}"),
         summary: "[截图/图片] 0.1 KB".to_string(),
         created_at: "2020-01-01T00:00:00Z".to_string(),
         sha256: "sha-stale-img".to_string(),
@@ -839,7 +848,8 @@ fn prune_expired_worker_deletes_old_unprotected_items_and_gcs_images() {
     harness
         .pool_mut()
         .set_gc_debounce(Duration::from_millis(20));
-    let stale_path = harness.write_png("expired_stale.png", 4, 4);
+    let stale_name = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.png";
+    let stale_path = harness.write_png(stale_name, 4, 4);
     let old = SystemTime::now() - Duration::from_secs(3_600);
     let file = fs::File::options()
         .write(true)
@@ -854,7 +864,7 @@ fn prune_expired_worker_deletes_old_unprotected_items_and_gcs_images() {
 
     let mut old_img = ClipboardItem {
         item_type: ItemType::Image,
-        content: "images/expired_stale.png".to_string(),
+        content: format!("images/{stale_name}"),
         summary: "[截图/图片] 0.1 KB".to_string(),
         created_at: old_ts.clone(),
         sha256: "sha-expired-img".to_string(),

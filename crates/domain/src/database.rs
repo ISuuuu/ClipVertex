@@ -21,7 +21,8 @@ use std::str::FromStr;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
-use chrono::Local;
+use chrono::{DateTime, Local, TimeZone};
+use regex::{Regex, RegexBuilder};
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
 use uuid::Uuid;
 
@@ -165,21 +166,40 @@ impl DatabaseService {
     ) -> CoreResult<Vec<ClipboardItem>> {
         let guard = self.lock();
         let storage = guard.storage_dir.clone();
-        let trimmed_search = search.trim();
-        let has_search = !trimmed_search.is_empty();
-        let search_lower = trimmed_search.to_lowercase();
+        let parsed = parse_search_query(search);
+        let has_plain_search = !parsed.plain_terms.is_empty();
+        let has_post_filter = !parsed.regex_filters.is_empty() || parsed.since_cutoff.is_some();
+        let plain_lower: Vec<String> = parsed
+            .plain_terms
+            .iter()
+            .map(|t| t.to_lowercase())
+            .collect();
 
         let mut conditions: Vec<String> = Vec::new();
         let mut bind_vals: Vec<String> = Vec::new();
 
-        if has_search {
+        for term in &parsed.plain_terms {
             let idx = bind_vals.len() + 1;
             conditions.push(format!(
                 "(Content LIKE ?{idx} ESCAPE '\\' OR Summary LIKE ?{idx} ESCAPE '\\' \
                  OR SourceApp LIKE ?{idx} ESCAPE '\\' OR CustomTag LIKE ?{idx} ESCAPE '\\' \
                  OR OcrText LIKE ?{idx} ESCAPE '\\')"
             ));
-            bind_vals.push(format!("%{}%", escape_like(trimmed_search)));
+            bind_vals.push(format!("%{}%", escape_like(term)));
+        }
+
+        for app in &parsed.app_filters {
+            let idx = bind_vals.len() + 1;
+            conditions.push(format!(
+                "(SourceApp LIKE ?{idx} ESCAPE '\\' OR SourceProcess LIKE ?{idx} ESCAPE '\\')"
+            ));
+            bind_vals.push(format!("%{}%", escape_like(app)));
+        }
+
+        for tag in &parsed.tag_filters {
+            let idx = bind_vals.len() + 1;
+            conditions.push(format!("CustomTag LIKE ?{idx} ESCAPE '\\'"));
+            bind_vals.push(format!("%{}%", escape_like(tag)));
         }
 
         match category {
@@ -208,8 +228,12 @@ impl DatabaseService {
             format!("WHERE {}", conditions.join(" AND "))
         };
 
+        let sql_limit = if has_post_filter {
+            limit.saturating_mul(8).max(2000).min(i64::MAX as usize) as i64
+        } else {
+            limit.min(i64::MAX as usize) as i64
+        };
         let limit_idx = bind_vals.len() + 1;
-        let limit_val = limit.min(i64::MAX as usize) as i64;
         let sql = format!(
             "SELECT {ITEM_COLUMNS} FROM ClipboardItems {where_clause} \
              ORDER BY IsPinned DESC, CreatedAt DESC, Id DESC LIMIT ?{limit_idx}"
@@ -220,20 +244,48 @@ impl DatabaseService {
             .iter()
             .map(|s| s as &dyn rusqlite::ToSql)
             .collect();
-        params_refs.push(&limit_val);
+        params_refs.push(&sql_limit);
         let rows = stmt.query_map(params_refs.as_slice(), |row| read_item_row(row, &storage))?;
 
         let mut out = Vec::new();
         for r in rows {
             let mut it = r?;
-            if it.is_image()
-                && has_search
-                && !it.ocr_text.trim().is_empty()
-                && it.ocr_text.to_lowercase().contains(&search_lower)
-            {
-                it.is_ocr_keyword_matched = true;
+            if let Some(cutoff) = parsed.since_cutoff {
+                let Some(dt) = parse_iso_datetime(&it.created_at) else {
+                    continue;
+                };
+                if dt < cutoff {
+                    continue;
+                }
+            }
+            if !parsed.regex_filters.is_empty() {
+                let all_match = parsed.regex_filters.iter().all(|re| {
+                    re.is_match(&it.content)
+                        || re.is_match(&it.summary)
+                        || re.is_match(&it.ocr_text)
+                        || re.is_match(&it.source_app)
+                        || re.is_match(&it.custom_tag)
+                });
+                if !all_match {
+                    continue;
+                }
+            }
+            if it.is_image() && !it.ocr_text.trim().is_empty() {
+                let ocr_lower = it.ocr_text.to_lowercase();
+                let plain_ocr_hit =
+                    has_plain_search && plain_lower.iter().any(|t| ocr_lower.contains(t));
+                let regex_ocr_hit = parsed
+                    .regex_filters
+                    .iter()
+                    .any(|re| re.is_match(&it.ocr_text));
+                if plain_ocr_hit || regex_ocr_hit {
+                    it.is_ocr_keyword_matched = true;
+                }
             }
             out.push(it);
+            if out.len() >= limit {
+                break;
+            }
         }
         Ok(out)
     }
@@ -825,7 +877,11 @@ impl DatabaseService {
                 let Some(name) = path.file_name() else {
                     continue;
                 };
-                if referenced.contains(&name.to_string_lossy().to_ascii_lowercase()) {
+                let name_str = name.to_string_lossy();
+                if !is_managed_image_filename(&name_str) {
+                    continue;
+                }
+                if referenced.contains(&name_str.to_ascii_lowercase()) {
                     continue;
                 }
                 if let Ok(md) = entry.metadata() {
@@ -839,6 +895,152 @@ impl DatabaseService {
         }
         Ok(orphans)
     }
+
+    /// Re-inserts previously deleted clipboard items in a single transaction,
+    /// preserving timestamps, pin/favorite state, tags, OCR metadata and hashes.
+    pub fn restore_items(&self, items: &[ClipboardItem]) -> CoreResult<usize> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let mut guard = self.lock();
+        let tx = guard.conn.transaction()?;
+        let mut restored = 0usize;
+        for item in items {
+            tx.execute(
+                "INSERT INTO ClipboardItems
+                 (ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned,
+                  CharCount, Sha256, CustomTag, OcrText, OcrStatus, SourceIcon, IsFavorite)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                params![
+                    item.item_type.as_str(),
+                    item.content,
+                    item.summary,
+                    item.source_app,
+                    item.source_process,
+                    item.created_at,
+                    item.is_pinned as i32,
+                    item.char_count,
+                    item.sha256,
+                    item.custom_tag,
+                    item.ocr_text,
+                    item.ocr_status.as_str(),
+                    item.source_icon,
+                    item.is_favorite as i32,
+                ],
+            )?;
+            restored += 1;
+        }
+        tx.commit()?;
+        Ok(restored)
+    }
+}
+
+/// Returns `true` only for filenames matching ClipVertex's own image naming
+/// convention: lowercase 64-char SHA-256 hex or 32-char UUID hex with an image
+/// extension. Prevents orphan GC from deleting user files if a custom storage
+/// directory already contains an `images/` folder.
+pub fn is_managed_image_filename(name: &str) -> bool {
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    let ext_lower = ext.to_ascii_lowercase();
+    if !matches!(
+        ext_lower.as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
+    ) {
+        return false;
+    }
+    if stem.len() != 64 && stem.len() != 32 {
+        return false;
+    }
+    stem.bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+#[derive(Default)]
+struct ParsedSearchQuery {
+    plain_terms: Vec<String>,
+    app_filters: Vec<String>,
+    tag_filters: Vec<String>,
+    regex_filters: Vec<Regex>,
+    since_cutoff: Option<DateTime<Local>>,
+}
+
+fn parse_days_spec(raw: &str) -> Option<u32> {
+    let lower = raw.to_ascii_lowercase();
+    if lower == "today" || raw == "今天" {
+        return Some(0);
+    }
+    let num_str = lower.strip_suffix('d').or_else(|| raw.strip_suffix('天'))?;
+    let days: u32 = num_str.parse().ok()?;
+    (1..=3650).contains(&days).then_some(days)
+}
+
+fn cutoff_for_days(days: u32) -> Option<DateTime<Local>> {
+    let now = Local::now();
+    if days == 0 {
+        let naive = now.date_naive().and_hms_opt(0, 0, 0)?;
+        Local.from_local_datetime(&naive).earliest()
+    } else {
+        Some(now - chrono::Duration::days(i64::from(days)))
+    }
+}
+
+fn parse_search_query(raw: &str) -> ParsedSearchQuery {
+    let mut parsed = ParsedSearchQuery::default();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return parsed;
+    }
+    if trimmed.len() >= 3 && trimmed.starts_with('/') && trimmed.ends_with('/') {
+        let pattern = &trimmed[1..trimmed.len() - 1];
+        if !pattern.is_empty() {
+            if let Ok(re) = RegexBuilder::new(pattern)
+                .case_insensitive(true)
+                .size_limit(256 * 1024)
+                .build()
+            {
+                parsed.regex_filters.push(re);
+                return parsed;
+            }
+        }
+    }
+
+    for token in trimmed.split_whitespace() {
+        if let Some(rest) = token.strip_prefix('@') {
+            if rest.is_empty() {
+                continue;
+            }
+            if let Some(days) = parse_days_spec(rest) {
+                parsed.since_cutoff = cutoff_for_days(days);
+            } else {
+                parsed.app_filters.push(rest.to_string());
+            }
+        } else if let Some(rest) = token.strip_prefix("date:") {
+            if let Some(days) = parse_days_spec(rest) {
+                parsed.since_cutoff = cutoff_for_days(days);
+            } else {
+                parsed.plain_terms.push(token.to_string());
+            }
+        } else if let Some(rest) = token.strip_prefix('#') {
+            if !rest.is_empty() {
+                parsed.tag_filters.push(rest.to_string());
+            }
+        } else if token.len() >= 3 && token.starts_with('/') && token.ends_with('/') {
+            let pattern = &token[1..token.len() - 1];
+            match RegexBuilder::new(pattern)
+                .case_insensitive(true)
+                .size_limit(256 * 1024)
+                .build()
+            {
+                Ok(re) => parsed.regex_filters.push(re),
+                Err(_) => parsed.plain_terms.push(token.to_string()),
+            }
+        } else {
+            parsed.plain_terms.push(token.to_string());
+        }
+    }
+    parsed
 }
 
 fn open_inner(storage_dir: &Path) -> CoreResult<DbInner> {

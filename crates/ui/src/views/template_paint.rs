@@ -84,6 +84,7 @@ pub fn paint_template_dialog(
         let field = fields.get(i).copied().unwrap_or(TextBufferView {
             text: "",
             cursor: 0,
+            selection: None,
         });
         let tr_r = RectF::new(fr.x + 10.0, fr.y, fr.w - 20.0, fr.h);
         if !field.text.is_empty() {
