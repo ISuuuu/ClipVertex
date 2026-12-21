@@ -9,6 +9,7 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::Path;
+use std::time::Duration;
 
 use domain::models::{BackdropMode, MonitorStrategy};
 use windows::core::PWSTR;
@@ -29,15 +30,19 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
+    VK_MENU,
+};
 use windows::Win32::UI::Shell::{
     ITaskbarList, SHQueryUserNotificationState, TaskbarList, QUNS_PRESENTATION_MODE,
     QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, BringWindowToTop, EnumChildWindows, GetClassNameW, GetCursorPos,
-    GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, SetForegroundWindow,
-    SetWindowLongPtrW, ShowWindow, ASFW_ANY, GWL_EXSTYLE, SW_RESTORE, SW_SHOW, WS_EX_NOACTIVATE,
+    BringWindowToTop, EnumChildWindows, GetClassNameW, GetCursorPos, GetForegroundWindow,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow,
+    IsIconic, IsWindow, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, SwitchToThisWindow,
+    GWL_EXSTYLE, SW_RESTORE, SW_SHOW, WS_EX_NOACTIVATE,
 };
 
 /// Monitor rectangle plus its effective DPI scaling.
@@ -395,11 +400,39 @@ pub fn is_window_alive(hwnd: HWND) -> bool {
     unsafe { IsWindow(hwnd).as_bool() && !IsHungAppWindow(hwnd).as_bool() }
 }
 
-/// Brings a foreign window to the foreground without attaching input queues.
+/// Last-resort foreground activation: wraps `SetForegroundWindow` in a
+/// synthetic Alt press so the shell treats this process as the source of the
+/// latest input event (the unlock condition documented for
+/// `SetForegroundWindow`). The Alt keyup is sent *after* the switch so the
+/// target never sees a complete press/release pair — a full tap would
+/// otherwise activate its menu bar and could swallow the paste keystroke.
+fn set_foreground_with_alt_unlock(target: HWND) -> bool {
+    let key = |flags: KEYBD_EVENT_FLAGS| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VK_MENU,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    };
+    unsafe {
+        let _ = SendInput(&[key(KEYBD_EVENT_FLAGS(0))], size_of::<INPUT>() as i32);
+        let _ = SetForegroundWindow(target);
+        let _ = SendInput(&[key(KEYEVENTF_KEYUP)], size_of::<INPUT>() as i32);
+        GetForegroundWindow() == target
+    }
+}
+
+/// Brings a window to the foreground without attaching input queues.
 ///
 /// Attaching to a hung process would block ClipVertex forever (audit R-04), so a
-/// hung target is rejected up front and restoration uses the documented
-/// `AllowSetForegroundWindow` -> `ShowWindow` -> `SetForegroundWindow` chain.
+/// hung target is rejected up front. When Windows refuses `SetForegroundWindow`
+/// for a background caller (common right after a global hotkey or tray
+/// callback), the window would otherwise stay visible but inactive and keep
+/// receiving neither keyboard focus nor mouse wheel messages; fall back to the
+/// shell's own window switch and finally to an Alt-sandwiched unlock instead.
 pub fn bring_window_to_front(target: HWND) -> bool {
     if target.0.is_null() || !unsafe { IsWindow(target).as_bool() } {
         return false;
@@ -408,7 +441,6 @@ pub fn bring_window_to_front(target: HWND) -> bool {
         return false;
     }
     unsafe {
-        let _ = AllowSetForegroundWindow(ASFW_ANY);
         if IsIconic(target).as_bool() {
             let _ = ShowWindow(target, SW_RESTORE);
         } else {
@@ -416,7 +448,21 @@ pub fn bring_window_to_front(target: HWND) -> bool {
         }
         let _ = BringWindowToTop(target);
         let _ = SetForegroundWindow(target);
-        GetForegroundWindow() == target
+        if GetForegroundWindow() == target {
+            return true;
+        }
+        // The foreground change can lag briefly behind the call; give it a
+        // moment to settle before escalating so a successful activation is not
+        // misread as a failure and needlessly followed by an Alt injection.
+        std::thread::sleep(Duration::from_millis(15));
+        if GetForegroundWindow() == target {
+            return true;
+        }
+        SwitchToThisWindow(target, true);
+        if GetForegroundWindow() == target {
+            return true;
+        }
+        set_foreground_with_alt_unlock(target)
     }
 }
 
