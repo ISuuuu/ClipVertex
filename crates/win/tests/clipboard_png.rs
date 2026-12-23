@@ -8,7 +8,9 @@ use std::collections::BTreeSet;
 use std::fs;
 
 use win::clipboard::{
-    build_dib_bytes, decode_image_bytes_to_bgra, encode_bgra_to_png, parse_dib_bytes,
+    build_cf_html_bytes, build_dib_bytes, cf_html_format, cf_png_format, cf_rtf_format,
+    decode_image_bytes_to_bgra, encode_bgra_to_png, extract_html_fragment, parse_dib_bytes,
+    validate_png_dimensions,
 };
 use win::com::ComGuard;
 
@@ -159,4 +161,174 @@ fn dib_32bpp_rejects_oversized_bi_clr_used_before_allocating() {
     dib[14..16].copy_from_slice(&32u16.to_le_bytes());
     dib[32..36].copy_from_slice(&0x2000_0000u32.to_le_bytes());
     assert!(parse_dib_bytes(&dib).is_err());
+}
+
+#[test]
+fn cf_html_roundtrip_handles_multibyte_utf8_and_nul() {
+    let fragment = "<p>你好，<b>ClipVertex</b> 🚀 &amp; 中文</p>";
+    let cf_html = build_cf_html_bytes(fragment);
+    assert_eq!(cf_html.last().copied(), Some(0));
+    assert!(cf_html.starts_with(b"Version:0.9\r\nStartHTML:"));
+
+    let extracted = extract_html_fragment(&cf_html).expect("extract html fragment");
+    assert_eq!(extracted, fragment);
+
+    let without_nul = &cf_html[..cf_html.len() - 1];
+    assert_eq!(
+        extract_html_fragment(without_nul).as_deref(),
+        Some(fragment)
+    );
+}
+
+#[test]
+fn cf_html_header_offsets_are_fixed_ten_digits_and_byte_accurate() {
+    let fragment = "<span>字节偏移测试</span>";
+    let cf_html = build_cf_html_bytes(fragment);
+    let text = std::str::from_utf8(&cf_html[..cf_html.len() - 1]).expect("utf8");
+
+    let mut headers = std::collections::HashMap::new();
+    for line in text.lines() {
+        if line.starts_with('<') {
+            break;
+        }
+        let (k, v) = line.split_once(':').expect("header colon");
+        headers.insert(k, v);
+    }
+
+    for key in ["StartHTML", "EndHTML", "StartFragment", "EndFragment"] {
+        let val = headers.get(key).expect(key);
+        assert_eq!(val.len(), 10, "{key} must be 10 decimal digits");
+        assert!(val.bytes().all(|b| b.is_ascii_digit()));
+    }
+
+    let start_frag: usize = headers["StartFragment"].parse().unwrap();
+    let end_frag: usize = headers["EndFragment"].parse().unwrap();
+    assert_eq!(&text.as_bytes()[start_frag..end_frag], fragment.as_bytes());
+}
+
+#[test]
+fn cf_html_truncated_and_out_of_bounds_offsets_never_panic() {
+    assert!(extract_html_fragment(b"").is_none());
+    assert!(extract_html_fragment(b"\0\0\0").is_none());
+
+    let full = build_cf_html_bytes("<div>你好世界</div>");
+    for len in 0..full.len() {
+        let _ = extract_html_fragment(&full[..len]);
+    }
+
+    let oob =
+        b"Version:0.9\r\nStartFragment:0000000999\r\nEndFragment:0000001200\r\n<html></html>\0";
+    assert!(extract_html_fragment(oob).is_none());
+
+    let inverted =
+        b"Version:0.9\r\nStartFragment:0000000080\r\nEndFragment:0000000060\r\n<html></html>\0";
+    assert!(extract_html_fragment(inverted).is_none());
+
+    let garbage = b"Version:0.9\r\nStartFragment:abc\r\nEndFragment:xyz\r\n<html></html>\0";
+    assert!(extract_html_fragment(garbage).is_none());
+}
+
+#[test]
+fn cf_html_falls_back_to_markers_when_offsets_invalid_or_split_utf8() {
+    let with_bad_offsets = b"Version:0.9\r\n\
+StartFragment:0000009999\r\n\
+EndFragment:0000010000\r\n\
+<html><body><!--StartFragment--><b>fallback \xe4\xb8\xad\xe6\x96\x87</b><!--EndFragment--></body></html>\0";
+    assert_eq!(
+        extract_html_fragment(with_bad_offsets).as_deref(),
+        Some("<b>fallback 中文</b>")
+    );
+
+    let without_header =
+        b"<html><body><!--StartFragment--><em>marker</em><!--EndFragment--></body></html>";
+    assert_eq!(
+        extract_html_fragment(without_header).as_deref(),
+        Some("<em>marker</em>")
+    );
+
+    // Build a payload whose StartFragment lands inside a multi-byte UTF-8 sequence.
+    let mut split_utf8 = build_cf_html_bytes("中文内容");
+    let header_end = split_utf8
+        .windows(16)
+        .position(|w| w == b"StartFragment:00")
+        .expect("StartFragment header")
+        + "StartFragment:".len();
+    let orig: usize = std::str::from_utf8(&split_utf8[header_end..header_end + 10])
+        .unwrap()
+        .parse()
+        .unwrap();
+    let shifted = format!("{:010}", orig + 1);
+    split_utf8[header_end..header_end + 10].copy_from_slice(shifted.as_bytes());
+    assert_eq!(
+        extract_html_fragment(&split_utf8).as_deref(),
+        Some("中文内容")
+    );
+
+    let empty_markers = b"<html><body><!--StartFragment--><!--EndFragment--></body></html>";
+    assert!(extract_html_fragment(empty_markers).is_none());
+}
+
+#[test]
+fn validate_png_dimensions_preserves_alpha_and_tolerates_padding() {
+    let _com = ComGuard::mta();
+    let width = 4u32;
+    let height = 3u32;
+    let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+    for i in 0..(width * height) {
+        let alpha = if i % 2 == 0 { 0u8 } else { 128u8 };
+        pixels.extend_from_slice(&[10, 20, 30, alpha]);
+    }
+
+    let png = encode_bgra_to_png(width, height, &pixels).expect("encode transparent png");
+    assert_eq!(validate_png_dimensions(&png), Some((width, height)));
+
+    let decoded = decode_image_bytes_to_bgra(&png).expect("decode transparent png");
+    assert_eq!(
+        decoded.bgra[3], 0,
+        "fully transparent pixel must be preserved"
+    );
+    assert_eq!(
+        decoded.bgra[7], 128,
+        "semi-transparent alpha must be preserved"
+    );
+
+    let mut padded = png.clone();
+    padded.extend_from_slice(&[0u8; 24]);
+    assert_eq!(validate_png_dimensions(&padded), Some((width, height)));
+}
+
+#[test]
+fn validate_png_dimensions_rejects_invalid_and_truncated_png() {
+    let _com = ComGuard::mta();
+    assert!(validate_png_dimensions(&[]).is_none());
+    assert!(validate_png_dimensions(b"not a png at all").is_none());
+    assert!(validate_png_dimensions(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]).is_none());
+
+    let pixels = sample_bgra(6, 5);
+    let png = encode_bgra_to_png(6, 5, &pixels).expect("encode png");
+    for len in 0..png.len() {
+        assert!(
+            validate_png_dimensions(&png[..len]).is_none(),
+            "truncated PNG of length {len} (full {}) must be rejected",
+            png.len()
+        );
+    }
+
+    // Wrong magic even if remainder is intact.
+    let mut bad_magic = png;
+    bad_magic[0] = 0x00;
+    assert!(validate_png_dimensions(&bad_magic).is_none());
+}
+
+#[test]
+fn cached_rich_clipboard_formats_are_stable() {
+    let html = cf_html_format().expect("HTML Format");
+    let rtf = cf_rtf_format().expect("Rich Text Format");
+    let png = cf_png_format().expect("PNG");
+    assert_eq!(cf_html_format(), Some(html));
+    assert_eq!(cf_rtf_format(), Some(rtf));
+    assert_eq!(cf_png_format(), Some(png));
+    assert_ne!(html, rtf);
+    assert_ne!(html, png);
+    assert_ne!(rtf, png);
 }
