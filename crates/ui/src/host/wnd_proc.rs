@@ -408,11 +408,33 @@ fn on_mouse_move(host: &Rc<RefCell<HostState>>, wparam: WPARAM, lparam: LPARAM) 
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CardTriggerAction {
+    None,
+    Copy,
+    Paste,
+}
+
+fn card_click_action(
+    behavior: domain::models::CardClickBehavior,
+    is_double_click: bool,
+) -> CardTriggerAction {
+    use domain::models::CardClickBehavior;
+    match (behavior, is_double_click) {
+        (CardClickBehavior::SingleClickPaste, false)
+        | (CardClickBehavior::DoubleClickPaste, true) => CardTriggerAction::Paste,
+        (CardClickBehavior::SingleClickCopy, false)
+        | (CardClickBehavior::DoubleClickCopy, true) => CardTriggerAction::Copy,
+        _ => CardTriggerAction::None,
+    }
+}
+
 fn on_left_button_down(host: &Rc<RefCell<HostState>>, lparam: LPARAM) {
     let (px, py) = (low_word(lparam), high_word(lparam));
     let ctrl = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
     let shift = unsafe { (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 };
     let mut pending: Option<UiCommand> = None;
+    let mut pending_card_action: Option<(i64, CardTriggerAction)> = None;
     let mut capture_hwnd: Option<HWND> = None;
     {
         let Ok(mut guard) = host.try_borrow_mut() else {
@@ -451,6 +473,26 @@ fn on_left_button_down(host: &Rc<RefCell<HostState>>, lparam: LPARAM) {
                     state.toggle_multi_select_card(idx);
                     state.invalidate();
                 }
+                UiCommand::SelectCard(idx)
+                    if state.overlay == ActiveOverlay::None
+                        && (!state.is_sidebar()
+                            || state.sidebar_view == SidebarView::Clipboard) =>
+                {
+                    let action = card_click_action(
+                        state.settings_mgr.settings.effective_click_behavior(),
+                        false,
+                    );
+                    if action != CardTriggerAction::None {
+                        if let Some(card_id) = state.cards.get(idx).map(|card| card.id) {
+                            pending_card_action = Some((card_id, action));
+                        }
+                    } else if let Some(ci) = zone.card_idx {
+                        if let Some(card_id) = state.cards.get(ci).map(|card| card.id) {
+                            state.drag_start = Some((px, py, card_id));
+                        }
+                    }
+                    pending = Some(UiCommand::SelectCard(idx));
+                }
                 other => {
                     if let Some(ci) = zone.card_idx {
                         if let Some(card_id) = state.cards.get(ci).map(|card| card.id) {
@@ -475,6 +517,13 @@ fn on_left_button_down(host: &Rc<RefCell<HostState>>, lparam: LPARAM) {
     if let Some(command) = pending {
         if command != UiCommand::None {
             commands::dispatch(host, command);
+        }
+    }
+    if let Some((card_id, action)) = pending_card_action {
+        match action {
+            CardTriggerAction::Paste => commands::paste_card(host, card_id, false),
+            CardTriggerAction::Copy => commands::copy_card(host, card_id, false),
+            CardTriggerAction::None => {}
         }
     }
 }
@@ -539,7 +588,7 @@ fn on_right_button_up(host: &Rc<RefCell<HostState>>, lparam: LPARAM) {
 
 fn on_double_click(host: &Rc<RefCell<HostState>>, lparam: LPARAM) {
     let (px, py) = (low_word(lparam), high_word(lparam));
-    let (card_id, paste) = {
+    let (card_id, action) = {
         let Ok(mut guard) = host.try_borrow_mut() else {
             return;
         };
@@ -562,18 +611,14 @@ fn on_double_click(host: &Rc<RefCell<HostState>>, lparam: LPARAM) {
         let id = hit_zone_at_zone(&guard, px, py)
             .and_then(|zone| zone.card_idx)
             .and_then(|index| guard.cards.get(index).map(|card| card.id));
-        let paste = guard
-            .settings_mgr
-            .settings
-            .double_click_action
-            .to_ascii_lowercase()
-            .contains("paste");
-        (id, paste)
+        let action =
+            card_click_action(guard.settings_mgr.settings.effective_click_behavior(), true);
+        (id, action)
     };
-    match card_id {
-        Some(id) if paste => commands::paste_card(host, id, false),
-        Some(id) => commands::copy_card(host, id, false),
-        None => {}
+    match (card_id, action) {
+        (Some(id), CardTriggerAction::Paste) => commands::paste_card(host, id, false),
+        (Some(id), CardTriggerAction::Copy) => commands::copy_card(host, id, false),
+        _ => {}
     }
 }
 
@@ -2169,5 +2214,51 @@ mod tests {
 
         drop(state);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn card_click_action_dispatches_all_five_behaviors() {
+        use domain::models::CardClickBehavior;
+
+        assert_eq!(
+            card_click_action(CardClickBehavior::Disabled, false),
+            CardTriggerAction::None
+        );
+        assert_eq!(
+            card_click_action(CardClickBehavior::Disabled, true),
+            CardTriggerAction::None
+        );
+        assert_eq!(
+            card_click_action(CardClickBehavior::SingleClickPaste, false),
+            CardTriggerAction::Paste
+        );
+        assert_eq!(
+            card_click_action(CardClickBehavior::SingleClickPaste, true),
+            CardTriggerAction::None
+        );
+        assert_eq!(
+            card_click_action(CardClickBehavior::DoubleClickPaste, false),
+            CardTriggerAction::None
+        );
+        assert_eq!(
+            card_click_action(CardClickBehavior::DoubleClickPaste, true),
+            CardTriggerAction::Paste
+        );
+        assert_eq!(
+            card_click_action(CardClickBehavior::SingleClickCopy, false),
+            CardTriggerAction::Copy
+        );
+        assert_eq!(
+            card_click_action(CardClickBehavior::SingleClickCopy, true),
+            CardTriggerAction::None
+        );
+        assert_eq!(
+            card_click_action(CardClickBehavior::DoubleClickCopy, false),
+            CardTriggerAction::None
+        );
+        assert_eq!(
+            card_click_action(CardClickBehavior::DoubleClickCopy, true),
+            CardTriggerAction::Copy
+        );
     }
 }

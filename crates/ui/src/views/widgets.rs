@@ -6,7 +6,17 @@ use domain::card_meta::{
     analyze_card_meta, middle_truncate_filename, tokenize_code_preview, CodeTokenKind,
 };
 use domain::i18n::{tr, tr_fmt1};
+use domain::models::CardDensity;
 use domain::theme::{compute_alphas, get_spec, PaletteSpec, Rgba};
+
+/// Returns `(text_lines, image_thumb_height_dip, max_file_items)` for the given density.
+pub fn card_density_metrics(density: CardDensity) -> (usize, f32, usize) {
+    match density {
+        CardDensity::Compact => (1, 40.0, 2),
+        CardDensity::Standard => (3, 82.0, 1),
+        CardDensity::Comfortable => (5, 100.0, 4),
+    }
+}
 
 thread_local! {
     static MISSING_FILE_IDS: RefCell<HashSet<i64>> = RefCell::new(HashSet::new());
@@ -1187,13 +1197,21 @@ pub fn draw_card(
         (body_h_full, None)
     };
     let body = RectF::new(rect.x + pad_x, rect.y + 32.0, rect.w - pad_x * 2.0, body_h);
+    let density = st.settings.card_density;
+    let (_, density_img_h, density_file_limit) = card_density_metrics(density);
 
     if item.is_image() {
         let has_ocr = item.has_ocr_text();
-        let img_rect = if has_ocr {
-            RectF::new(body.x, body.y, body.w, (body.h - 19.0).max(32.0))
+        let max_img_h = if has_ocr {
+            (body.h - 19.0).max(32.0)
         } else {
-            body
+            body.h
+        };
+        let img_rect = match density {
+            CardDensity::Standard => RectF::new(body.x, body.y, body.w, max_img_h),
+            CardDensity::Compact | CardDensity::Comfortable => {
+                RectF::new(body.x, body.y, body.w, max_img_h.min(density_img_h))
+            }
         };
         c.fill_rounded(img_rect, 7.0, th.input_bg);
         let ok = c.draw_image_fit(&item.full_image_path, img_rect.inset(2.0), 420);
@@ -1352,27 +1370,7 @@ pub fn draw_card(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .collect();
-        let first = files.first().copied().unwrap_or(item.summary.as_str());
-        let first_path = std::path::Path::new(first);
-        let file_name = first_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(first);
-        let display_name = middle_truncate_filename(file_name, 34);
         let is_missing = is_file_missing(item.id);
-        let sub_text = if is_missing {
-            tr(&lang, "FileMissingLabel").to_string()
-        } else if files.len() > 1 {
-            tr_fmt1(&lang, "PreviewFilesCount", files.len())
-        } else {
-            first_path
-                .parent()
-                .and_then(|p| p.to_str())
-                .unwrap_or("")
-                .to_string()
-        };
-        let row_h = if sub_text.is_empty() { 20.0 } else { 36.0 };
-        let fy = body.y + ((body.h - row_h) * 0.5).max(0.0);
         let icon_color = if is_missing {
             th.text_secondary.with_alpha_override(170)
         } else {
@@ -1383,63 +1381,171 @@ pub fn draw_card(
         } else {
             th.text_primary
         };
-        let name_rect = RectF::new(body.x + 20.0, fy, (body.w - 20.0).max(20.0), 19.0);
-        draw_icon(
-            c,
-            IconKind::File,
-            RectF::new(body.x, fy + 3.0, 14.0, 14.0),
-            icon_color,
-        );
-        c.draw_text(
-            &display_name,
-            name_rect,
-            FontRole::Ui12Med,
-            name_color,
-            TextAlign::Left,
-            true,
-        );
-        if is_missing {
-            let text_w = c
-                .gfx
-                .measure_text_width(&display_name, FontRole::Ui12Med)
-                .min(name_rect.w);
-            let strike_y = name_rect.y + name_rect.h * 0.52;
-            c.draw_line(
-                name_rect.x,
-                strike_y,
-                name_rect.x + text_w,
-                strike_y,
-                1.0,
-                th.text_secondary.with_alpha_override(200),
+        if density != CardDensity::Standard {
+            let line_h = 16.0;
+            let fallback = [item.summary.as_str()];
+            let iter_files: &[&str] = if files.is_empty() { &fallback } else { &files };
+            let shown = iter_files.len().min(density_file_limit);
+            let total_h = shown as f32 * line_h;
+            let mut fy = body.y + ((body.h - total_h) * 0.5).max(0.0);
+            for raw_path in iter_files.iter().take(density_file_limit) {
+                if fy + line_h > body.bottom() + 2.0 {
+                    break;
+                }
+                let p = std::path::Path::new(raw_path);
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or(raw_path);
+                let display_name = middle_truncate_filename(name, 34);
+                let name_rect = RectF::new(body.x + 17.0, fy, (body.w - 17.0).max(20.0), line_h);
+                draw_icon(
+                    c,
+                    IconKind::File,
+                    RectF::new(body.x, fy + 2.0, 12.0, 12.0),
+                    icon_color,
+                );
+                c.draw_text(
+                    &display_name,
+                    name_rect,
+                    FontRole::Ui105,
+                    name_color,
+                    TextAlign::Left,
+                    true,
+                );
+                if is_missing {
+                    let text_w = c
+                        .gfx
+                        .measure_text_width(&display_name, FontRole::Ui105)
+                        .min(name_rect.w);
+                    let strike_y = name_rect.y + name_rect.h * 0.52;
+                    c.draw_line(
+                        name_rect.x,
+                        strike_y,
+                        name_rect.x + text_w,
+                        strike_y,
+                        1.0,
+                        th.text_secondary.with_alpha_override(200),
+                    );
+                }
+                fy += line_h;
+            }
+        } else {
+            let first = files.first().copied().unwrap_or(item.summary.as_str());
+            let first_path = std::path::Path::new(first);
+            let file_name = first_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(first);
+            let display_name = middle_truncate_filename(file_name, 34);
+            let sub_text = if is_missing {
+                tr(&lang, "FileMissingLabel").to_string()
+            } else if files.len() > 1 {
+                tr_fmt1(&lang, "PreviewFilesCount", files.len())
+            } else {
+                first_path
+                    .parent()
+                    .and_then(|p| p.to_str())
+                    .unwrap_or("")
+                    .to_string()
+            };
+            let row_h = if sub_text.is_empty() { 20.0 } else { 36.0 };
+            let fy = body.y + ((body.h - row_h) * 0.5).max(0.0);
+            let name_rect = RectF::new(body.x + 20.0, fy, (body.w - 20.0).max(20.0), 19.0);
+            draw_icon(
+                c,
+                IconKind::File,
+                RectF::new(body.x, fy + 3.0, 14.0, 14.0),
+                icon_color,
             );
-        }
-        if !sub_text.is_empty() {
             c.draw_text(
-                &sub_text,
-                RectF::new(body.x + 20.0, fy + 19.0, (body.w - 20.0).max(20.0), 16.0),
-                FontRole::Ui10,
-                th.text_secondary,
+                &display_name,
+                name_rect,
+                FontRole::Ui12Med,
+                name_color,
                 TextAlign::Left,
                 true,
             );
+            if is_missing {
+                let text_w = c
+                    .gfx
+                    .measure_text_width(&display_name, FontRole::Ui12Med)
+                    .min(name_rect.w);
+                let strike_y = name_rect.y + name_rect.h * 0.52;
+                c.draw_line(
+                    name_rect.x,
+                    strike_y,
+                    name_rect.x + text_w,
+                    strike_y,
+                    1.0,
+                    th.text_secondary.with_alpha_override(200),
+                );
+            }
+            if !sub_text.is_empty() {
+                c.draw_text(
+                    &sub_text,
+                    RectF::new(body.x + 20.0, fy + 19.0, (body.w - 20.0).max(20.0), 16.0),
+                    FontRole::Ui10,
+                    th.text_secondary,
+                    TextAlign::Left,
+                    true,
+                );
+            }
         }
     } else {
-        let preview = item.content.as_str();
-        let snippet: String = if preview.chars().count() > 260 {
-            let mut s: String = preview.chars().take(260).collect();
-            s.push_str("...");
-            s
-        } else {
-            preview.to_string()
-        };
-        c.draw_text(
-            &snippet,
-            body,
-            FontRole::Ui12,
-            th.text_primary,
-            TextAlign::Left,
-            false,
-        );
+        match density {
+            CardDensity::Compact => {
+                let first_line = item.content.lines().next().unwrap_or("");
+                let snippet: String = if first_line.chars().count() > 120 {
+                    let mut s: String = first_line.chars().take(120).collect();
+                    s.push_str("...");
+                    s
+                } else {
+                    first_line.to_string()
+                };
+                c.draw_text(
+                    &snippet,
+                    RectF::new(body.x, body.y, body.w, body.h.min(20.0)),
+                    FontRole::Ui12,
+                    th.text_primary,
+                    TextAlign::Left,
+                    true,
+                );
+            }
+            CardDensity::Standard => {
+                let preview = item.content.as_str();
+                let snippet: String = if preview.chars().count() > 260 {
+                    let mut s: String = preview.chars().take(260).collect();
+                    s.push_str("...");
+                    s
+                } else {
+                    preview.to_string()
+                };
+                c.draw_text(
+                    &snippet,
+                    body,
+                    FontRole::Ui12,
+                    th.text_primary,
+                    TextAlign::Left,
+                    false,
+                );
+            }
+            CardDensity::Comfortable => {
+                let preview = item.content.as_str();
+                let snippet: String = if preview.chars().count() > 520 {
+                    let mut s: String = preview.chars().take(520).collect();
+                    s.push_str("...");
+                    s
+                } else {
+                    preview.to_string()
+                };
+                c.draw_text(
+                    &snippet,
+                    body,
+                    FontRole::Ui12,
+                    th.text_primary,
+                    TextAlign::Left,
+                    false,
+                );
+            }
+        }
     }
 
     if let Some(nr) = note_rect {
@@ -2119,6 +2225,16 @@ mod tests {
         assert_ne!(
             normal_rgba, missing_rgba,
             "missing file card must render secondary style and strikethrough"
+        );
+    }
+
+    #[test]
+    fn card_density_metrics_match_spec() {
+        assert_eq!(card_density_metrics(CardDensity::Compact), (1, 40.0, 2));
+        assert_eq!(card_density_metrics(CardDensity::Standard), (3, 82.0, 1));
+        assert_eq!(
+            card_density_metrics(CardDensity::Comfortable),
+            (5, 100.0, 4)
         );
     }
 }
