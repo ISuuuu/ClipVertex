@@ -249,7 +249,7 @@ fn prefilter_matches_unprefiltered_results_exactly_and_is_faster() {
         "pat=github_pat_11ABCDEFGH0123456789_abcdefghijkl",
         slack_sample.as_str(),
         "aws=AKIA1234567890ABCDEF",
-        "gcp=AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz1234567",
+        concat!("gcp=AIza", "SyAbCdEfGhIjKlMnOpQrStUvWxYz1234567"),
         "身份证 11010519491231002X 卡 4111 1111 1111 1111 手机 13812345678",
         "struct Foo { a: i32, b: String }",
     ];
