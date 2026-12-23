@@ -35,7 +35,11 @@ use crate::models::{
 
 const ITEM_COLUMNS: &str =
     "Id, ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, \
-     CharCount, Sha256, CustomTag, OcrText, OcrStatus, SourceIcon, IsFavorite, UseCount, UpdatedAt, Note";
+     CharCount, Sha256, CustomTag, OcrText, OcrStatus, SourceIcon, IsFavorite, UseCount, UpdatedAt, Note, RichFormat, RichContent";
+
+const ITEM_LIST_COLUMNS: &str =
+    "Id, ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, \
+     CharCount, Sha256, CustomTag, OcrText, OcrStatus, SourceIcon, IsFavorite, UseCount, UpdatedAt, Note, RichFormat, ''";
 
 const ORPHAN_FILE_MIN_AGE: Duration = Duration::from_secs(15);
 
@@ -138,8 +142,8 @@ impl DatabaseService {
         let clean_note = sanitize_note(&item.note);
         guard.conn.execute(
             "INSERT INTO ClipboardItems
-             (ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText, OcrStatus, SourceIcon, IsFavorite, UseCount, UpdatedAt, Note)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+             (ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText, OcrStatus, SourceIcon, IsFavorite, UseCount, UpdatedAt, Note, RichFormat, RichContent)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
             params![
                 item.item_type.as_str(),
                 item.content,
@@ -158,6 +162,8 @@ impl DatabaseService {
                 use_count,
                 item.updated_at,
                 clean_note,
+                item.rich_format,
+                item.rich_content,
             ],
         )?;
         item.note = clean_note;
@@ -283,7 +289,7 @@ impl DatabaseService {
         };
         let limit_idx = bind_vals.len() + 1;
         let sql = format!(
-            "SELECT {ITEM_COLUMNS} FROM ClipboardItems {where_clause} \
+            "SELECT {ITEM_LIST_COLUMNS} FROM ClipboardItems {where_clause} \
              ORDER BY {order_clause} LIMIT ?{limit_idx}"
         );
 
@@ -666,7 +672,7 @@ impl DatabaseService {
                 let guard = self.lock();
                 let mut stmt = guard.conn.prepare(
                     "SELECT Id, ItemType, Content, \
-                            LENGTH(CAST(Content AS BLOB)) + COALESCE(LENGTH(CAST(OcrText AS BLOB)), 0) \
+                            LENGTH(CAST(Content AS BLOB)) + COALESCE(LENGTH(CAST(OcrText AS BLOB)), 0) + COALESCE(LENGTH(CAST(RichContent AS BLOB)), 0) \
                      FROM ClipboardItems \
                      WHERE IsPinned = 0 AND COALESCE(IsFavorite, 0) = 0 \
                        AND (CustomTag IS NULL OR CustomTag = '') \
@@ -907,8 +913,8 @@ impl DatabaseService {
             let clean_note = sanitize_note(&s.note);
             tx.execute(
                 "INSERT INTO ClipboardItems
-                 (ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText, OcrStatus, SourceIcon, IsFavorite, Note)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                 (ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText, OcrStatus, SourceIcon, IsFavorite, Note, RichFormat, RichContent)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                 params![
                     s.item_type.as_str(),
                     s.content,
@@ -925,6 +931,8 @@ impl DatabaseService {
                     safe_icon,
                     i64::from(s.is_favorite),
                     clean_note,
+                    s.rich_format,
+                    s.rich_content,
                 ],
             )?;
             result.items_added += 1;
@@ -1146,8 +1154,8 @@ impl DatabaseService {
             tx.execute(
                 "INSERT INTO ClipboardItems
                  (ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned,
-                  CharCount, Sha256, CustomTag, OcrText, OcrStatus, SourceIcon, IsFavorite, Note)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                  CharCount, Sha256, CustomTag, OcrText, OcrStatus, SourceIcon, IsFavorite, Note, RichFormat, RichContent)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                 params![
                     item.item_type.as_str(),
                     item.content,
@@ -1164,6 +1172,8 @@ impl DatabaseService {
                     item.source_icon,
                     item.is_favorite as i32,
                     clean_note,
+                    item.rich_format,
+                    item.rich_content,
                 ],
             )?;
             restored += 1;
@@ -1405,7 +1415,9 @@ fn open_inner(storage_dir: &Path) -> CoreResult<DbInner> {
              IsFavorite INTEGER DEFAULT 0,
              UseCount INTEGER DEFAULT 1,
              UpdatedAt TEXT DEFAULT '',
-             Note TEXT DEFAULT ''
+             Note TEXT DEFAULT '',
+             RichFormat TEXT DEFAULT '',
+             RichContent TEXT DEFAULT ''
          );
 
          CREATE TABLE IF NOT EXISTS CustomTags (
@@ -1455,6 +1467,8 @@ fn ensure_v3_columns(conn: &Connection) -> CoreResult<()> {
     let mut has_use_count = false;
     let mut has_updated_at = false;
     let mut has_note = false;
+    let mut has_rich_format = false;
+    let mut has_rich_content = false;
     {
         let mut stmt = conn.prepare("PRAGMA table_info(ClipboardItems)")?;
         let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
@@ -1476,6 +1490,10 @@ fn ensure_v3_columns(conn: &Connection) -> CoreResult<()> {
                 has_updated_at = true;
             } else if col.eq_ignore_ascii_case("Note") {
                 has_note = true;
+            } else if col.eq_ignore_ascii_case("RichFormat") {
+                has_rich_format = true;
+            } else if col.eq_ignore_ascii_case("RichContent") {
+                has_rich_content = true;
             }
         }
     }
@@ -1535,6 +1553,18 @@ fn ensure_v3_columns(conn: &Connection) -> CoreResult<()> {
     if !has_note {
         conn.execute(
             "ALTER TABLE ClipboardItems ADD COLUMN Note TEXT DEFAULT ''",
+            [],
+        )?;
+    }
+    if !has_rich_format {
+        conn.execute(
+            "ALTER TABLE ClipboardItems ADD COLUMN RichFormat TEXT DEFAULT ''",
+            [],
+        )?;
+    }
+    if !has_rich_content {
+        conn.execute(
+            "ALTER TABLE ClipboardItems ADD COLUMN RichContent TEXT DEFAULT ''",
             [],
         )?;
     }
@@ -1820,6 +1850,8 @@ fn read_item_row(r: &Row<'_>, storage_dir: &Path) -> rusqlite::Result<ClipboardI
         use_count,
         updated_at,
         note: r.get::<_, Option<String>>(17)?.unwrap_or_default(),
+        rich_format: r.get::<_, Option<String>>(18)?.unwrap_or_default(),
+        rich_content: r.get::<_, Option<String>>(19)?.unwrap_or_default(),
         full_image_path,
         full_source_icon_path,
         is_ocr_keyword_matched: false,
