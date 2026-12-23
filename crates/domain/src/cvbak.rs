@@ -304,6 +304,9 @@ fn tar_command() -> CoreResult<Command> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    // Windows 内置 tar.exe 默认按系统 ANSI 代码页转换文件名，非中文/非 UTF-8
+    // 区域设置下打包或读取中文条目会失败；固定使用 UTF-8 头字符集。
+    cmd.arg("--options").arg("hdrcharset=UTF-8");
     Ok(cmd)
 }
 
