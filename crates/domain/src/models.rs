@@ -211,12 +211,34 @@ impl CategoryFilter {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub enum SensitiveHandling {
+    Skip,
+    #[default]
+    Mask,
+    Show,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub enum SortMode {
+    #[default]
+    UpdatedAtDesc,
+    CreatedAtDesc,
+    UseCountDesc,
+}
+
 fn default_history_retention_days() -> i32 {
     180
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_one() -> i64 {
+    1
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -263,6 +285,10 @@ pub struct AppSettings {
     pub sidebar_vertical_align: String,
     pub monitor_strategy: MonitorStrategy,
     pub auto_mask_sensitive_data: bool,
+    #[serde(default)]
+    pub sensitive_handling: Option<SensitiveHandling>,
+    #[serde(default)]
+    pub sort_mode: SortMode,
     pub enable_hover_preview: bool,
     pub multi_copy_separator: String,
 
@@ -321,6 +347,8 @@ impl Default for AppSettings {
             sidebar_vertical_align: "Center".to_string(),
             monitor_strategy: MonitorStrategy::FollowCursor,
             auto_mask_sensitive_data: true,
+            sensitive_handling: None,
+            sort_mode: SortMode::UpdatedAtDesc,
             enable_hover_preview: true,
             multi_copy_separator: "\n".to_string(),
             backdrop_material: BackdropMode::Default,
@@ -407,6 +435,10 @@ pub struct ClipboardItem {
     pub ocr_text: String,
     #[serde(default)]
     pub ocr_status: OcrStatus,
+    #[serde(default = "default_one")]
+    pub use_count: i64,
+    #[serde(default)]
+    pub updated_at: String,
     #[serde(skip)]
     pub full_image_path: String,
     #[serde(skip)]
@@ -433,10 +465,35 @@ impl Default for ClipboardItem {
             custom_tag: String::new(),
             ocr_text: String::new(),
             ocr_status: OcrStatus::Pending,
+            use_count: 1,
+            updated_at: String::new(),
             full_image_path: String::new(),
             full_source_icon_path: String::new(),
             is_ocr_keyword_matched: false,
         }
+    }
+}
+
+impl AppSettings {
+    /// Returns the effective sensitive-data policy, falling back to the legacy
+    /// `auto_mask_sensitive_data` boolean when `sensitive_handling` is unset.
+    pub fn effective_sensitive_handling(&self) -> SensitiveHandling {
+        match self.sensitive_handling {
+            Some(mode) => mode,
+            None if self.auto_mask_sensitive_data => SensitiveHandling::Mask,
+            None => SensitiveHandling::Show,
+        }
+    }
+
+    /// Returns true when sensitive spans should be masked in UI / previews / LAN.
+    /// Both `Mask` and `Skip` keep existing historical sensitive items masked.
+    pub fn masks_sensitive(&self) -> bool {
+        self.effective_sensitive_handling() != SensitiveHandling::Show
+    }
+
+    /// Returns true when high-confidence credentials should be dropped before persistence.
+    pub fn skips_sensitive(&self) -> bool {
+        self.effective_sensitive_handling() == SensitiveHandling::Skip
     }
 }
 
@@ -751,5 +808,34 @@ mod tests {
         assert_eq!(custom.history_retention_days, 90);
         assert!(!custom.auto_check_update);
         assert_eq!(custom.last_update_check_ts, 1_735_689_600);
+    }
+
+    #[test]
+    fn sensitive_handling_and_sort_mode_backward_compat() {
+        let mut legacy: AppSettings =
+            serde_json::from_str(r#"{"AutoMaskSensitiveData": false}"#).expect("legacy show");
+        assert_eq!(
+            legacy.effective_sensitive_handling(),
+            SensitiveHandling::Show
+        );
+        assert!(!legacy.masks_sensitive());
+        assert!(!legacy.skips_sensitive());
+        assert_eq!(legacy.sort_mode, SortMode::UpdatedAtDesc);
+
+        legacy.auto_mask_sensitive_data = true;
+        assert_eq!(
+            legacy.effective_sensitive_handling(),
+            SensitiveHandling::Mask
+        );
+        assert!(legacy.masks_sensitive());
+        assert!(!legacy.skips_sensitive());
+
+        legacy.sensitive_handling = Some(SensitiveHandling::Skip);
+        assert_eq!(
+            legacy.effective_sensitive_handling(),
+            SensitiveHandling::Skip
+        );
+        assert!(legacy.masks_sensitive());
+        assert!(legacy.skips_sensitive());
     }
 }

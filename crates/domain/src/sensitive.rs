@@ -22,6 +22,7 @@ use regex::Regex;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SensitiveInspection {
     pub is_sensitive: bool,
+    pub is_high_confidence_credential: bool,
     pub badge_key: &'static str,
     pub masked_text: String,
     pub spans: Vec<SensitiveSpan>,
@@ -241,147 +242,175 @@ fn add_simple_matches(
     }
 }
 
+fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
 fn collect_candidates(input: &str) -> Vec<Candidate> {
     let mut out: Vec<Candidate> = Vec::new();
 
     // Private keys / PGP blocks: replace the whole block with a placeholder.
-    add_simple_matches(
-        input,
-        re_private_key(),
-        PRIO_PRIVATE_KEY,
-        "MaskTagSecret",
-        |_| {
-            "-----BEGIN PRIVATE KEY-----\n••••••••••••••••••••••••••••••••\n-----END PRIVATE KEY-----".to_string()
-        },
-        &mut out,
-    );
+    if input.contains("PRIVATE KEY") && input.contains("-----BEGIN ") {
+        add_simple_matches(
+            input,
+            re_private_key(),
+            PRIO_PRIVATE_KEY,
+            "MaskTagSecret",
+            |_| {
+                "-----BEGIN PRIVATE KEY-----\n••••••••••••••••••••••••••••••••\n-----END PRIVATE KEY-----".to_string()
+            },
+            &mut out,
+        );
+    }
 
     // JWT tokens.
-    for m in re_jwt().find_iter(input) {
-        if has_token_end_boundary(input, m.end()) {
-            out.push(Candidate {
-                start: m.start(),
-                end: m.end(),
-                priority: PRIO_JWT,
-                badge: "MaskTagApiKey",
-                replacement: mask_token_middle(m.as_str(), 6, 4),
-            });
+    if input.contains("eyJ") && input.contains('.') {
+        for m in re_jwt().find_iter(input) {
+            if has_token_end_boundary(input, m.end()) {
+                out.push(Candidate {
+                    start: m.start(),
+                    end: m.end(),
+                    priority: PRIO_JWT,
+                    badge: "MaskTagApiKey",
+                    replacement: mask_token_middle(m.as_str(), 6, 4),
+                });
+            }
         }
     }
 
     // Well-known API key shapes.
-    for m in re_api_key().find_iter(input) {
-        if has_token_end_boundary(input, m.end()) {
-            out.push(Candidate {
-                start: m.start(),
-                end: m.end(),
-                priority: PRIO_API_KEY,
-                badge: "MaskTagApiKey",
-                replacement: mask_token_middle(m.as_str(), 5, 4),
-            });
+    if input.bytes().any(|b| b == b'_' || b == b'-')
+        || contains_ascii_ci(input, b"akia")
+        || contains_ascii_ci(input, b"aiza")
+    {
+        for m in re_api_key().find_iter(input) {
+            if has_token_end_boundary(input, m.end()) {
+                out.push(Candidate {
+                    start: m.start(),
+                    end: m.end(),
+                    priority: PRIO_API_KEY,
+                    badge: "MaskTagApiKey",
+                    replacement: mask_token_middle(m.as_str(), 5, 4),
+                });
+            }
         }
     }
 
     // `Authorization: Bearer <token>` — mask only the token capture.
-    for cap in re_bearer().captures_iter(input) {
-        if let Some(token) = cap.get(1) {
-            out.push(Candidate {
-                start: token.start(),
-                end: token.end(),
-                priority: PRIO_API_KEY,
-                badge: "MaskTagApiKey",
-                replacement: mask_token_middle(token.as_str(), 5, 4),
-            });
+    if contains_ascii_ci(input, b"bearer") {
+        for cap in re_bearer().captures_iter(input) {
+            if let Some(token) = cap.get(1) {
+                out.push(Candidate {
+                    start: token.start(),
+                    end: token.end(),
+                    priority: PRIO_API_KEY,
+                    badge: "MaskTagApiKey",
+                    replacement: mask_token_middle(token.as_str(), 5, 4),
+                });
+            }
         }
     }
 
     // URL userinfo credentials (`scheme://user:secret@host`) — mask the secret.
-    for cap in re_url_cred().captures_iter(input) {
-        if let Some(secret) = cap.get(3) {
-            out.push(Candidate {
-                start: secret.start(),
-                end: secret.end(),
-                priority: PRIO_URL_CRED,
-                badge: "MaskTagPassword",
-                replacement: "••••••••".to_string(),
-            });
+    if input.contains("://") && input.contains('@') {
+        for cap in re_url_cred().captures_iter(input) {
+            if let Some(secret) = cap.get(3) {
+                out.push(Candidate {
+                    start: secret.start(),
+                    end: secret.end(),
+                    priority: PRIO_URL_CRED,
+                    badge: "MaskTagPassword",
+                    replacement: "••••••••".to_string(),
+                });
+            }
         }
     }
 
     // `password = "..."` style pairs — mask only the value capture.
-    for cap in re_password_kv().captures_iter(input) {
-        if let Some(val) = cap.get(1).or_else(|| cap.get(2)).or_else(|| cap.get(3)) {
+    if input.contains(':') || input.contains('=') || input.contains('：') {
+        for cap in re_password_kv().captures_iter(input) {
+            if let Some(val) = cap.get(1).or_else(|| cap.get(2)).or_else(|| cap.get(3)) {
+                out.push(Candidate {
+                    start: val.start(),
+                    end: val.end(),
+                    priority: PRIO_PASSWORD,
+                    badge: "MaskTagPassword",
+                    replacement: mask_password_value(val.as_str()),
+                });
+            }
+        }
+    }
+
+    // Numeric PII detectors can be skipped completely when no ASCII digit exists.
+    if input.bytes().any(|b| b.is_ascii_digit()) {
+        // ID cards require the mod-11 checksum to avoid false positives.
+        for m in re_id_card().find_iter(input) {
+            if !has_digit_boundary(input, m.start(), m.end()) {
+                continue;
+            }
+            let raw = m.as_str();
+            if !id_card_valid(raw) {
+                continue;
+            }
+            let chars: Vec<char> = raw.chars().collect();
+            let replacement = format!(
+                "{}••••••••{}",
+                chars[..6].iter().collect::<String>(),
+                chars[chars.len() - 4..].iter().collect::<String>()
+            );
             out.push(Candidate {
-                start: val.start(),
-                end: val.end(),
-                priority: PRIO_PASSWORD,
-                badge: "MaskTagPassword",
-                replacement: mask_password_value(val.as_str()),
+                start: m.start(),
+                end: m.end(),
+                priority: PRIO_ID_CARD,
+                badge: "MaskTagIdCard",
+                replacement,
             });
         }
-    }
 
-    // ID cards require the mod-11 checksum to avoid false positives.
-    for m in re_id_card().find_iter(input) {
-        if !has_digit_boundary(input, m.start(), m.end()) {
-            continue;
+        // Bank cards require the Luhn checksum (after normalizing separators).
+        for m in re_bank_card().find_iter(input) {
+            if !has_digit_boundary(input, m.start(), m.end()) {
+                continue;
+            }
+            let digits: String = m.as_str().chars().filter(|c| c.is_ascii_digit()).collect();
+            if !luhn_valid(&digits) {
+                continue;
+            }
+            let replacement = format!("{} •••• •••• {}", &digits[..4], &digits[digits.len() - 4..]);
+            out.push(Candidate {
+                start: m.start(),
+                end: m.end(),
+                priority: PRIO_BANK_CARD,
+                badge: "MaskTagBankCard",
+                replacement,
+            });
         }
-        let raw = m.as_str();
-        if !id_card_valid(raw) {
-            continue;
-        }
-        let chars: Vec<char> = raw.chars().collect();
-        let replacement = format!(
-            "{}••••••••{}",
-            chars[..6].iter().collect::<String>(),
-            chars[chars.len() - 4..].iter().collect::<String>()
-        );
-        out.push(Candidate {
-            start: m.start(),
-            end: m.end(),
-            priority: PRIO_ID_CARD,
-            badge: "MaskTagIdCard",
-            replacement,
-        });
-    }
 
-    // Bank cards require the Luhn checksum (after normalizing separators).
-    for m in re_bank_card().find_iter(input) {
-        if !has_digit_boundary(input, m.start(), m.end()) {
-            continue;
+        // Mainland mobile numbers.
+        for m in re_phone().find_iter(input) {
+            if !has_alnum_boundary(input, m.start(), m.end()) {
+                continue;
+            }
+            let chars: Vec<char> = m.as_str().chars().collect();
+            let replacement = format!(
+                "{}••••{}",
+                chars[..3].iter().collect::<String>(),
+                chars[7..].iter().collect::<String>()
+            );
+            out.push(Candidate {
+                start: m.start(),
+                end: m.end(),
+                priority: PRIO_PHONE,
+                badge: "MaskTagPhone",
+                replacement,
+            });
         }
-        let digits: String = m.as_str().chars().filter(|c| c.is_ascii_digit()).collect();
-        if !luhn_valid(&digits) {
-            continue;
-        }
-        let replacement = format!("{} •••• •••• {}", &digits[..4], &digits[digits.len() - 4..]);
-        out.push(Candidate {
-            start: m.start(),
-            end: m.end(),
-            priority: PRIO_BANK_CARD,
-            badge: "MaskTagBankCard",
-            replacement,
-        });
-    }
-
-    // Mainland mobile numbers.
-    for m in re_phone().find_iter(input) {
-        if !has_alnum_boundary(input, m.start(), m.end()) {
-            continue;
-        }
-        let chars: Vec<char> = m.as_str().chars().collect();
-        let replacement = format!(
-            "{}••••{}",
-            chars[..3].iter().collect::<String>(),
-            chars[7..].iter().collect::<String>()
-        );
-        out.push(Candidate {
-            start: m.start(),
-            end: m.end(),
-            priority: PRIO_PHONE,
-            badge: "MaskTagPhone",
-            replacement,
-        });
     }
 
     out
@@ -468,6 +497,7 @@ pub fn inspect_and_mask(input: &str) -> SensitiveInspection {
     if input.trim().is_empty() {
         return SensitiveInspection {
             is_sensitive: false,
+            is_high_confidence_credential: false,
             badge_key: "",
             masked_text: input.to_string(),
             spans: Vec::new(),
@@ -478,6 +508,7 @@ pub fn inspect_and_mask(input: &str) -> SensitiveInspection {
     if candidates.is_empty() {
         return SensitiveInspection {
             is_sensitive: false,
+            is_high_confidence_credential: false,
             badge_key: "",
             masked_text: input.to_string(),
             spans: Vec::new(),
@@ -509,6 +540,7 @@ pub fn inspect_and_mask(input: &str) -> SensitiveInspection {
 
     SensitiveInspection {
         is_sensitive: true,
+        is_high_confidence_credential: best_priority >= PRIO_PASSWORD,
         badge_key,
         masked_text,
         spans,

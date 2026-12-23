@@ -813,7 +813,7 @@ pub fn draw_card(
 
     // Smart metadata & sensitive detection
     let meta = analyze_card_meta(&item.content, item.is_image(), item.is_file());
-    let sens = if !item.is_image() && !item.is_file() && st.settings.auto_mask_sensitive_data {
+    let sens = if !item.is_image() && !item.is_file() && st.settings.masks_sensitive() {
         item.sensitive.as_ref()
     } else {
         None

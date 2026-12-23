@@ -2005,8 +2005,7 @@ impl HostState {
             .set_deduplicate_on_copy(flow_settings.deduplicate_on_copy);
         self.pool
             .set_max_history_count(flow_settings.max_history_count);
-        self.lan_flow
-            .set_auto_mask(flow_settings.auto_mask_sensitive_data);
+        self.lan_flow.set_auto_mask(flow_settings.masks_sensitive());
 
         let scratchpad = self.settings_mgr.settings.scratchpad_content.clone();
         if self.scratchpad.text != scratchpad {
@@ -2137,7 +2136,7 @@ impl HostState {
             backdrop: self.settings_mgr.settings.backdrop_material,
             window_opacity: self.settings_mgr.settings.window_opacity,
             lang: self.lang.clone(),
-            auto_mask: self.settings_mgr.settings.auto_mask_sensitive_data,
+            auto_mask: self.settings_mgr.settings.masks_sensitive(),
             revealed,
             owner_rect_px: (
                 owner.left,

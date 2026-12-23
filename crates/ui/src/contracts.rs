@@ -116,7 +116,7 @@ impl BoolSetting {
             BoolSetting::SoundEffects => s.enable_sound_effects,
             BoolSetting::FullscreenDnd => s.enable_fullscreen_dnd,
             BoolSetting::ManualDnd => s.is_manual_dnd_mode,
-            BoolSetting::AutoMask => s.auto_mask_sensitive_data,
+            BoolSetting::AutoMask => s.masks_sensitive(),
             BoolSetting::IgnorePasswordManagers => s.ignore_password_managers,
             BoolSetting::Deduplicate => s.deduplicate_on_copy,
             BoolSetting::FollowAppDir => s.follow_app_directory,
@@ -135,7 +135,14 @@ impl BoolSetting {
             BoolSetting::SoundEffects => s.enable_sound_effects = value,
             BoolSetting::FullscreenDnd => s.enable_fullscreen_dnd = value,
             BoolSetting::ManualDnd => s.is_manual_dnd_mode = value,
-            BoolSetting::AutoMask => s.auto_mask_sensitive_data = value,
+            BoolSetting::AutoMask => {
+                s.auto_mask_sensitive_data = value;
+                s.sensitive_handling = Some(if value {
+                    domain::models::SensitiveHandling::Mask
+                } else {
+                    domain::models::SensitiveHandling::Show
+                });
+            }
             BoolSetting::IgnorePasswordManagers => s.ignore_password_managers = value,
             BoolSetting::Deduplicate => s.deduplicate_on_copy = value,
             BoolSetting::FollowAppDir => s.follow_app_directory = value,
@@ -362,7 +369,7 @@ impl<'a> UiRenderModel<'a> {
 
     pub fn is_masked(&self, card: &CardViewItem) -> bool {
         card.sensitive.is_some()
-            && self.settings.auto_mask_sensitive_data
+            && self.settings.masks_sensitive()
             && !self.revealed_masks.contains(&card.id)
     }
 }
@@ -458,6 +465,8 @@ pub enum SettingPatch {
     FullscreenDnd(bool),
     ManualDnd(bool),
     AutoMask(bool),
+    SensitiveHandling(domain::models::SensitiveHandling),
+    SortMode(domain::models::SortMode),
     IgnorePasswordManagers(bool),
     Deduplicate(bool),
     MaxHistory(i32),
@@ -541,6 +550,7 @@ pub enum UiCommand {
     ExportBackup,
     ImportBackup,
     ClearHistoryConfirm,
+    CopyDiagnostics,
     ExitApp,
 
     // Updates

@@ -922,3 +922,109 @@ fn restore_items_preserves_metadata_after_delete() {
     assert_eq!(all[0].ocr_text, "ocr sample");
     assert_eq!(all[0].ocr_status, OcrStatus::Done);
 }
+
+#[test]
+fn use_count_updated_at_migration_and_sort_modes() {
+    use domain::models::SortMode;
+    use rusqlite::Connection;
+
+    let dir = TempDir::new("sort_modes");
+    let db_path = dir.join("clipboard.db");
+    // Simulate a legacy DB lacking UseCount and UpdatedAt columns.
+    {
+        let conn = Connection::open(&db_path).expect("open legacy");
+        conn.execute_batch(
+            "CREATE TABLE ClipboardItems (
+                 Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 ItemType TEXT NOT NULL,
+                 Content TEXT NOT NULL,
+                 Summary TEXT NOT NULL,
+                 SourceApp TEXT,
+                 SourceProcess TEXT,
+                 CreatedAt TEXT NOT NULL,
+                 IsPinned INTEGER DEFAULT 0,
+                 CharCount INTEGER DEFAULT 0,
+                 Sha256 TEXT,
+                 CustomTag TEXT DEFAULT '',
+                 OcrText TEXT DEFAULT '',
+                 OcrStatus TEXT DEFAULT 'Pending',
+                 SourceIcon TEXT DEFAULT '',
+                 IsFavorite INTEGER DEFAULT 0
+             );
+             CREATE TABLE AppMeta (Key TEXT PRIMARY KEY, Value TEXT NOT NULL);
+             INSERT INTO AppMeta (Key, Value) VALUES ('seeded', '1');
+             INSERT INTO ClipboardItems (ItemType, Content, Summary, CreatedAt, IsPinned, Sha256)
+             VALUES ('Text', 'legacy-old', 'legacy-old', '2026-01-01T10:00:00+08:00', 0, 'sha-legacy');",
+        )
+        .expect("seed legacy");
+    }
+
+    let db = DatabaseService::open(&dir).expect("migrate legacy");
+    let migrated = db
+        .get_items_sorted("", &CategoryFilter::All, 10, SortMode::CreatedAtDesc)
+        .expect("query migrated");
+    assert_eq!(migrated.len(), 1);
+    assert_eq!(migrated[0].use_count, 1);
+    assert_eq!(migrated[0].updated_at, "2026-01-01T10:00:00+08:00");
+
+    let mut newer = text_item("newer-item", "newer-item");
+    newer.created_at = "2026-02-01T10:00:00+08:00".to_string();
+    newer.sha256 = "sha-newer".to_string();
+    db.insert_item(&mut newer).expect("insert newer");
+
+    let mut pinned = text_item("pinned-item", "pinned-item");
+    pinned.created_at = "2025-01-01T10:00:00+08:00".to_string();
+    pinned.is_pinned = true;
+    pinned.sha256 = "sha-pinned".to_string();
+    db.insert_item(&mut pinned).expect("insert pinned");
+
+    // Reuse the legacy item twice so it leads both UpdatedAtDesc and UseCountDesc (after pinned).
+    db.record_item_used(migrated[0].id).expect("use 1");
+    let promoted = db
+        .promote_duplicate_with_icon("sha-legacy", "Code", "Code.exe", "")
+        .expect("promote")
+        .expect("found");
+    assert_eq!(promoted.use_count, 3);
+
+    let by_recent = db
+        .get_items_sorted("", &CategoryFilter::All, 10, SortMode::UpdatedAtDesc)
+        .expect("by recent");
+    assert_eq!(
+        by_recent
+            .iter()
+            .map(|i| i.content.as_str())
+            .collect::<Vec<_>>(),
+        vec!["pinned-item", "legacy-old", "newer-item"]
+    );
+
+    let by_use = db
+        .get_items_sorted("", &CategoryFilter::All, 10, SortMode::UseCountDesc)
+        .expect("by use");
+    assert_eq!(
+        by_use
+            .iter()
+            .map(|i| i.content.as_str())
+            .collect::<Vec<_>>(),
+        vec!["pinned-item", "legacy-old", "newer-item"]
+    );
+
+    // Manually restore legacy-old's CreatedAt so CreatedAtDesc distinguishes it from newer-item.
+    {
+        let conn = Connection::open(&db_path).expect("reopen");
+        conn.execute(
+            "UPDATE ClipboardItems SET CreatedAt = '2026-01-01T10:00:00+08:00' WHERE Id = ?1",
+            [migrated[0].id],
+        )
+        .expect("set old created_at");
+    }
+    let by_created = db
+        .get_items_sorted("", &CategoryFilter::All, 10, SortMode::CreatedAtDesc)
+        .expect("by created");
+    assert_eq!(
+        by_created
+            .iter()
+            .map(|i| i.content.as_str())
+            .collect::<Vec<_>>(),
+        vec!["pinned-item", "newer-item", "legacy-old"]
+    );
+}

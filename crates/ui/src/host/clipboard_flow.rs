@@ -149,6 +149,13 @@ impl ClipboardFlow {
                 is_code,
                 sha256,
             } => {
+                // R-03: In Skip mode, drop high-confidence credentials before
+                // persisting to SQLite or broadcasting over LAN.
+                if self.settings.skips_sensitive()
+                    && domain::sensitive::inspect_and_mask(&text).is_high_confidence_credential
+                {
+                    return None;
+                }
                 let item_type = if is_code {
                     ItemType::Code
                 } else {
@@ -355,5 +362,44 @@ mod tests {
         assert_eq!(file_count, 0);
 
         let _ = std::fs::remove_dir_all(&image_root);
+    }
+
+    #[test]
+    fn skip_mode_drops_credentials_but_keeps_ordinary_pii() {
+        let mut flow = ClipboardFlow::new();
+        let settings = AppSettings {
+            sensitive_handling: Some(domain::models::SensitiveHandling::Skip),
+            ..Default::default()
+        };
+        flow.set_settings(settings);
+
+        let make_text = |text: &str| ClipboardCapture {
+            payload: ClipboardPayload::Text {
+                text: text.to_string(),
+                is_code: false,
+                sha256: sha256_hex(text.as_bytes()),
+            },
+            source_app: "Notepad".to_string(),
+            source_process: "notepad.exe".to_string(),
+            source_exe_path: String::new(),
+            source_process_known: true,
+            force_mask: false,
+        };
+
+        assert!(flow
+            .build_payload(make_text("token sk-proj1234567890abcdef"))
+            .is_none());
+        assert!(flow
+            .build_payload(make_text("contact 13812345678 today"))
+            .is_some());
+
+        let mask_settings = AppSettings {
+            sensitive_handling: Some(domain::models::SensitiveHandling::Mask),
+            ..Default::default()
+        };
+        flow.set_settings(mask_settings);
+        assert!(flow
+            .build_payload(make_text("token sk-proj1234567890abcdef"))
+            .is_some());
     }
 }

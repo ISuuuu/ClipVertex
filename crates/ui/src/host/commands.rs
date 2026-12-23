@@ -12,9 +12,10 @@ use std::path::Path;
 use std::rc::Rc;
 
 use domain::card_meta::{analyze_card_meta, normalize_plain_text, try_format_json};
+use domain::diagnostics::{build_diagnostic_report, format_diagnostic_report_json};
 use domain::i18n::{tr, tr_fmt1, tr_fmt2};
 use domain::macros::{contains_macro, expand_macros, extract_input_prompts, has_input_prompts};
-use domain::models::{ClipboardItem, ItemType, ThemeKind};
+use domain::models::{ClipboardItem, ItemType, SensitiveHandling, ThemeKind};
 use domain::profile_backup::{
     export_package_with_options, import_package_with_secret_protector,
     inspect_backup_custom_actions,
@@ -167,6 +168,8 @@ pub(crate) fn copy_card(host: &Rc<RefCell<HostState>>, id: i64, plain: bool) {
         state.clip_flow.copy_text(&text)
     };
     if ok {
+        let _ = state.db.record_item_used(item.id);
+        state.refresh_cards();
         play_copy_cue(&state.settings_mgr.settings);
         let message = tr(&state.lang, "ToastCopied").to_string();
         state.set_toast(message);
@@ -235,6 +238,8 @@ fn paste_item_direct(
     };
     if ok {
         if let Ok(mut guard) = host.try_borrow_mut() {
+            let _ = guard.db.record_item_used(card.id);
+            guard.refresh_cards();
             guard.clip_flow.sync_clipboard_sequence();
             if keep_open {
                 let key = if plain {
@@ -345,6 +350,8 @@ fn copy_card_snapshot(
         state.clip_flow.copy_text(&text)
     };
     if ok {
+        let _ = state.db.record_item_used(item.id);
+        state.refresh_cards();
         play_copy_cue(&state.settings_mgr.settings);
         let message = tr(&state.lang, "ToastCopied").to_string();
         state.set_toast(message);
@@ -390,7 +397,7 @@ fn open_card_menu(host: &Rc<RefCell<HostState>>, id: i64) {
             card,
             state.custom_tags.clone(),
             state.paste_queue.iter().any(|queued| queued.id == id),
-            state.settings_mgr.settings.auto_mask_sensitive_data,
+            state.settings_mgr.settings.masks_sensitive(),
             state.revealed_masks.contains(&id),
         )
     };
@@ -967,6 +974,7 @@ fn simple_dispatch(state: &mut HostState, command: UiCommand) {
         | UiCommand::ImportBackup
         | UiCommand::ExportBackup
         | UiCommand::ClearHistoryConfirm => {}
+        UiCommand::CopyDiagnostics => copy_diagnostics(state),
         UiCommand::ExitApp => post_close(state),
         UiCommand::OpenUpdateOverlay => {}
         UiCommand::CheckForUpdates => state.start_update_check(true),
@@ -1111,7 +1119,7 @@ fn start_lan_on_ip(state: &mut HostState, target_ip: String, show_risk_toast: bo
         bind_ip,
         advertise_ip: target_ip.clone(),
         preferred_port: domain::lan_sync::DEFAULT_HTTP_PORT,
-        auto_mask: settings.auto_mask_sensitive_data,
+        auto_mask: settings.masks_sensitive(),
         allow_cgnat_peers,
         peer_pin,
         request_timeout_ms: 3_000,
@@ -1531,7 +1539,22 @@ fn apply_setting_patch(state: &mut HostState, patch: SettingPatch) {
         }
         SettingPatch::ManualDnd(value) => state.settings_mgr.settings.is_manual_dnd_mode = value,
         SettingPatch::AutoMask(value) => {
-            state.settings_mgr.settings.auto_mask_sensitive_data = value
+            state.settings_mgr.settings.auto_mask_sensitive_data = value;
+            state.settings_mgr.settings.sensitive_handling = Some(if value {
+                SensitiveHandling::Mask
+            } else {
+                SensitiveHandling::Show
+            });
+        }
+        SettingPatch::SensitiveHandling(mode) => {
+            state.settings_mgr.settings.sensitive_handling = Some(mode);
+            state.settings_mgr.settings.auto_mask_sensitive_data = mode != SensitiveHandling::Show;
+        }
+        SettingPatch::SortMode(mode) => {
+            state.settings_mgr.settings.sort_mode = mode;
+            state.selected_index = 0;
+            state.list_scroll_y = 0.0;
+            state.refresh_cards();
         }
         SettingPatch::IgnorePasswordManagers(value) => {
             state.settings_mgr.settings.ignore_password_managers = value;
@@ -1617,6 +1640,31 @@ fn apply_setting_patch(state: &mut HostState, patch: SettingPatch) {
             state.settings_mgr.settings.window_opacity =
                 domain::theme::normalize_window_opacity(value);
         }
+    }
+}
+
+fn copy_diagnostics(state: &mut HostState) {
+    let install_kind = match state.update.install_kind {
+        win::updater::InstallKind::Installer => "installed",
+        win::updater::InstallKind::Portable => "portable",
+    };
+    let stats = state.db.get_stats();
+    let local_app_data = domain::settings::get_local_app_data_dir();
+    let report = build_diagnostic_report(
+        &state.settings_mgr.settings,
+        stats,
+        install_kind,
+        win::sys_ctrl::windows_version_string(),
+        state.settings_mgr.app_root(),
+        &local_app_data,
+    );
+    let json = format_diagnostic_report_json(&report);
+    // Must go through clip_flow.copy_text so self-write suppression prevents
+    // the diagnostic report from being re-captured into clipboard history.
+    if state.clip_flow.copy_text(&json) {
+        play_copy_cue(&state.settings_mgr.settings);
+        let message = tr(&state.lang, "ToastDiagnosticsCopied").to_string();
+        state.set_toast(message);
     }
 }
 

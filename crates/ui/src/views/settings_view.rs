@@ -977,6 +977,34 @@ fn build_tab_cards<'a>(
                         checked: s.hide_on_deactivate,
                         setting: BoolSetting::HideOnDeactivate,
                     },
+                    seg_row(
+                        c,
+                        tr(lang, "SortModeLabel"),
+                        inner_w,
+                        vec![
+                            (
+                                tr(lang, "SortModeUpdatedAt"),
+                                s.sort_mode == domain::models::SortMode::UpdatedAtDesc,
+                                UiCommand::UpdateSetting(SettingPatch::SortMode(
+                                    domain::models::SortMode::UpdatedAtDesc,
+                                )),
+                            ),
+                            (
+                                tr(lang, "SortModeCreatedAt"),
+                                s.sort_mode == domain::models::SortMode::CreatedAtDesc,
+                                UiCommand::UpdateSetting(SettingPatch::SortMode(
+                                    domain::models::SortMode::CreatedAtDesc,
+                                )),
+                            ),
+                            (
+                                tr(lang, "SortModeUseCount"),
+                                s.sort_mode == domain::models::SortMode::UseCountDesc,
+                                UiCommand::UpdateSetting(SettingPatch::SortMode(
+                                    domain::models::SortMode::UseCountDesc,
+                                )),
+                            ),
+                        ],
+                    ),
                 ],
             });
             groups
@@ -1072,12 +1100,37 @@ fn build_tab_cards<'a>(
                 title: tr(lang, "SettingsCardSensitive"),
                 danger: false,
                 rows: vec![
-                    CardRow::Toggle {
-                        label: tr(lang, "ChkAutoMaskSensitive"),
-                        hint: Some(tr(lang, "AutoMaskHint")),
-                        checked: s.auto_mask_sensitive_data,
-                        setting: BoolSetting::AutoMask,
-                    },
+                    seg_row(
+                        c,
+                        tr(lang, "SensitiveModeLabel"),
+                        inner_w,
+                        vec![
+                            (
+                                tr(lang, "SensitiveModeSkip"),
+                                s.effective_sensitive_handling()
+                                    == domain::models::SensitiveHandling::Skip,
+                                UiCommand::UpdateSetting(SettingPatch::SensitiveHandling(
+                                    domain::models::SensitiveHandling::Skip,
+                                )),
+                            ),
+                            (
+                                tr(lang, "SensitiveModeMask"),
+                                s.effective_sensitive_handling()
+                                    == domain::models::SensitiveHandling::Mask,
+                                UiCommand::UpdateSetting(SettingPatch::SensitiveHandling(
+                                    domain::models::SensitiveHandling::Mask,
+                                )),
+                            ),
+                            (
+                                tr(lang, "SensitiveModeShow"),
+                                s.effective_sensitive_handling()
+                                    == domain::models::SensitiveHandling::Show,
+                                UiCommand::UpdateSetting(SettingPatch::SensitiveHandling(
+                                    domain::models::SensitiveHandling::Show,
+                                )),
+                            ),
+                        ],
+                    ),
                     CardRow::Toggle {
                         label: tr(lang, "ChkIgnorePasswordManagers"),
                         hint: None,
@@ -1305,6 +1358,12 @@ fn build_tab_cards<'a>(
                     CardRow::InlineUpdate {
                         height: inline_h,
                         status_h,
+                    },
+                    CardRow::PrimaryAction {
+                        label: tr(lang, "BtnCopyDiagnostics").to_string(),
+                        active: false,
+                        danger: false,
+                        action: UiCommand::CopyDiagnostics,
                     },
                 ],
             }];
@@ -2887,10 +2946,18 @@ mod tests {
                 .hit_zones
                 .iter()
                 .any(|z| z.command == UiCommand::FocusField(FocusedField::Blacklist)));
-            assert!(out_priv
-                .hit_zones
-                .iter()
-                .any(|z| z.command == UiCommand::ToggleSetting(BoolSetting::AutoMask)));
+            assert!(out_priv.hit_zones.iter().any(|z| z.command
+                == UiCommand::UpdateSetting(SettingPatch::SensitiveHandling(
+                    domain::models::SensitiveHandling::Skip
+                ))));
+            assert!(out_priv.hit_zones.iter().any(|z| z.command
+                == UiCommand::UpdateSetting(SettingPatch::SensitiveHandling(
+                    domain::models::SensitiveHandling::Mask
+                ))));
+            assert!(out_priv.hit_zones.iter().any(|z| z.command
+                == UiCommand::UpdateSetting(SettingPatch::SensitiveHandling(
+                    domain::models::SensitiveHandling::Show
+                ))));
 
             let out_data = render_settings_at(
                 &gfx,
@@ -2925,6 +2992,10 @@ mod tests {
                 .hit_zones
                 .iter()
                 .any(|z| z.command == UiCommand::CheckForUpdates));
+            assert!(out_about
+                .hit_zones
+                .iter()
+                .any(|z| z.command == UiCommand::CopyDiagnostics));
             assert!(out_about
                 .hit_zones
                 .iter()
@@ -3239,7 +3310,6 @@ let ok = true;
                 &[
                     BoolSetting::FullscreenDnd,
                     BoolSetting::ManualDnd,
-                    BoolSetting::AutoMask,
                     BoolSetting::IgnorePasswordManagers,
                 ],
             ),
@@ -3268,7 +3338,7 @@ let ok = true;
                 total_checked += 1;
             }
         }
-        assert_eq!(total_checked, 13);
+        assert_eq!(total_checked, 12);
     }
 
     #[test]

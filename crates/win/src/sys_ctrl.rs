@@ -39,7 +39,8 @@ use windows::Win32::System::Power::{
 };
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD,
+    REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
@@ -1155,6 +1156,68 @@ pub fn get_best_lan_ip() -> String {
         }
     }
     "127.0.0.1".to_string()
+}
+
+fn reg_query_sz(key: HKEY, name: PCWSTR) -> Option<String> {
+    let mut byte_len: u32 = 0;
+    let status = unsafe { RegQueryValueExW(key, name, None, None, None, Some(&mut byte_len)) };
+    if status.0 != 0 || byte_len < 2 {
+        return None;
+    }
+    let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
+    let status = unsafe {
+        RegQueryValueExW(
+            key,
+            name,
+            None,
+            None,
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut byte_len),
+        )
+    };
+    if status.0 != 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let text = String::from_utf16_lossy(&buf[..len]).trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+/// Returns a concise Windows version string from the registry without spawning
+/// subprocesses (e.g. `"Windows 11 24H2 (26100)"`), or empty string on failure.
+pub fn windows_version_string() -> String {
+    let mut key = HKEY::default();
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"),
+            0,
+            KEY_READ,
+            &mut key,
+        )
+    };
+    if status.0 != 0 || key.is_invalid() {
+        return String::new();
+    }
+    let display = reg_query_sz(key, w!("DisplayVersion"));
+    let build = reg_query_sz(key, w!("CurrentBuildNumber"));
+    unsafe {
+        let _ = RegCloseKey(key);
+    }
+    let build_num: u32 = build.as_deref().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let os_name = if build_num >= 22000 {
+        "Windows 11"
+    } else if build_num > 0 {
+        "Windows 10"
+    } else {
+        "Windows"
+    };
+    match (display, build) {
+        (Some(d), Some(b)) => format!("{os_name} {d} ({b})"),
+        (None, Some(b)) => format!("{os_name} ({b})"),
+        (Some(d), None) => format!("{os_name} {d}"),
+        (None, None) => os_name.to_string(),
+    }
 }
 
 #[cfg(test)]

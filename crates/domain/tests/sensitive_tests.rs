@@ -181,3 +181,44 @@ fn bank_card_ignores_newlines_and_phone_ignores_hex_and_uuids() {
     assert!(cn_adj.is_sensitive);
     assert!(cn_adj.masked_text.contains("联系138••••5678即可"));
 }
+
+#[test]
+fn high_confidence_credential_distinguishes_secrets_from_ordinary_pii() {
+    let creds = [
+        "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----",
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456",
+        "token: sk-proj1234567890abcdef",
+        "aws=akia1234567890abcdef",
+        "Authorization: BEARER AbCdEfGhIjKlMnOpQrStUvWxYz",
+        "postgres://admin:supersecret@db.local:5432/app",
+        "密钥：MySuperSecret99",
+    ];
+    for sample in creds {
+        let res = inspect_and_mask(sample);
+        assert!(res.is_sensitive, "expected sensitive: {sample}");
+        assert!(
+            res.is_high_confidence_credential,
+            "expected high-confidence credential: {sample}"
+        );
+    }
+
+    let pii = [
+        "联系13812345678即可",
+        "身份证 11010519491231002X",
+        "card 4111 1111 1111 1111",
+    ];
+    for sample in pii {
+        let res = inspect_and_mask(sample);
+        assert!(res.is_sensitive, "expected sensitive PII: {sample}");
+        assert!(
+            !res.is_high_confidence_credential,
+            "ordinary PII must not be flagged as high-confidence credential: {sample}"
+        );
+    }
+
+    // 1 MiB clean text with no trigger characters must pass fast path cleanly.
+    let clean = "hello world lorem ipsum dolor sit amet\n".repeat(27_000);
+    let res = inspect_and_mask(&clean);
+    assert!(!res.is_sensitive);
+    assert!(!res.is_high_confidence_credential);
+}

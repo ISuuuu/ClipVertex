@@ -953,7 +953,11 @@ impl HostState {
         let search = self.search.text.clone();
         let category = self.category_filter();
         let limit = self.effective_card_query_limit();
-        let Ok(items) = self.db.get_items(&search, &category, limit) else {
+        let sort_mode = self.settings_mgr.settings.sort_mode;
+        let Ok(items) = self
+            .db
+            .get_items_sorted(&search, &category, limit, sort_mode)
+        else {
             return;
         };
         self.cards = items.iter().map(card_view_item).collect();
@@ -1626,6 +1630,7 @@ pub fn card_to_clipboard_item(card: &CardViewItem) -> domain::models::ClipboardI
         full_image_path: card.full_image_path.clone(),
         full_source_icon_path: card.full_source_icon_path.clone(),
         is_ocr_keyword_matched: card.is_ocr_keyword_matched,
+        ..Default::default()
     }
 }
 

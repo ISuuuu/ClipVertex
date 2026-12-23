@@ -29,12 +29,12 @@ use uuid::Uuid;
 use crate::error::CoreResult;
 use crate::models::{
     now_iso_string, parse_iso_datetime, CategoryFilter, ClipboardItem, CustomTagItem, DbStats,
-    ItemType, OcrStatus,
+    ItemType, OcrStatus, SortMode,
 };
 
 const ITEM_COLUMNS: &str =
     "Id, ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, \
-     CharCount, Sha256, CustomTag, OcrText, OcrStatus, SourceIcon, IsFavorite";
+     CharCount, Sha256, CustomTag, OcrText, OcrStatus, SourceIcon, IsFavorite, UseCount, UpdatedAt";
 
 const ORPHAN_FILE_MIN_AGE: Duration = Duration::from_secs(15);
 
@@ -123,10 +123,15 @@ impl DatabaseService {
         if item.created_at.trim().is_empty() {
             item.created_at = now_iso_string();
         }
+        if item.updated_at.trim().is_empty() {
+            item.updated_at = item.created_at.clone();
+        }
+        let use_count = item.use_count.max(1);
+        item.use_count = use_count;
         guard.conn.execute(
             "INSERT INTO ClipboardItems
-             (ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText, OcrStatus, SourceIcon, IsFavorite)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+             (ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText, OcrStatus, SourceIcon, IsFavorite, UseCount, UpdatedAt)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 item.item_type.as_str(),
                 item.content,
@@ -142,6 +147,8 @@ impl DatabaseService {
                 item.ocr_status.as_str(),
                 item.source_icon,
                 i64::from(item.is_favorite),
+                use_count,
+                item.updated_at,
             ],
         )?;
         let id = guard.conn.last_insert_rowid();
@@ -157,12 +164,23 @@ impl DatabaseService {
         Ok(id)
     }
 
-    /// Strongly-typed query entry point.
+    /// Strongly-typed query entry point (defaults to [`SortMode::UpdatedAtDesc`]).
     pub fn get_items(
         &self,
         search: &str,
         category: &CategoryFilter,
         limit: usize,
+    ) -> CoreResult<Vec<ClipboardItem>> {
+        self.get_items_sorted(search, category, limit, SortMode::UpdatedAtDesc)
+    }
+
+    /// Strongly-typed query entry point with explicit sort order (always keeps pinned items first).
+    pub fn get_items_sorted(
+        &self,
+        search: &str,
+        category: &CategoryFilter,
+        limit: usize,
+        sort_mode: SortMode,
     ) -> CoreResult<Vec<ClipboardItem>> {
         let guard = self.lock();
         let storage = guard.storage_dir.clone();
@@ -233,10 +251,19 @@ impl DatabaseService {
         } else {
             limit.min(i64::MAX as usize) as i64
         };
+        let order_clause = match sort_mode {
+            SortMode::UpdatedAtDesc => {
+                "IsPinned DESC, COALESCE(NULLIF(UpdatedAt, ''), CreatedAt) DESC, Id DESC"
+            }
+            SortMode::CreatedAtDesc => "IsPinned DESC, CreatedAt DESC, Id DESC",
+            SortMode::UseCountDesc => {
+                "IsPinned DESC, COALESCE(UseCount, 1) DESC, COALESCE(NULLIF(UpdatedAt, ''), CreatedAt) DESC, Id DESC"
+            }
+        };
         let limit_idx = bind_vals.len() + 1;
         let sql = format!(
             "SELECT {ITEM_COLUMNS} FROM ClipboardItems {where_clause} \
-             ORDER BY IsPinned DESC, CreatedAt DESC, Id DESC LIMIT ?{limit_idx}"
+             ORDER BY {order_clause} LIMIT ?{limit_idx}"
         );
 
         let mut stmt = guard.conn.prepare(&sql)?;
@@ -369,6 +396,17 @@ impl DatabaseService {
         Ok(())
     }
 
+    /// Records a copy/paste reuse of an item by bumping its use counter and recency timestamp.
+    pub fn record_item_used(&self, id: i64) -> CoreResult<()> {
+        let guard = self.lock();
+        let now = now_iso_string();
+        guard.conn.execute(
+            "UPDATE ClipboardItems SET UseCount = COALESCE(UseCount, 1) + 1, UpdatedAt = ?1 WHERE Id = ?2",
+            params![now, id],
+        )?;
+        Ok(())
+    }
+
     pub fn promote_duplicate_by_hash(
         &self,
         sha256: &str,
@@ -424,11 +462,13 @@ impl DatabaseService {
         };
 
         guard.conn.execute(
-            "UPDATE ClipboardItems SET CreatedAt = ?1, SourceApp = ?2, SourceProcess = ?3, SourceIcon = ?4 WHERE Id = ?5",
+            "UPDATE ClipboardItems SET CreatedAt = ?1, UpdatedAt = ?1, UseCount = COALESCE(UseCount, 1) + 1, SourceApp = ?2, SourceProcess = ?3, SourceIcon = ?4 WHERE Id = ?5",
             params![now, next_app, next_proc, next_icon, item.id],
         )?;
 
-        item.created_at = now;
+        item.created_at = now.clone();
+        item.updated_at = now;
+        item.use_count = item.use_count.max(1) + 1;
         item.source_app = next_app;
         item.source_process = next_proc;
         item.source_icon = next_icon;
@@ -1071,7 +1111,9 @@ fn open_inner(storage_dir: &Path) -> CoreResult<DbInner> {
              OcrText TEXT DEFAULT '',
              OcrStatus TEXT DEFAULT 'Pending',
              SourceIcon TEXT DEFAULT '',
-             IsFavorite INTEGER DEFAULT 0
+             IsFavorite INTEGER DEFAULT 0,
+             UseCount INTEGER DEFAULT 1,
+             UpdatedAt TEXT DEFAULT ''
          );
 
          CREATE TABLE IF NOT EXISTS CustomTags (
@@ -1108,6 +1150,8 @@ fn ensure_v3_columns(conn: &Connection) -> CoreResult<()> {
     let mut has_ocr_status = false;
     let mut has_source_icon = false;
     let mut has_favorite = false;
+    let mut has_use_count = false;
+    let mut has_updated_at = false;
     {
         let mut stmt = conn.prepare("PRAGMA table_info(ClipboardItems)")?;
         let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
@@ -1123,6 +1167,10 @@ fn ensure_v3_columns(conn: &Connection) -> CoreResult<()> {
                 has_source_icon = true;
             } else if col.eq_ignore_ascii_case("IsFavorite") {
                 has_favorite = true;
+            } else if col.eq_ignore_ascii_case("UseCount") {
+                has_use_count = true;
+            } else if col.eq_ignore_ascii_case("UpdatedAt") {
+                has_updated_at = true;
             }
         }
     }
@@ -1163,12 +1211,32 @@ fn ensure_v3_columns(conn: &Connection) -> CoreResult<()> {
             [],
         )?;
     }
+    if !has_use_count {
+        conn.execute(
+            "ALTER TABLE ClipboardItems ADD COLUMN UseCount INTEGER DEFAULT 1",
+            [],
+        )?;
+    }
+    if !has_updated_at {
+        conn.execute(
+            "ALTER TABLE ClipboardItems ADD COLUMN UpdatedAt TEXT DEFAULT ''",
+            [],
+        )?;
+        conn.execute(
+            "UPDATE ClipboardItems SET UpdatedAt = CreatedAt WHERE UpdatedAt IS NULL OR UpdatedAt = ''",
+            [],
+        )?;
+    }
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_items_custom_tag ON ClipboardItems(CustomTag)",
         [],
     )?;
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_items_favorite ON ClipboardItems(IsFavorite)",
+        [],
+    )?;
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_items_updated ON ClipboardItems(UpdatedAt DESC)",
         [],
     )?;
     Ok(())
@@ -1326,6 +1394,13 @@ fn read_item_row(r: &Row<'_>, storage_dir: &Path) -> rusqlite::Result<ClipboardI
     let full_source_icon_path = resolve_app_icon_path(storage_dir, &source_icon)
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let updated_at_raw = r.get::<_, Option<String>>(16)?.unwrap_or_default();
+    let updated_at = if updated_at_raw.trim().is_empty() {
+        created_at.clone()
+    } else {
+        updated_at_raw
+    };
+    let use_count = r.get::<_, Option<i64>>(15)?.unwrap_or(1).max(1);
     Ok(ClipboardItem {
         id: r.get(0)?,
         item_type,
@@ -1342,6 +1417,8 @@ fn read_item_row(r: &Row<'_>, storage_dir: &Path) -> rusqlite::Result<ClipboardI
         custom_tag: r.get::<_, Option<String>>(10)?.unwrap_or_default(),
         ocr_text: r.get::<_, Option<String>>(11)?.unwrap_or_default(),
         ocr_status: parse_ocr_status(&r.get::<_, Option<String>>(12)?.unwrap_or_default()),
+        use_count,
+        updated_at,
         full_image_path,
         full_source_icon_path,
         is_ocr_keyword_matched: false,

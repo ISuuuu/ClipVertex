@@ -586,6 +586,7 @@ fn persist_clipboard(
         full_image_path: String::new(),
         full_source_icon_path: String::new(),
         is_ocr_keyword_matched: false,
+        ..Default::default()
     };
 
     match database.insert_item(&mut item) {
