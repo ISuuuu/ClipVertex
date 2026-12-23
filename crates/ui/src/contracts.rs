@@ -262,6 +262,8 @@ pub struct CardViewItem {
     pub sensitive: Option<SensitiveView>,
     pub sha256: String,
     pub ocr_status: domain::models::OcrStatus,
+    pub missing_files: Vec<bool>,
+    pub file_icon_paths: Vec<String>,
 }
 
 impl CardViewItem {
@@ -464,6 +466,9 @@ pub enum SettingPatch {
     HoverPreview(bool),
     StartWithWindows(bool),
     SoundEffects(bool),
+    CopySoundEnabled(bool),
+    PasteSoundEnabled(bool),
+    SoundPreset(domain::models::SoundPreset),
     FullscreenDnd(bool),
     ManualDnd(bool),
     AutoMask(bool),
@@ -559,6 +564,8 @@ pub enum UiCommand {
     ToggleSetting(BoolSetting),
     UpsertAppPolicy(AppPolicyRule),
     DeleteAppPolicy(String),
+    AddAppPolicyManual,
+    ImportCustomSoundWav,
     BrowseWallpaper,
     BrowseStorageDir,
     StartBackfillOcr,

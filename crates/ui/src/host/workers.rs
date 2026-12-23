@@ -340,6 +340,9 @@ impl WorkerPool {
             WorkerRequest::PruneExpired { retention_days } => self
                 .clipboard
                 .send(WorkerRequest::PruneExpired { retention_days }),
+            WorkerRequest::ProbeFiles { items } => {
+                self.gc.send(WorkerRequest::ProbeFiles { items })
+            }
             WorkerRequest::HardwarePoll => self.hardware.send(WorkerRequest::HardwarePoll),
             WorkerRequest::SetHardware { brightness, volume } => self
                 .hardware
@@ -521,15 +524,34 @@ fn persist_clipboard(
         &payload.source_exe_path,
     );
 
+    if payload.item_type.is_file() {
+        let storage = database.storage_dir();
+        for raw_path in payload
+            .content
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !is_unc_path_str(raw_path) {
+                let is_dir = std::fs::metadata(raw_path)
+                    .map(|m| m.is_dir())
+                    .unwrap_or(false);
+                let _ = ensure_file_ext_icon_cached(&storage, raw_path, is_dir);
+            }
+        }
+    }
+
     let deduplicate = shared.deduplicate();
     let is_duplicate_of_latest =
         !deduplicate && database.get_latest_item_hash().as_deref() == Some(payload.sha256.as_str());
     if deduplicate || is_duplicate_of_latest {
-        match database.promote_duplicate_with_icon(
+        match database.promote_duplicate_with_rich(
             &payload.sha256,
             &payload.source_app,
             &payload.source_process,
             &source_icon,
+            &payload.rich_format,
+            &payload.rich_content,
         ) {
             Ok(Some(existing)) => {
                 shared.publish(WorkerResponse::ClipboardStored {
@@ -637,8 +659,10 @@ fn prune_expired_in_worker(
     };
     match database.prune_expired_items(retention_days) {
         Ok(removed) => {
-            run_post_prune_limits(shared, &database, gc_sender, removed > 0);
-            shared.publish(WorkerResponse::ExpiredPruned { removed });
+            let extra = run_post_prune_limits(shared, &database, gc_sender, removed > 0);
+            shared.publish(WorkerResponse::ExpiredPruned {
+                removed: removed.saturating_add(extra),
+            });
         }
         Err(error) => shared.publish(WorkerResponse::Failed {
             request_id: None,
@@ -652,30 +676,86 @@ fn run_post_prune_limits(
     database: &DatabaseService,
     gc_sender: Option<&SyncSender<WorkerRequest>>,
     already_pruned: bool,
-) {
-    let mut any_pruned = already_pruned;
+) -> usize {
+    let mut extra_pruned = 0usize;
     let max_count = shared.max_history_count();
     if max_count > 0 {
         if let Ok(pruned) = database.prune_old_items(max_count) {
-            if pruned > 0 {
-                any_pruned = true;
-            }
+            extra_pruned = extra_pruned.saturating_add(pruned);
         }
     }
     let max_storage_mb = shared.max_storage_mb();
     if max_storage_mb > 0 {
         let max_bytes = u64::from(max_storage_mb).saturating_mul(1024 * 1024);
         if let Ok(pruned) = database.prune_by_storage_limit(max_bytes) {
-            if pruned > 0 {
-                any_pruned = true;
-            }
+            extra_pruned = extra_pruned.saturating_add(pruned);
         }
     }
-    if any_pruned {
+    if already_pruned || extra_pruned > 0 {
         if let Some(sender) = gc_sender {
             let _ = sender.try_send(WorkerRequest::GcOrphans);
         }
     }
+    extra_pruned
+}
+
+fn is_unc_path_str(raw: &str) -> bool {
+    raw.starts_with(r"\\") || raw.starts_with("//")
+}
+
+fn ensure_file_ext_icon_cached(storage_dir: &Path, path_str: &str, is_dir: bool) -> String {
+    let key = win::app_icon::file_icon_cache_key(path_str, is_dir);
+    if key.is_empty() {
+        return String::new();
+    }
+    let icons_dir = storage_dir.join("file-icons");
+    let dest = icons_dir.join(format!("{key}.png"));
+    if dest.is_file() {
+        return dest.to_string_lossy().into_owned();
+    }
+    let Some(bytes) = win::app_icon::extract_file_ext_icon_png(path_str, is_dir) else {
+        return String::new();
+    };
+    if std::fs::create_dir_all(&icons_dir).is_err() {
+        return String::new();
+    }
+    let tmp = icons_dir.join(format!(".{key}.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &dest).is_ok() {
+        return dest.to_string_lossy().into_owned();
+    }
+    let _ = std::fs::remove_file(&tmp);
+    String::new()
+}
+
+fn probe_files_in_worker(shared: &Shared, items: Vec<(i64, Vec<String>)>) {
+    let storage_dir = shared.database().map(|db| db.storage_dir());
+    let mut results = Vec::with_capacity(items.len());
+    for (id, paths) in items {
+        let mut missing = Vec::with_capacity(paths.len());
+        let mut icon_paths = Vec::with_capacity(paths.len());
+        for raw in &paths {
+            if is_unc_path_str(raw) {
+                missing.push(false);
+                let icon = storage_dir
+                    .as_deref()
+                    .map(|dir| ensure_file_ext_icon_cached(dir, raw, false))
+                    .unwrap_or_default();
+                icon_paths.push(icon);
+            } else {
+                let meta = std::fs::metadata(raw);
+                let is_missing = meta.is_err();
+                let is_dir = meta.map(|m| m.is_dir()).unwrap_or(false);
+                missing.push(is_missing);
+                let icon = storage_dir
+                    .as_deref()
+                    .map(|dir| ensure_file_ext_icon_cached(dir, raw, is_dir))
+                    .unwrap_or_default();
+                icon_paths.push(icon);
+            }
+        }
+        results.push((id, missing, icon_paths));
+    }
+    shared.publish(WorkerResponse::FilesProbed { results });
 }
 
 /// Builds the card summary shown in the list. Mirrors the legacy wording so the
@@ -1067,11 +1147,16 @@ fn gc_loop(receiver: Receiver<WorkerRequest>, shared: Arc<Shared>) {
     'worker: loop {
         match receiver.recv() {
             Ok(WorkerRequest::Shutdown) | Err(_) => break,
+            Ok(WorkerRequest::ProbeFiles { items }) => {
+                probe_files_in_worker(&shared, items);
+                continue;
+            }
             Ok(_) => {}
         }
 
         // Debounce: absorb further requests that arrive inside the window so a
         // burst of deletions triggers exactly one disk sweep.
+        let mut pending_probes: Vec<Vec<(i64, Vec<String>)>> = Vec::new();
         let deadline = Instant::now() + shared.gc_debounce();
         loop {
             let now = Instant::now();
@@ -1080,10 +1165,14 @@ fn gc_loop(receiver: Receiver<WorkerRequest>, shared: Arc<Shared>) {
             }
             match receiver.recv_timeout(deadline - now) {
                 Ok(WorkerRequest::Shutdown) => break 'worker,
+                Ok(WorkerRequest::ProbeFiles { items }) => pending_probes.push(items),
                 Ok(_) => {}
                 Err(RecvTimeoutError::Timeout) => break,
                 Err(RecvTimeoutError::Disconnected) => break 'worker,
             }
+        }
+        for items in pending_probes {
+            probe_files_in_worker(&shared, items);
         }
 
         let removed = match shared.database() {

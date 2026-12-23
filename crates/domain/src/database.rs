@@ -216,11 +216,8 @@ impl DatabaseService {
             if guard.fts5_enabled && term.chars().count() >= 3 {
                 let fts_idx = bind_vals.len() + 1;
                 bind_vals.push(fts5_escape_phrase(term));
-                let like_idx = bind_vals.len() + 1;
-                bind_vals.push(format!("%{}%", escape_like(term)));
                 conditions.push(format!(
-                    "(Id IN (SELECT rowid FROM ClipboardItemsFts WHERE ClipboardItemsFts MATCH ?{fts_idx}) \
-                      OR SourceApp LIKE ?{like_idx} ESCAPE '\\')"
+                    "Id IN (SELECT rowid FROM ClipboardItemsFts WHERE ClipboardItemsFts MATCH ?{fts_idx})"
                 ));
             } else {
                 let idx = bind_vals.len() + 1;
@@ -462,6 +459,18 @@ impl DatabaseService {
         source_process: &str,
         source_icon: &str,
     ) -> CoreResult<Option<ClipboardItem>> {
+        self.promote_duplicate_with_rich(sha256, source_app, source_process, source_icon, "", "")
+    }
+
+    pub fn promote_duplicate_with_rich(
+        &self,
+        sha256: &str,
+        source_app: &str,
+        source_process: &str,
+        source_icon: &str,
+        rich_format: &str,
+        rich_content: &str,
+    ) -> CoreResult<Option<ClipboardItem>> {
         if sha256.trim().is_empty() {
             return Ok(None);
         }
@@ -472,7 +481,7 @@ impl DatabaseService {
             .query_row(
                 &format!(
                     "SELECT {ITEM_COLUMNS} FROM ClipboardItems WHERE Sha256 = ?1 \
-                     ORDER BY CreatedAt DESC, Id DESC LIMIT 1"
+                     ORDER BY COALESCE(NULLIF(UpdatedAt, ''), CreatedAt) DESC, Id DESC LIMIT 1"
                 ),
                 params![sha256],
                 |row| read_item_row(row, &storage),
@@ -499,18 +508,33 @@ impl DatabaseService {
         } else {
             source_icon.to_string()
         };
+        let upgrade_rich = !rich_format.trim().is_empty() && !rich_content.is_empty();
+        let (next_rich_format, next_rich_content) = if upgrade_rich {
+            (rich_format.trim().to_string(), rich_content.to_string())
+        } else {
+            (item.rich_format.clone(), item.rich_content.clone())
+        };
 
         guard.conn.execute(
-            "UPDATE ClipboardItems SET CreatedAt = ?1, UpdatedAt = ?1, UseCount = COALESCE(UseCount, 1) + 1, SourceApp = ?2, SourceProcess = ?3, SourceIcon = ?4 WHERE Id = ?5",
-            params![now, next_app, next_proc, next_icon, item.id],
+            "UPDATE ClipboardItems SET UpdatedAt = ?1, UseCount = COALESCE(UseCount, 1) + 1, SourceApp = ?2, SourceProcess = ?3, SourceIcon = ?4, RichFormat = ?5, RichContent = ?6 WHERE Id = ?7",
+            params![
+                now,
+                next_app,
+                next_proc,
+                next_icon,
+                next_rich_format,
+                next_rich_content,
+                item.id
+            ],
         )?;
 
-        item.created_at = now.clone();
         item.updated_at = now;
         item.use_count = item.use_count.max(1) + 1;
         item.source_app = next_app;
         item.source_process = next_proc;
         item.source_icon = next_icon;
+        item.rich_format = next_rich_format;
+        item.rich_content = next_rich_content;
         item.full_source_icon_path = resolve_app_icon_path(&storage, &item.source_icon)
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
@@ -624,14 +648,13 @@ impl DatabaseService {
     /// Returns the estimated storage bytes used by clipboard history (SQLite
     /// tables/indexes via `dbstat` with page-count fallback, plus files in `images/`).
     pub fn history_storage_bytes(&self) -> CoreResult<u64> {
-        let (db_bytes, storage_dir) = {
+        let (db_bytes, images_bytes) = {
             let guard = self.lock();
             (
                 db_history_bytes_on_conn(&guard.conn)?,
-                guard.storage_dir.clone(),
+                referenced_images_bytes_on_conn(&guard.conn, &guard.storage_dir)?,
             )
         };
-        let (_, images_bytes) = scan_images_dir(&storage_dir);
         Ok(db_bytes.saturating_add(images_bytes))
     }
 
@@ -649,20 +672,16 @@ impl DatabaseService {
         const DELETE_CHUNK: usize = 500;
 
         let mut total_deleted = 0usize;
-        let mut pending_reclaimed_images: HashSet<String> = HashSet::new();
-        let mut pending_reclaim_bytes = 0u64;
 
         loop {
-            let (db_bytes, storage_dir) = {
+            let (db_bytes, images_bytes, storage_dir) = {
                 let guard = self.lock();
-                (
-                    db_history_bytes_on_conn(&guard.conn)?,
-                    guard.storage_dir.clone(),
-                )
+                let db_bytes = db_history_bytes_on_conn(&guard.conn)?;
+                let images_bytes =
+                    referenced_images_bytes_on_conn(&guard.conn, &guard.storage_dir)?;
+                (db_bytes, images_bytes, guard.storage_dir.clone())
             };
-            let (_, images_bytes) = scan_images_dir(&storage_dir);
-            let effective_current =
-                db_bytes.saturating_add(images_bytes.saturating_sub(pending_reclaim_bytes));
+            let effective_current = db_bytes.saturating_add(images_bytes);
             if effective_current <= max_bytes {
                 break;
             }
@@ -698,22 +717,16 @@ impl DatabaseService {
             }
 
             let mut to_delete_ids: Vec<i64> = Vec::new();
-            let mut deleted_image_refs: Vec<(String, u64)> = Vec::new();
             let mut freed_est = 0u64;
 
             for (id, item_type, content, text_bytes) in candidates {
                 let row_bytes = if item_type.is_image() {
                     if let Some(path) = resolve_image_path(&storage_dir, &content) {
-                        let size = fs::metadata(&path)
+                        fs::metadata(&path)
                             .ok()
                             .filter(|m| m.is_file())
                             .map(|m| m.len())
-                            .unwrap_or(0);
-                        if let Some(name) = path.file_name() {
-                            deleted_image_refs
-                                .push((name.to_string_lossy().to_ascii_lowercase(), size));
-                        }
-                        size
+                            .unwrap_or(0)
                     } else {
                         0
                     }
@@ -742,31 +755,6 @@ impl DatabaseService {
                     round_deleted += tx.execute(&sql, params_from_iter(chunk.iter()))?;
                 }
                 tx.commit()?;
-
-                if round_deleted > 0 && !deleted_image_refs.is_empty() {
-                    let mut referenced: HashSet<String> = HashSet::new();
-                    let mut stmt = guard.conn.prepare(
-                        "SELECT Content FROM ClipboardItems \
-                         WHERE LOWER(ItemType) IN ('image', 'png', 'picture')",
-                    )?;
-                    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-                    for rel in rows {
-                        let rel = rel?;
-                        if let Some(path) = resolve_image_path(&storage_dir, &rel) {
-                            if let Some(name) = path.file_name() {
-                                referenced.insert(name.to_string_lossy().to_ascii_lowercase());
-                            }
-                        }
-                    }
-                    for (name_lower, size) in deleted_image_refs {
-                        if !referenced.contains(&name_lower)
-                            && pending_reclaimed_images.insert(name_lower)
-                        {
-                            pending_reclaim_bytes = pending_reclaim_bytes.saturating_add(size);
-                        }
-                    }
-                }
-
                 round_deleted
             };
 
@@ -911,10 +899,16 @@ impl DatabaseService {
                 ""
             };
             let clean_note = sanitize_note(&s.note);
+            let use_count = s.use_count.max(1);
+            let updated_at = if s.updated_at.trim().is_empty() {
+                created.clone()
+            } else {
+                s.updated_at.clone()
+            };
             tx.execute(
                 "INSERT INTO ClipboardItems
-                 (ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText, OcrStatus, SourceIcon, IsFavorite, Note, RichFormat, RichContent)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                 (ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText, OcrStatus, SourceIcon, IsFavorite, UseCount, UpdatedAt, Note, RichFormat, RichContent)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
                 params![
                     s.item_type.as_str(),
                     s.content,
@@ -930,6 +924,8 @@ impl DatabaseService {
                     ocr_status.as_str(),
                     safe_icon,
                     i64::from(s.is_favorite),
+                    use_count,
+                    updated_at,
                     clean_note,
                     s.rich_format,
                     s.rich_content,
@@ -1151,11 +1147,17 @@ impl DatabaseService {
         let mut restored = 0usize;
         for item in items {
             let clean_note = sanitize_note(&item.note);
+            let use_count = item.use_count.max(1);
+            let updated_at = if item.updated_at.trim().is_empty() {
+                item.created_at.as_str()
+            } else {
+                item.updated_at.as_str()
+            };
             tx.execute(
                 "INSERT INTO ClipboardItems
                  (ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned,
-                  CharCount, Sha256, CustomTag, OcrText, OcrStatus, SourceIcon, IsFavorite, Note, RichFormat, RichContent)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                  CharCount, Sha256, CustomTag, OcrText, OcrStatus, SourceIcon, IsFavorite, UseCount, UpdatedAt, Note, RichFormat, RichContent)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
                 params![
                     item.item_type.as_str(),
                     item.content,
@@ -1171,6 +1173,8 @@ impl DatabaseService {
                     item.ocr_status.as_str(),
                     item.source_icon,
                     item.is_favorite as i32,
+                    use_count,
+                    updated_at,
                     clean_note,
                     item.rich_format,
                     item.rich_content,
@@ -1584,8 +1588,18 @@ fn ensure_v3_columns(conn: &Connection) -> CoreResult<()> {
 }
 
 fn ensure_fts5_index(conn: &Connection) -> CoreResult<bool> {
+    let needs_v2_rebuild = meta_get(conn, "fts5_v2")?.as_deref() != Some("1");
+    if needs_v2_rebuild {
+        let _ = conn.execute_batch(
+            "DROP TRIGGER IF EXISTS trg_items_fts_ai;
+             DROP TRIGGER IF EXISTS trg_items_fts_ad;
+             DROP TRIGGER IF EXISTS trg_items_fts_au;
+             DROP TABLE IF EXISTS ClipboardItemsFts;",
+        );
+    }
+
     let create_sql = "CREATE VIRTUAL TABLE IF NOT EXISTS ClipboardItemsFts USING fts5(
-        Content, Summary, OcrText, CustomTag, Note,
+        Content, Summary, SourceApp, OcrText, CustomTag, Note,
         content='ClipboardItems',
         content_rowid='Id',
         tokenize='trigram'
@@ -1596,29 +1610,30 @@ fn ensure_fts5_index(conn: &Connection) -> CoreResult<bool> {
 
     conn.execute_batch(
         "CREATE TRIGGER IF NOT EXISTS trg_items_fts_ai AFTER INSERT ON ClipboardItems BEGIN
-             INSERT INTO ClipboardItemsFts(rowid, Content, Summary, OcrText, CustomTag, Note)
-             VALUES (new.Id, new.Content, new.Summary, new.OcrText, new.CustomTag, new.Note);
+             INSERT INTO ClipboardItemsFts(rowid, Content, Summary, SourceApp, OcrText, CustomTag, Note)
+             VALUES (new.Id, new.Content, new.Summary, new.SourceApp, new.OcrText, new.CustomTag, new.Note);
          END;
 
          CREATE TRIGGER IF NOT EXISTS trg_items_fts_ad AFTER DELETE ON ClipboardItems BEGIN
-             INSERT INTO ClipboardItemsFts(ClipboardItemsFts, rowid, Content, Summary, OcrText, CustomTag, Note)
-             VALUES ('delete', old.Id, old.Content, old.Summary, old.OcrText, old.CustomTag, old.Note);
+             INSERT INTO ClipboardItemsFts(ClipboardItemsFts, rowid, Content, Summary, SourceApp, OcrText, CustomTag, Note)
+             VALUES ('delete', old.Id, old.Content, old.Summary, old.SourceApp, old.OcrText, old.CustomTag, old.Note);
          END;
 
-         CREATE TRIGGER IF NOT EXISTS trg_items_fts_au AFTER UPDATE OF Content, Summary, OcrText, CustomTag, Note ON ClipboardItems BEGIN
-             INSERT INTO ClipboardItemsFts(ClipboardItemsFts, rowid, Content, Summary, OcrText, CustomTag, Note)
-             VALUES ('delete', old.Id, old.Content, old.Summary, old.OcrText, old.CustomTag, old.Note);
-             INSERT INTO ClipboardItemsFts(rowid, Content, Summary, OcrText, CustomTag, Note)
-             VALUES (new.Id, new.Content, new.Summary, new.OcrText, new.CustomTag, new.Note);
+         CREATE TRIGGER IF NOT EXISTS trg_items_fts_au AFTER UPDATE OF Content, Summary, SourceApp, OcrText, CustomTag, Note ON ClipboardItems BEGIN
+             INSERT INTO ClipboardItemsFts(ClipboardItemsFts, rowid, Content, Summary, SourceApp, OcrText, CustomTag, Note)
+             VALUES ('delete', old.Id, old.Content, old.Summary, old.SourceApp, old.OcrText, old.CustomTag, old.Note);
+             INSERT INTO ClipboardItemsFts(rowid, Content, Summary, SourceApp, OcrText, CustomTag, Note)
+             VALUES (new.Id, new.Content, new.Summary, new.SourceApp, new.OcrText, new.CustomTag, new.Note);
          END;",
     )?;
 
-    if meta_get(conn, "fts5_v1")?.as_deref() != Some("1") {
+    if needs_v2_rebuild {
         conn.execute(
             "INSERT INTO ClipboardItemsFts(ClipboardItemsFts) VALUES('rebuild')",
             [],
         )?;
         meta_set(conn, "fts5_v1", "1")?;
+        meta_set(conn, "fts5_v2", "1")?;
     }
     Ok(true)
 }
@@ -1708,6 +1723,26 @@ fn scan_images_dir(storage_dir: &Path) -> (i64, u64) {
         }
     }
     (image_count, images_size_bytes)
+}
+
+fn referenced_images_bytes_on_conn(conn: &Connection, storage_dir: &Path) -> CoreResult<u64> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT Content FROM ClipboardItems \
+         WHERE LOWER(ItemType) IN ('image', 'png', 'picture') AND Content != ''",
+    )?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    let mut total = 0u64;
+    for row in rows {
+        let content = row?;
+        if let Some(path) = resolve_image_path(storage_dir, &content) {
+            if let Ok(md) = fs::metadata(&path) {
+                if md.is_file() {
+                    total = total.saturating_add(md.len());
+                }
+            }
+        }
+    }
+    Ok(total)
 }
 
 fn db_history_bytes_on_conn(conn: &Connection) -> CoreResult<u64> {

@@ -757,21 +757,25 @@ fn merged_app_policy_rules(
     policy_rules: &[AppPolicyRule],
     known_source_apps: &[(String, String)],
 ) -> Vec<AppPolicyRule> {
-    let mut map: BTreeMap<String, AppPolicyRule> = BTreeMap::new();
+    let mut map: BTreeMap<String, (AppPolicyRule, bool)> = BTreeMap::new();
     for rule in policy_rules {
         let key = normalize_process_name(&rule.process_name);
         if key.is_empty() {
             continue;
         }
+        let had_explicit = !rule.display_name.trim().is_empty();
         map.insert(
             key.clone(),
-            AppPolicyRule {
-                display_name: friendly_app_name(&key, &rule.display_name),
-                process_name: key,
-                flags: AppPolicyFlags::from_bits_truncate(rule.flags.bits()),
-                origin: rule.origin,
-                updated_at: rule.updated_at.clone(),
-            },
+            (
+                AppPolicyRule {
+                    display_name: rule.display_name.trim().to_string(),
+                    process_name: key,
+                    flags: AppPolicyFlags::from_bits_truncate(rule.flags.bits()),
+                    origin: rule.origin,
+                    updated_at: rule.updated_at.clone(),
+                },
+                had_explicit,
+            ),
         );
     }
     for (raw_proc, raw_display) in known_source_apps {
@@ -781,20 +785,32 @@ fn merged_app_policy_rules(
         }
         let cleaned_display = friendly_app_name(&key, raw_display);
         map.entry(key.clone())
-            .and_modify(|existing| {
-                if existing.display_name.is_empty() && !cleaned_display.is_empty() {
+            .and_modify(|(existing, had_explicit)| {
+                if !*had_explicit && !cleaned_display.is_empty() {
                     existing.display_name = cleaned_display.clone();
+                    *had_explicit = true;
                 }
             })
-            .or_insert_with(|| AppPolicyRule {
-                process_name: key,
-                display_name: cleaned_display,
-                flags: AppPolicyFlags::NONE,
-                origin: AppPolicyOrigin::User,
-                updated_at: String::new(),
+            .or_insert_with(|| {
+                (
+                    AppPolicyRule {
+                        process_name: key,
+                        display_name: cleaned_display,
+                        flags: AppPolicyFlags::NONE,
+                        origin: AppPolicyOrigin::User,
+                        updated_at: String::new(),
+                    },
+                    true,
+                )
             });
     }
-    let mut out: Vec<AppPolicyRule> = map.into_values().collect();
+    let mut out: Vec<AppPolicyRule> = map
+        .into_values()
+        .map(|(mut rule, _)| {
+            rule.display_name = friendly_app_name(&rule.process_name, &rule.display_name);
+            rule
+        })
+        .collect();
     out.sort_by(|a, b| {
         let a_active = !a.flags.is_empty();
         let b_active = !b.flags.is_empty();
@@ -1041,6 +1057,7 @@ fn build_tab_cards<'a>(
 
             let is_exit_close = s.close_action.eq_ignore_ascii_case("Exit")
                 || s.close_action.eq_ignore_ascii_case("ExitApp");
+            let click_behavior = s.effective_click_behavior();
             groups.push(CardGroup {
                 title: tr(lang, "SettingsCardBehavior"),
                 danger: false,
@@ -1057,21 +1074,63 @@ fn build_tab_cards<'a>(
                         inner_w,
                         vec![
                             (
-                                tr(lang, "DoubleClickCopy"),
-                                !s.double_click_action.eq_ignore_ascii_case("PasteAndHide"),
+                                tr(lang, "ClickDisabled"),
+                                click_behavior == CardClickBehavior::Disabled,
                                 UiCommand::UpdateSetting(SettingPatch::DoubleClickAction(
-                                    "CopyOnly".to_string(),
+                                    CardClickBehavior::Disabled.as_str().to_string(),
                                 )),
                             ),
                             (
-                                tr(lang, "DoubleClickPaste"),
-                                s.double_click_action.eq_ignore_ascii_case("PasteAndHide"),
+                                tr(lang, "ClickSinglePaste"),
+                                click_behavior == CardClickBehavior::SingleClickPaste,
                                 UiCommand::UpdateSetting(SettingPatch::DoubleClickAction(
-                                    "PasteAndHide".to_string(),
+                                    CardClickBehavior::SingleClickPaste.as_str().to_string(),
+                                )),
+                            ),
+                            (
+                                tr(lang, "ClickDoublePaste"),
+                                click_behavior == CardClickBehavior::DoubleClickPaste,
+                                UiCommand::UpdateSetting(SettingPatch::DoubleClickAction(
+                                    CardClickBehavior::DoubleClickPaste.as_str().to_string(),
+                                )),
+                            ),
+                            (
+                                tr(lang, "ClickSingleCopy"),
+                                click_behavior == CardClickBehavior::SingleClickCopy,
+                                UiCommand::UpdateSetting(SettingPatch::DoubleClickAction(
+                                    CardClickBehavior::SingleClickCopy.as_str().to_string(),
+                                )),
+                            ),
+                            (
+                                tr(lang, "ClickDoubleCopy"),
+                                click_behavior == CardClickBehavior::DoubleClickCopy,
+                                UiCommand::UpdateSetting(SettingPatch::DoubleClickAction(
+                                    CardClickBehavior::DoubleClickCopy.as_str().to_string(),
                                 )),
                             ),
                         ],
                     ),
+                    CardRow::PatchToggle {
+                        label: tr(lang, "ChkCopyThenHide"),
+                        checked: s.copy_then_hide,
+                        command: UiCommand::UpdateSetting(SettingPatch::CopyThenHide(
+                            !s.copy_then_hide,
+                        )),
+                    },
+                    CardRow::PatchToggle {
+                        label: tr(lang, "ChkClearFiltersOnOpen"),
+                        checked: s.clear_filters_on_open,
+                        command: UiCommand::UpdateSetting(SettingPatch::ClearFiltersOnOpen(
+                            !s.clear_filters_on_open,
+                        )),
+                    },
+                    CardRow::PatchToggle {
+                        label: tr(lang, "ChkScrollToTopOnOpen"),
+                        checked: s.scroll_to_top_on_open,
+                        command: UiCommand::UpdateSetting(SettingPatch::ScrollToTopOnOpen(
+                            !s.scroll_to_top_on_open,
+                        )),
+                    },
                     seg_row(
                         c,
                         tr(lang, "CloseActionTitle"),
@@ -1135,7 +1194,8 @@ fn build_tab_cards<'a>(
         SettingsTab::Appearance => {
             let op_norm = domain::theme::normalize_window_opacity(s.window_opacity);
             let transp_pct = ((1.0 - op_norm) * 100.0).round().clamp(0.0, 85.0) as i32;
-            let click_behavior = s.effective_click_behavior();
+            let copy_snd = s.effective_copy_sound_enabled();
+            let paste_snd = s.effective_paste_sound_enabled();
             vec![
                 CardGroup {
                     title: tr(lang, "SettingsCardTheme"),
@@ -1190,12 +1250,63 @@ fn build_tab_cards<'a>(
                 CardGroup {
                     title: tr(lang, "SettingsCardSound"),
                     danger: false,
-                    rows: vec![CardRow::Toggle {
-                        label: tr(lang, "ChkSoundEffects"),
-                        hint: None,
-                        checked: s.enable_sound_effects,
-                        setting: BoolSetting::SoundEffects,
-                    }],
+                    rows: vec![
+                        CardRow::PatchToggle {
+                            label: tr(lang, "ChkCopySound"),
+                            checked: copy_snd,
+                            command: UiCommand::UpdateSetting(SettingPatch::CopySoundEnabled(
+                                !copy_snd,
+                            )),
+                        },
+                        CardRow::PatchToggle {
+                            label: tr(lang, "ChkPasteSound"),
+                            checked: paste_snd,
+                            command: UiCommand::UpdateSetting(SettingPatch::PasteSoundEnabled(
+                                !paste_snd,
+                            )),
+                        },
+                        seg_row(
+                            c,
+                            tr(lang, "SoundPresetLabel"),
+                            inner_w,
+                            vec![
+                                (
+                                    tr(lang, "SoundPresetTap"),
+                                    s.sound_preset == domain::models::SoundPreset::Tap,
+                                    UiCommand::UpdateSetting(SettingPatch::SoundPreset(
+                                        domain::models::SoundPreset::Tap,
+                                    )),
+                                ),
+                                (
+                                    tr(lang, "SoundPresetDrop"),
+                                    s.sound_preset == domain::models::SoundPreset::Drop,
+                                    UiCommand::UpdateSetting(SettingPatch::SoundPreset(
+                                        domain::models::SoundPreset::Drop,
+                                    )),
+                                ),
+                                (
+                                    tr(lang, "SoundPresetChime"),
+                                    s.sound_preset == domain::models::SoundPreset::Chime,
+                                    UiCommand::UpdateSetting(SettingPatch::SoundPreset(
+                                        domain::models::SoundPreset::Chime,
+                                    )),
+                                ),
+                                (
+                                    tr(lang, "SoundPresetCustom"),
+                                    s.sound_preset == domain::models::SoundPreset::Custom,
+                                    UiCommand::UpdateSetting(SettingPatch::SoundPreset(
+                                        domain::models::SoundPreset::Custom,
+                                    )),
+                                ),
+                            ],
+                        ),
+                        CardRow::PrimaryAction {
+                            label: tr(lang, "BtnImportCustomWav").to_string(),
+                            active: !s.custom_sound_path.trim().is_empty(),
+                            danger: false,
+                            action: UiCommand::ImportCustomSoundWav,
+                        },
+                    ],
                 },
                 CardGroup {
                     title: tr(lang, "CardDensityLabel"),
@@ -1229,75 +1340,6 @@ fn build_tab_cards<'a>(
                         ],
                     )],
                 },
-                CardGroup {
-                    title: tr(lang, "SettingsCardBehavior"),
-                    danger: false,
-                    rows: vec![
-                        seg_row(
-                            c,
-                            tr(lang, "DoubleClickTitle"),
-                            inner_w,
-                            vec![
-                                (
-                                    tr(lang, "ClickDisabled"),
-                                    click_behavior == CardClickBehavior::Disabled,
-                                    UiCommand::UpdateSetting(SettingPatch::DoubleClickAction(
-                                        CardClickBehavior::Disabled.as_str().to_string(),
-                                    )),
-                                ),
-                                (
-                                    tr(lang, "ClickSinglePaste"),
-                                    click_behavior == CardClickBehavior::SingleClickPaste,
-                                    UiCommand::UpdateSetting(SettingPatch::DoubleClickAction(
-                                        CardClickBehavior::SingleClickPaste.as_str().to_string(),
-                                    )),
-                                ),
-                                (
-                                    tr(lang, "ClickDoublePaste"),
-                                    click_behavior == CardClickBehavior::DoubleClickPaste,
-                                    UiCommand::UpdateSetting(SettingPatch::DoubleClickAction(
-                                        CardClickBehavior::DoubleClickPaste.as_str().to_string(),
-                                    )),
-                                ),
-                                (
-                                    tr(lang, "ClickSingleCopy"),
-                                    click_behavior == CardClickBehavior::SingleClickCopy,
-                                    UiCommand::UpdateSetting(SettingPatch::DoubleClickAction(
-                                        CardClickBehavior::SingleClickCopy.as_str().to_string(),
-                                    )),
-                                ),
-                                (
-                                    tr(lang, "ClickDoubleCopy"),
-                                    click_behavior == CardClickBehavior::DoubleClickCopy,
-                                    UiCommand::UpdateSetting(SettingPatch::DoubleClickAction(
-                                        CardClickBehavior::DoubleClickCopy.as_str().to_string(),
-                                    )),
-                                ),
-                            ],
-                        ),
-                        CardRow::PatchToggle {
-                            label: tr(lang, "ChkCopyThenHide"),
-                            checked: s.copy_then_hide,
-                            command: UiCommand::UpdateSetting(SettingPatch::CopyThenHide(
-                                !s.copy_then_hide,
-                            )),
-                        },
-                        CardRow::PatchToggle {
-                            label: tr(lang, "ChkClearFiltersOnOpen"),
-                            checked: s.clear_filters_on_open,
-                            command: UiCommand::UpdateSetting(SettingPatch::ClearFiltersOnOpen(
-                                !s.clear_filters_on_open,
-                            )),
-                        },
-                        CardRow::PatchToggle {
-                            label: tr(lang, "ChkScrollToTopOnOpen"),
-                            checked: s.scroll_to_top_on_open,
-                            command: UiCommand::UpdateSetting(SettingPatch::ScrollToTopOnOpen(
-                                !s.scroll_to_top_on_open,
-                            )),
-                        },
-                    ],
-                },
             ]
         }
 
@@ -1316,6 +1358,12 @@ fn build_tab_cards<'a>(
                     policy_rows.push(CardRow::PolicyAppRow { rule, lang });
                 }
             }
+            policy_rows.push(CardRow::PrimaryAction {
+                label: tr(lang, "BtnAddAppPolicy").to_string(),
+                active: false,
+                danger: false,
+                action: UiCommand::AddAppPolicyManual,
+            });
             vec![
                 CardGroup {
                     title: tr(lang, "SettingsCardDnd"),
@@ -1503,6 +1551,11 @@ fn build_tab_cards<'a>(
                                     s.max_storage_mb == 4096,
                                     UiCommand::UpdateSetting(SettingPatch::MaxStorageMb(4096)),
                                 ),
+                                (
+                                    "8G",
+                                    s.max_storage_mb == 8192,
+                                    UiCommand::UpdateSetting(SettingPatch::MaxStorageMb(8192)),
+                                ),
                             ],
                         ),
                         seg_row(
@@ -1551,6 +1604,11 @@ fn build_tab_cards<'a>(
                                     "16 MB",
                                     s.max_image_mb == 16,
                                     UiCommand::UpdateSetting(SettingPatch::MaxImageMb(16)),
+                                ),
+                                (
+                                    "32 MB",
+                                    s.max_image_mb == 32,
+                                    UiCommand::UpdateSetting(SettingPatch::MaxImageMb(32)),
                                 ),
                             ],
                         ),
@@ -3475,10 +3533,18 @@ mod tests {
                 .hit_zones
                 .iter()
                 .any(|z| z.command == UiCommand::SliderOpacity));
+            assert!(out_app.hit_zones.iter().any(
+                |z| z.command == UiCommand::UpdateSetting(SettingPatch::CopySoundEnabled(true))
+            ));
             assert!(out_app
                 .hit_zones
                 .iter()
-                .any(|z| z.command == UiCommand::ToggleSetting(BoolSetting::SoundEffects)));
+                .any(|z| z.command
+                    == UiCommand::UpdateSetting(SettingPatch::PasteSoundEnabled(true))));
+            assert!(out_app
+                .hit_zones
+                .iter()
+                .any(|z| z.command == UiCommand::ImportCustomSoundWav));
 
             let out_priv = render_settings_at(
                 &gfx,
@@ -3490,6 +3556,10 @@ mod tests {
                 .hit_zones
                 .iter()
                 .any(|z| z.command == UiCommand::FocusField(FocusedField::Blacklist)));
+            assert!(out_priv
+                .hit_zones
+                .iter()
+                .any(|z| z.command == UiCommand::AddAppPolicyManual));
             assert!(out_priv.hit_zones.iter().any(|z| z.command
                 == UiCommand::UpdateSetting(SettingPatch::SensitiveHandling(
                     domain::models::SensitiveHandling::Skip
@@ -3837,7 +3907,7 @@ let ok = true;
             ..Default::default()
         };
 
-        let expected: [(SettingsTab, &[BoolSetting]); 5] = [
+        let expected: [(SettingsTab, &[BoolSetting]); 4] = [
             (
                 SettingsTab::General,
                 &[
@@ -3848,7 +3918,6 @@ let ok = true;
                     BoolSetting::HideOnDeactivate,
                 ],
             ),
-            (SettingsTab::Appearance, &[BoolSetting::SoundEffects]),
             (
                 SettingsTab::Privacy,
                 &[
@@ -3882,7 +3951,7 @@ let ok = true;
                 total_checked += 1;
             }
         }
-        assert_eq!(total_checked, 12);
+        assert_eq!(total_checked, 11);
     }
 
     #[test]
@@ -4206,10 +4275,19 @@ let ok = true;
         let gfx = GfxContext::new().expect("gfx");
         let settings = AppSettings::default();
         let stats = DbStats::default();
-        let model = settings_model(&settings, &stats, "zh-CN", SettingsTab::Appearance);
-        let mut out = FrameLayoutOutput::default();
+
+        // Density and sound preset controls live in Appearance (no duplicate behavior card).
+        let app_model = settings_model(&settings, &stats, "zh-CN", SettingsTab::Appearance);
+        let mut out_app = FrameLayoutOutput::default();
         gfx.render_offscreen_rgba(SETTINGS_WIN_DIP_W as u32, 1000, 1.0, |c| {
-            render_settings_window(c, &model, &mut out, SETTINGS_WIN_DIP_W, 1000.0, None);
+            render_settings_window(
+                c,
+                &app_model,
+                &mut out_app,
+                SETTINGS_WIN_DIP_W,
+                1000.0,
+                None,
+            );
         })
         .expect("render appearance tab");
 
@@ -4217,6 +4295,52 @@ let ok = true;
             SettingPatch::CardDensity(CardDensity::Compact),
             SettingPatch::CardDensity(CardDensity::Standard),
             SettingPatch::CardDensity(CardDensity::Comfortable),
+            SettingPatch::CopySoundEnabled(true),
+            SettingPatch::PasteSoundEnabled(true),
+            SettingPatch::SoundPreset(domain::models::SoundPreset::Tap),
+            SettingPatch::SoundPreset(domain::models::SoundPreset::Drop),
+            SettingPatch::SoundPreset(domain::models::SoundPreset::Chime),
+            SettingPatch::SoundPreset(domain::models::SoundPreset::Custom),
+        ] {
+            assert!(
+                out_app
+                    .hit_zones
+                    .iter()
+                    .any(|z| z.command == UiCommand::UpdateSetting(expected.clone())),
+                "missing setting patch {expected:?} in Appearance"
+            );
+        }
+        assert!(
+            out_app
+                .hit_zones
+                .iter()
+                .any(|z| z.command == UiCommand::ImportCustomSoundWav),
+            "missing ImportCustomSoundWav in Appearance"
+        );
+        assert!(
+            !out_app.hit_zones.iter().any(|z| matches!(
+                z.command,
+                UiCommand::UpdateSetting(SettingPatch::DoubleClickAction(_))
+            )),
+            "Appearance must not duplicate the click-behavior card from General"
+        );
+
+        // Single consolidated 5-way click behavior + open reset switches live in General.
+        let gen_model = settings_model(&settings, &stats, "zh-CN", SettingsTab::General);
+        let mut out_gen = FrameLayoutOutput::default();
+        gfx.render_offscreen_rgba(SETTINGS_WIN_DIP_W as u32, 1000, 1.0, |c| {
+            render_settings_window(
+                c,
+                &gen_model,
+                &mut out_gen,
+                SETTINGS_WIN_DIP_W,
+                1000.0,
+                None,
+            );
+        })
+        .expect("render general tab");
+
+        for expected in [
             SettingPatch::DoubleClickAction("Disabled".to_string()),
             SettingPatch::DoubleClickAction("SingleClickPaste".to_string()),
             SettingPatch::DoubleClickAction("DoubleClickPaste".to_string()),
@@ -4227,10 +4351,11 @@ let ok = true;
             SettingPatch::ScrollToTopOnOpen(true),
         ] {
             assert!(
-                out.hit_zones
+                out_gen
+                    .hit_zones
                     .iter()
                     .any(|z| z.command == UiCommand::UpdateSetting(expected.clone())),
-                "missing setting patch {expected:?}"
+                "missing setting patch {expected:?} in General"
             );
         }
     }

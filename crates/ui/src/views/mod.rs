@@ -173,6 +173,8 @@ mod tests {
             sensitive: None,
             sha256: String::new(),
             ocr_status: domain::models::OcrStatus::Pending,
+            missing_files: Vec::new(),
+            file_icon_paths: Vec::new(),
         }
     }
 

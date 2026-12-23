@@ -37,13 +37,13 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
-fn append_crash_log(path: &std::path::Path, entry: &str) {
+fn append_app_log(path: &std::path::Path, level: &str, entry: &str) {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(meta) = std::fs::metadata(path) {
         if meta.len() >= MAX_CRASH_LOG_BYTES {
-            let old_path = path.with_extension("log.old");
+            let old_path = path.with_file_name("crash.log.old");
             let _ = std::fs::remove_file(&old_path);
             let _ = std::fs::rename(path, &old_path);
         }
@@ -54,7 +54,7 @@ fn append_crash_log(path: &std::path::Path, entry: &str) {
         .unwrap_or_default();
     let bounded_entry = truncate_utf8_bytes(entry, MAX_CRASH_ENTRY_BYTES);
     let line = format!(
-        "[ClipVertex v{} panic ts={stamp}]\n{bounded_entry}\n----\n",
+        "[ClipVertex v{} {level} ts={stamp}]\n{bounded_entry}\n----\n",
         domain::APP_VERSION
     );
     let _ = std::fs::OpenOptions::new()
@@ -62,6 +62,10 @@ fn append_crash_log(path: &std::path::Path, entry: &str) {
         .append(true)
         .open(path)
         .and_then(|mut file| file.write_all(line.as_bytes()));
+}
+
+fn append_crash_log(path: &std::path::Path, entry: &str) {
+    append_app_log(path, "panic", entry);
 }
 
 fn install_crash_hook(log_path: PathBuf) {
@@ -87,20 +91,35 @@ fn report_startup_error(log_path: &std::path::Path, message: &str, silent: bool)
     }
 }
 
-fn apply_pending_restore_on_startup(storage_dir: &std::path::Path, log_path: &std::path::Path) {
-    match domain::profile_backup::apply_pending_restore_if_present(storage_dir) {
+fn apply_pending_restore_on_startup(
+    storage_dir: &std::path::Path,
+    settings_root: &std::path::Path,
+    log_path: &std::path::Path,
+    silent: bool,
+) {
+    match domain::profile_backup::apply_pending_restore_with_settings(storage_dir, settings_root) {
         Ok(true) => {
-            append_crash_log(
+            append_app_log(
                 log_path,
+                "info",
                 "Applied staged full backup from .pending_restore before opening database.",
             );
         }
         Ok(false) => {}
         Err(err) => {
-            append_crash_log(
-                log_path,
-                &format!("Failed to apply staged full backup from .pending_restore: {err}"),
+            let pending_dir = storage_dir.join(".pending_restore");
+            if pending_dir.exists() {
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let quarantine = storage_dir.join(format!(".pending_restore.failed.{stamp}"));
+                let _ = std::fs::rename(&pending_dir, &quarantine);
+            }
+            let message = format!(
+                "Failed to apply staged full backup from .pending_restore (original database kept, staged folder quarantined): {err}"
             );
+            report_startup_error(log_path, &message, silent);
         }
     }
 }
@@ -173,9 +192,11 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::FAILURE;
     }
 
-    // Runs after acquiring the single-instance guard so a second launch cannot
-    // race the running instance's database files.
-    apply_pending_restore_on_startup(&storage_dir, &crash_log);
+    // Runs only after acquiring the single-instance guard so a second launch or
+    // `--self-test` cannot race the running instance's database files.
+    if !self_test {
+        apply_pending_restore_on_startup(&storage_dir, &settings_root, &crash_log, start_silent);
+    }
 
     let config = HostRuntimeConfig {
         self_test,
@@ -283,7 +304,7 @@ mod tests {
         let root = unique_temp_dir("pending_restore_noop");
         let log_path = root.join("crash.log");
 
-        apply_pending_restore_on_startup(&root, &log_path);
+        apply_pending_restore_on_startup(&root, &root, &log_path, true);
 
         assert!(!log_path.exists());
         let _ = std::fs::remove_dir_all(&root);
@@ -300,11 +321,15 @@ mod tests {
         std::fs::write(pending_dir.join("clipboard.db"), b"not-a-sqlite-db")
             .expect("write invalid pending db");
 
-        apply_pending_restore_on_startup(&root, &log_path);
+        apply_pending_restore_on_startup(&root, &root, &log_path, true);
 
         assert_eq!(
             std::fs::read(&live_db).expect("read live db"),
             b"existing-live-db"
+        );
+        assert!(
+            !pending_dir.exists(),
+            "failed .pending_restore must be quarantined to avoid retry loops"
         );
         let log = std::fs::read_to_string(&log_path).expect("error logged");
         assert!(log.contains("Failed to apply staged full backup"));
@@ -325,7 +350,7 @@ mod tests {
             .expect("checkpoint pending db");
         drop(pending_db_svc);
 
-        apply_pending_restore_on_startup(&root, &log_path);
+        apply_pending_restore_on_startup(&root, &root, &log_path, true);
 
         assert!(root.join("clipboard.db").is_file());
         assert!(!pending_dir.exists());

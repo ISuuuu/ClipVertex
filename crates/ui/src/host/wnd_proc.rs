@@ -406,6 +406,7 @@ fn on_mouse_move(host: &Rc<RefCell<HostState>>, wparam: WPARAM, lparam: LPARAM) 
         if let Ok(mut guard) = host.try_borrow_mut() {
             guard.leave_modal();
             guard.drag_start = None;
+            guard.pending_single_click = None;
         }
     }
 }
@@ -436,7 +437,6 @@ fn on_left_button_down(host: &Rc<RefCell<HostState>>, lparam: LPARAM) {
     let ctrl = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
     let shift = unsafe { (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 };
     let mut pending: Option<UiCommand> = None;
-    let mut pending_card_action: Option<(i64, CardTriggerAction)> = None;
     let mut capture_hwnd: Option<HWND> = None;
     {
         let Ok(mut guard) = host.try_borrow_mut() else {
@@ -484,14 +484,15 @@ fn on_left_button_down(host: &Rc<RefCell<HostState>>, lparam: LPARAM) {
                         state.settings_mgr.settings.effective_click_behavior(),
                         false,
                     );
-                    if action != CardTriggerAction::None {
-                        if let Some(card_id) = state.cards.get(idx).map(|card| card.id) {
-                            pending_card_action = Some((card_id, action));
-                        }
-                    } else if let Some(ci) = zone.card_idx {
-                        if let Some(card_id) = state.cards.get(ci).map(|card| card.id) {
-                            state.drag_start = Some((px, py, card_id));
-                        }
+                    if let Some(card_id) = state.cards.get(idx).map(|card| card.id) {
+                        state.drag_start = Some((px, py, card_id));
+                        let dip_x = px as f32 / state.dpi_scale;
+                        let dip_y = py as f32 / state.dpi_scale;
+                        state.pending_single_click = match action {
+                            CardTriggerAction::Paste => Some((card_id, 1, dip_x, dip_y)),
+                            CardTriggerAction::Copy => Some((card_id, 2, dip_x, dip_y)),
+                            CardTriggerAction::None => None,
+                        };
                     }
                     pending = Some(UiCommand::SelectCard(idx));
                 }
@@ -521,22 +522,25 @@ fn on_left_button_down(host: &Rc<RefCell<HostState>>, lparam: LPARAM) {
             commands::dispatch(host, command);
         }
     }
-    if let Some((card_id, action)) = pending_card_action {
-        match action {
-            CardTriggerAction::Paste => commands::paste_card(host, card_id, false),
-            CardTriggerAction::Copy => commands::copy_card(host, card_id, false),
-            CardTriggerAction::None => {}
-        }
-    }
 }
 
 fn on_left_button_up(host: &Rc<RefCell<HostState>>) {
-    let released_slider = {
+    let (released_slider, single_click_action) = {
         let Ok(mut guard) = host.try_borrow_mut() else {
             return;
         };
         let state = &mut *guard;
         state.drag_start = None;
+        let click_action = state
+            .pending_single_click
+            .take()
+            .and_then(|(id, kind, sx, sy)| {
+                let within_slop = state
+                    .hover_pt
+                    .map(|(hx, hy)| (hx - sx).abs() <= 5.0 && (hy - sy).abs() <= 5.0)
+                    .unwrap_or(true);
+                within_slop.then_some((id, kind))
+            });
         let kind = state.dragging_slider.take();
         if let Some(kind) = kind {
             match kind {
@@ -549,11 +553,18 @@ fn on_left_button_up(host: &Rc<RefCell<HostState>>) {
             }
             state.invalidate();
         }
-        kind.is_some()
+        (kind.is_some(), click_action)
     };
     if released_slider {
         unsafe {
             let _ = ReleaseCapture();
+        }
+    }
+    if let Some((card_id, kind)) = single_click_action {
+        match kind {
+            1 => commands::paste_card(host, card_id, false),
+            2 => commands::copy_card(host, card_id, false),
+            _ => {}
         }
     }
 }
@@ -1112,33 +1123,41 @@ fn handle_key_down(
         } else if key == VK_DOWN.0 {
             state.selected_index = (state.selected_index + cols).min(n - 1);
             ensure_selected_card_in_view(state);
-            state.invalidate();
             if state.preview.is_visible() {
+                paint(state);
                 show_selected_kbd_preview(state);
+            } else {
+                state.invalidate();
             }
             KeyPostAction::None
         } else if key == VK_UP.0 {
             state.selected_index = state.selected_index.saturating_sub(cols);
             ensure_selected_card_in_view(state);
-            state.invalidate();
             if state.preview.is_visible() {
+                paint(state);
                 show_selected_kbd_preview(state);
+            } else {
+                state.invalidate();
             }
             KeyPostAction::None
         } else if key == VK_RIGHT.0 && cols > 1 {
             state.selected_index = (state.selected_index + 1).min(n - 1);
             ensure_selected_card_in_view(state);
-            state.invalidate();
             if state.preview.is_visible() {
+                paint(state);
                 show_selected_kbd_preview(state);
+            } else {
+                state.invalidate();
             }
             KeyPostAction::None
         } else if key == VK_LEFT.0 && cols > 1 {
             state.selected_index = state.selected_index.saturating_sub(1);
             ensure_selected_card_in_view(state);
-            state.invalidate();
             if state.preview.is_visible() {
+                paint(state);
                 show_selected_kbd_preview(state);
+            } else {
+                state.invalidate();
             }
             KeyPostAction::None
         } else if key == VK_HOME.0 {
@@ -1242,12 +1261,24 @@ fn on_char(host: &Rc<RefCell<HostState>>, code: u32) {
 }
 
 fn on_timer(host: &Rc<RefCell<HostState>>, timer: usize) {
+    if timer == TIMER_EDGE_POLL {
+        let should_show = {
+            let Ok(mut guard) = host.try_borrow_mut() else {
+                return;
+            };
+            guard.poll_edge_wake()
+        };
+        if should_show {
+            crate::host::show_window_host(host, false);
+        }
+        return;
+    }
     let Ok(mut guard) = host.try_borrow_mut() else {
         return;
     };
     let state = &mut *guard;
     match timer {
-        TIMER_EDGE_POLL => state.poll_edge_wake(),
+        TIMER_EDGE_POLL => {}
         TIMER_MEM_REFRESH => {
             state.memory_text = win::memory::get_formatted_memory_usage();
             if state.visible || state.has_active_settings_window() {
@@ -1276,7 +1307,9 @@ fn on_timer(host: &Rc<RefCell<HostState>>, timer: usize) {
                 let _ = KillTimer(state.hwnd, TIMER_EXPIRY_CLEANUP);
             }
             let retention_days = state.settings_mgr.settings.history_retention_days;
-            if retention_days > 0 {
+            let max_history = state.settings_mgr.settings.max_history_count;
+            let max_storage_mb = state.settings_mgr.settings.max_storage_mb;
+            if retention_days > 0 || max_history > 0 || max_storage_mb > 0 {
                 let _ = state
                     .pool
                     .submit(WorkerRequest::PruneExpired { retention_days });
@@ -1775,7 +1808,9 @@ fn on_mouse_leave(state: &mut HostState) {
     state.hovered_card_idx = None;
     state.hovered_card_rect = None;
     state.hover_command = None;
-    state.cancel_hover_preview();
+    if !state.preview.is_kbd_preview() {
+        state.cancel_hover_preview();
+    }
     state.invalidate();
 }
 
@@ -1899,8 +1934,34 @@ pub(crate) unsafe extern "system" fn main_wnd_proc(
         }
         WM_HOTKEY => {
             if let Some(host) = host_from(hwnd) {
-                if let Ok(mut guard) = host.try_borrow_mut() {
-                    guard.on_hotkey(wparam.0 as i32);
+                let id = wparam.0 as i32;
+                if id == win::hotkey::MAIN_HOTKEY_ID || id == win::hotkey::WIN_V_HOTKEY_ID {
+                    crate::host::toggle_window_host(&host);
+                } else if id >= win::hotkey::CUSTOM_ACTION_HOTKEY_BASE {
+                    let index = (id - win::hotkey::CUSTOM_ACTION_HOTKEY_BASE) as usize;
+                    let action_info = host.try_borrow().ok().and_then(|guard| {
+                        guard
+                            .settings_mgr
+                            .settings
+                            .custom_actions
+                            .get(index)
+                            .cloned()
+                            .map(|a| (a, guard.lang.clone()))
+                    });
+                    if let Some((action, lang)) = action_info {
+                        if !win::sys_ctrl::execute_custom_action(&action) {
+                            if let Ok(mut guard) = host.try_borrow_mut() {
+                                let message = if lang == "en-US" {
+                                    format!("Failed to launch: {}", action.name)
+                                } else {
+                                    format!("启动失败：{}", action.name)
+                                };
+                                guard.set_toast(message);
+                            }
+                        }
+                    }
+                } else if let Ok(mut guard) = host.try_borrow_mut() {
+                    guard.on_hotkey(id);
                 }
             }
             LRESULT(0)
@@ -2046,8 +2107,22 @@ pub(crate) unsafe extern "system" fn main_wnd_proc(
         }
         WM_APP_WIN_V_TOGGLE => {
             if let Some(host) = host_from(hwnd) {
-                if let Ok(mut guard) = host.try_borrow_mut() {
-                    guard.on_win_v_hook_toggle();
+                let should_toggle = {
+                    let Ok(mut guard) = host.try_borrow_mut() else {
+                        return LRESULT(0);
+                    };
+                    let now = std::time::Instant::now();
+                    if now.duration_since(guard.last_win_v_toggle_at)
+                        < std::time::Duration::from_millis(150)
+                    {
+                        false
+                    } else {
+                        guard.last_win_v_toggle_at = now;
+                        true
+                    }
+                };
+                if should_toggle {
+                    crate::host::toggle_window_host(&host);
                 }
             }
             LRESULT(0)
@@ -2194,6 +2269,8 @@ mod tests {
             sensitive: None,
             sha256: String::new(),
             ocr_status: domain::models::OcrStatus::Done,
+            missing_files: Vec::new(),
+            file_icon_paths: Vec::new(),
         });
 
         for field in [FocusedField::Search, FocusedField::Scratchpad] {

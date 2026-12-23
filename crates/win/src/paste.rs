@@ -182,10 +182,13 @@ pub fn copy_item_to_clipboard(
         input_values,
         &settings.language,
     );
+    let macro_changed = final_text != item.content;
     if plain_text_only {
         final_text = normalize_plain_text(&final_text);
     }
-    let ok = if !plain_text_only && !item.rich_content.is_empty() {
+    // If macro expansion altered the plain text, drop stale unexpanded HTML/RTF
+    // so rich targets (Word/Browser) never receive literal `{{...}}` tags.
+    let ok = if !plain_text_only && !macro_changed && !item.rich_content.is_empty() {
         set_clipboard_rich_text(&final_text, &item.rich_format, &item.rich_content)
     } else {
         set_clipboard_text(&final_text)
@@ -314,11 +317,21 @@ pub fn copy_multiple_items_to_clipboard(
     settings: &AppSettings,
     guard: &ClipboardGuard,
 ) -> (bool, bool) {
+    copy_multiple_items_to_clipboard_with_plain(items, settings, guard, false)
+}
+
+/// Copies multiple items with an optional `plain_text_only` override.
+pub fn copy_multiple_items_to_clipboard_with_plain(
+    items: &[ClipboardItem],
+    settings: &AppSettings,
+    guard: &ClipboardGuard,
+    plain_text_only: bool,
+) -> (bool, bool) {
     if items.is_empty() {
         return (false, false);
     }
     if items.len() == 1 {
-        let ok = copy_item_to_clipboard(&items[0], settings, guard, None, false);
+        let ok = copy_item_to_clipboard(&items[0], settings, guard, None, plain_text_only);
         return (ok, items[0].is_file());
     }
     if let Some(paths) = collect_multi_file_paths(items) {
@@ -328,7 +341,10 @@ pub fn copy_multiple_items_to_clipboard(
         }
         return (ok, true);
     }
-    let merged = merge_items_text(items, settings);
+    let mut merged = merge_items_text(items, settings);
+    if plain_text_only {
+        merged = normalize_plain_text(&merged);
+    }
     let ok = set_clipboard_text(&merged);
     if ok {
         let normalized = normalize_clipboard_text(&merged);
@@ -346,10 +362,24 @@ pub fn paste_multiple_items_to_target(
     guard: &ClipboardGuard,
     on_hide: impl FnOnce(),
 ) -> (bool, bool) {
+    paste_multiple_items_to_target_with_policy(items, target_hwnd, settings, guard, None, on_hide)
+}
+
+/// Policy-aware variant of [`paste_multiple_items_to_target`] honoring `PASTE_PLAIN`.
+pub fn paste_multiple_items_to_target_with_policy(
+    items: &[ClipboardItem],
+    target_hwnd: HWND,
+    settings: &AppSettings,
+    guard: &ClipboardGuard,
+    policy_cache: Option<&domain::app_policy::AppPolicyCache>,
+    on_hide: impl FnOnce(),
+) -> (bool, bool) {
     if target_hwnd.0.is_null() || !unsafe { IsWindow(target_hwnd).as_bool() } {
         return (false, false);
     }
-    let (ok, as_files) = copy_multiple_items_to_clipboard(items, settings, guard);
+    let plain_text_only = should_force_plain_paste(target_hwnd, policy_cache);
+    let (ok, as_files) =
+        copy_multiple_items_to_clipboard_with_plain(items, settings, guard, plain_text_only);
     if !ok {
         return (false, as_files);
     }

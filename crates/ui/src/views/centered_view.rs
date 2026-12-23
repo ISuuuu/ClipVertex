@@ -620,6 +620,8 @@ mod tests {
                 sensitive: None,
                 sha256: String::new(),
                 ocr_status: OcrStatus::Done,
+                missing_files: Vec::new(),
+                file_icon_paths: Vec::new(),
             })
             .collect()
     }

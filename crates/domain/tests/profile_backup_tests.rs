@@ -10,10 +10,10 @@ use domain::models::{
     CustomActionItem, ItemType, OcrStatus,
 };
 use domain::profile_backup::{
-    apply_pending_restore_if_present, export_full_backup, export_package_with_options,
-    import_package, import_package_with_secret_protector, inspect_backup_custom_actions,
-    inspect_full_backup, is_cvbak_file, merge_full_backup, stage_overwrite_backup,
-    ProfileBackupPackage, MAX_BACKUP_FILE_BYTES,
+    apply_pending_restore_if_present, apply_pending_restore_with_settings, export_full_backup,
+    export_package_with_options, import_package, import_package_with_secret_protector,
+    inspect_backup_custom_actions, inspect_full_backup, is_cvbak_file, merge_full_backup,
+    stage_overwrite_backup, ProfileBackupPackage, MAX_BACKUP_FILE_BYTES,
 };
 use domain::settings::SettingsManager;
 
@@ -654,4 +654,55 @@ fn stage_and_apply_pending_restore_replaces_db_and_assets_with_backup() {
         b"snapshot-img"
     );
     assert!(!dst_storage.join("images").join(&stale_img).exists());
+}
+
+#[test]
+fn merge_full_backup_preserves_sensitive_handling_skip_and_text_only_overwrite_clears_assets() {
+    use domain::models::SensitiveHandling;
+
+    let src = TempDir::new("skip_src");
+    let mut src_mgr = SettingsManager::load_with_root(src.to_path_buf());
+    src_mgr.settings.sensitive_handling = Some(SensitiveHandling::Skip);
+    src_mgr.settings.auto_mask_sensitive_data = true;
+    src_mgr.settings.max_storage_mb = 2048;
+    let src_db = DatabaseService::open(src_mgr.storage_dir()).expect("src db");
+    src_db.clear_all().expect("clear seed");
+    let mut t = text_item("text only", false, "");
+    t.sha256 = sha256_hex(t.content.as_bytes());
+    src_db.insert_item(&mut t).expect("insert");
+
+    let bak = src.join("text_only.cvbak");
+    export_full_backup(&bak, &src_mgr, &src_db, None).expect("export");
+
+    let dst = TempDir::new("skip_dst");
+    let mut dst_mgr = SettingsManager::load_with_root(dst.to_path_buf());
+    dst_mgr.settings.sensitive_handling = Some(SensitiveHandling::Show);
+    dst_mgr.settings.auto_mask_sensitive_data = false;
+    let dst_storage = dst_mgr.storage_dir().to_path_buf();
+    let dst_db = DatabaseService::open(&dst_storage).expect("dst db");
+    merge_full_backup(&bak, None, &mut dst_mgr, &dst_db, false, |p| {
+        Ok(format!("enc:{p}"))
+    })
+    .expect("merge");
+    assert_eq!(
+        dst_mgr.settings.effective_sensitive_handling(),
+        SensitiveHandling::Skip
+    );
+    assert!(dst_mgr.settings.auto_mask_sensitive_data);
+    assert_eq!(dst_mgr.settings.max_storage_mb, 2048);
+
+    // Overwrite restore from text-only backup clears stale images/.
+    let stale_img = dst_storage
+        .join("images")
+        .join(format!("{}.png", "f".repeat(64)));
+    fs::create_dir_all(dst_storage.join("images")).expect("mkdir images");
+    fs::write(&stale_img, b"stale").expect("write stale");
+    drop(dst_db);
+
+    stage_overwrite_backup(&bak, None, &dst_storage).expect("stage");
+    apply_pending_restore_with_settings(&dst_storage, &dst).expect("apply");
+    assert!(
+        !stale_img.exists(),
+        "text-only overwrite must clear stale images"
+    );
 }

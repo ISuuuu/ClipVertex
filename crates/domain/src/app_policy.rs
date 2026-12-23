@@ -30,10 +30,19 @@ pub fn normalize_process_name(raw: &str) -> String {
 /// title or falls back to the normalized process name.
 pub fn friendly_app_name(process_name: &str, raw_source_app: &str) -> String {
     let key = normalize_process_name(process_name);
+    let trimmed = raw_source_app.trim();
+    let has_title_sep =
+        trimmed.contains(" - ") || trimmed.contains(" — ") || trimmed.contains(" – ");
+    if !trimmed.is_empty() && !has_title_sep && !is_noisy_window_title(trimmed) {
+        let lower = trimmed.to_ascii_lowercase();
+        let is_raw_proc = !key.is_empty() && (lower == key || lower == format!("{key}.exe"));
+        if !is_raw_proc {
+            return trimmed.to_string();
+        }
+    }
     if let Some(known) = known_app_display_name(&key) {
         return known.to_string();
     }
-    let trimmed = raw_source_app.trim();
     if trimmed.is_empty() {
         return key;
     }
@@ -435,6 +444,10 @@ mod tests {
             friendly_app_name(r"C:\Program Files\VS Code\Code.exe", "main.rs - ClipVertex"),
             "Visual Studio Code"
         );
+        assert_eq!(friendly_app_name("wechat.exe", "微信"), "微信");
+        assert_eq!(friendly_app_name("notepad.exe", "记事本"), "记事本");
+        assert_eq!(friendly_app_name("notepad.exe", "notepad.exe"), "Notepad");
+        assert_eq!(friendly_app_name("notepad.exe", ""), "Notepad");
         assert_eq!(
             friendly_app_name("myeditor.exe", "notes.md - MyEditor"),
             "MyEditor"

@@ -207,7 +207,6 @@ fn worker_pool_persists_and_updates_the_list() {
         from_private_source: false,
         rich_format: String::new(),
         rich_content: String::new(),
-        skip_sensitive: false,
     };
     assert!(
         state.pool.submit(WorkerRequest::PersistClipboard {

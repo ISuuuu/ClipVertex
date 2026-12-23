@@ -47,8 +47,8 @@ use crate::window_fx::{get_foreground_app_info, get_window_app_info};
 /// Maximum width/height accepted from a clipboard DIB.
 pub const MAX_DIB_DIMENSION: i32 = 16_384;
 
-/// Maximum UTF-16 byte size accepted when reading `CF_UNICODETEXT` (8 MiB).
-pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum UTF-16 byte size accepted when reading `CF_UNICODETEXT` (64 MiB hard OOM guard).
+pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 64 * 1024 * 1024;
 
 /// Maximum byte size accepted when reading `"HTML Format"` / `"Rich Text Format"` (4 MiB).
 pub const MAX_CLIPBOARD_RICH_BYTES: usize = 4 * 1024 * 1024;
@@ -792,9 +792,10 @@ pub fn set_clipboard_rich_text(plain: &str, rich_format: &str, rich_content: &st
     let plain_ok =
         unsafe { SetClipboardData(CF_UNICODETEXT.0 as u32, HANDLE(plain_buffer.as_raw().0)) }
             .is_ok();
-    if plain_ok {
-        let _ = plain_buffer.into_raw();
+    if !plain_ok {
+        return false;
     }
+    let _ = plain_buffer.into_raw();
 
     if let Some((fmt, rich_buffer)) = rich_entry {
         if unsafe { SetClipboardData(fmt, HANDLE(rich_buffer.as_raw().0)) }.is_ok() {
@@ -802,7 +803,7 @@ pub fn set_clipboard_rich_text(plain: &str, rich_format: &str, rich_content: &st
         }
     }
 
-    plain_ok
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -1176,11 +1177,6 @@ unsafe fn extract_raw_format_bytes_bounded_locked(
     Some(data)
 }
 
-/// Copies raw bytes for a registered clipboard format from the open clipboard.
-unsafe fn extract_raw_format_bytes_locked(format: u32, min_len: usize) -> Option<Vec<u8>> {
-    extract_raw_format_bytes_bounded_locked(format, min_len, usize::MAX)
-}
-
 /// Walks PNG chunk framing and returns the logical byte length ending at
 /// `IEND`, tolerating trailing heap padding added by `GlobalSize`.
 fn png_logical_len(bytes: &[u8]) -> Option<usize> {
@@ -1440,6 +1436,22 @@ pub fn decode_image_file_bgra(path: &Path) -> Option<DibImage> {
     decode_image_bytes_to_bgra(&bytes)
 }
 
+/// Reads an on-disk image file and returns standard PNG bytes, re-encoding
+/// non-PNG images (e.g. JPEG/WEBP/GIF synced over LAN) via WIC.
+pub fn convert_image_file_to_png_bytes(path: &Path) -> Option<Vec<u8>> {
+    if !path.is_file() {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.starts_with(&PNG_MAGIC) {
+        return Some(bytes);
+    }
+    let image = decode_image_bytes_to_bgra(&bytes)?;
+    let w = u32::try_from(image.width).ok()?;
+    let h = u32::try_from(image.height).ok()?;
+    encode_bgra_to_png(w, h, &image.bgra)
+}
+
 /// Replaces the clipboard with a 32bpp `CF_DIB` built from BGRA pixels.
 pub fn set_clipboard_bgra_image(width: i32, height: i32, bgra: &[u8]) -> Option<(i32, i32)> {
     let dib = build_dib_bytes(width, height, bgra)?;
@@ -1607,8 +1619,10 @@ fn parse_raw_rich_data(raw: Option<RawRichData>) -> (String, String) {
             (String::new(), String::new())
         }
         Some(RawRichData::Rtf(mut bytes)) => {
-            while let Some(0) = bytes.last() {
-                bytes.pop();
+            // `GlobalSize` may include uninitialized non-zero slack bytes after the
+            // first NUL terminator of an RTF payload.
+            if let Some(nul_pos) = bytes.iter().position(|&b| b == 0) {
+                bytes.truncate(nul_pos);
             }
             if bytes.len() <= MAX_CLIPBOARD_RICH_BYTES && bytes.starts_with(b"{\\rtf") {
                 if let Ok(rtf) = String::from_utf8(bytes) {
@@ -1681,6 +1695,11 @@ pub fn capture_clipboard_with_policy(
                 .is_some_and(|owner| cache.skip_sensitive(&owner.process_name))
     });
     let max_text_bytes = effective_max_text_bytes(settings.max_text_mb);
+    let max_image_bytes = if settings.max_image_mb == 0 {
+        usize::MAX
+    } else {
+        (settings.max_image_mb as usize).saturating_mul(1024 * 1024)
+    };
 
     let (raw_data, sequence) = {
         let session = ClipboardSession::open()?;
@@ -1690,7 +1709,8 @@ pub fn capture_clipboard_with_policy(
             return None;
         }
 
-        let raw_data = unsafe { read_raw_payload_locked(max_text_bytes, !copy_plain) }?;
+        let raw_data =
+            unsafe { read_raw_payload_locked(max_text_bytes, max_image_bytes, !copy_plain) }?;
         let sequence = clipboard_sequence_number();
         drop(session);
         (raw_data, sequence)
@@ -1775,8 +1795,10 @@ unsafe fn read_raw_rich_locked(max_bytes: usize) -> Option<RawRichData> {
 unsafe fn extract_raw_image_bytes_locked(
     png_format: Option<u32>,
     has_dib: bool,
+    max_image_bytes: usize,
 ) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
-    let png = png_format.and_then(|fmt| extract_raw_format_bytes_locked(fmt, 24));
+    let png = png_format
+        .and_then(|fmt| extract_raw_format_bytes_bounded_locked(fmt, 24, max_image_bytes));
     let dib = if has_dib {
         extract_raw_dib_bytes_locked().ok()
     } else {
@@ -1787,6 +1809,7 @@ unsafe fn extract_raw_image_bytes_locked(
 
 unsafe fn read_raw_payload_locked(
     max_text_bytes: usize,
+    max_image_bytes: usize,
     capture_rich: bool,
 ) -> Option<RawClipboardData> {
     let has_text = IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_ok();
@@ -1806,7 +1829,7 @@ unsafe fn read_raw_payload_locked(
             if !has_image {
                 return Some(RawClipboardData::Text { raw_utf16, rich });
             }
-            let (png, dib) = extract_raw_image_bytes_locked(png_format, has_dib);
+            let (png, dib) = extract_raw_image_bytes_locked(png_format, has_dib, max_image_bytes);
             return Some(RawClipboardData::TextOrImage {
                 raw_utf16,
                 rich,
@@ -1815,7 +1838,7 @@ unsafe fn read_raw_payload_locked(
             });
         }
         if has_image {
-            let (png, dib) = extract_raw_image_bytes_locked(png_format, has_dib);
+            let (png, dib) = extract_raw_image_bytes_locked(png_format, has_dib, max_image_bytes);
             return (png.is_some() || dib.is_some())
                 .then_some(RawClipboardData::Image { png, dib });
         }
@@ -1823,7 +1846,7 @@ unsafe fn read_raw_payload_locked(
     }
 
     if has_image {
-        let (png, dib) = extract_raw_image_bytes_locked(png_format, has_dib);
+        let (png, dib) = extract_raw_image_bytes_locked(png_format, has_dib, max_image_bytes);
         return (png.is_some() || dib.is_some()).then_some(RawClipboardData::Image { png, dib });
     }
 
@@ -2251,6 +2274,12 @@ mod tests {
 
         let (fmt, content) =
             parse_raw_rich_data(Some(RawRichData::Rtf(b"{\\rtf1\\ansi hi}\0".to_vec())));
+        assert_eq!(fmt, "rtf");
+        assert_eq!(content, r"{\rtf1\ansi hi}");
+
+        let (fmt, content) = parse_raw_rich_data(Some(RawRichData::Rtf(
+            b"{\\rtf1\\ansi hi}\0\xFF\xFE\x80".to_vec(),
+        )));
         assert_eq!(fmt, "rtf");
         assert_eq!(content, r"{\rtf1\ansi hi}");
 

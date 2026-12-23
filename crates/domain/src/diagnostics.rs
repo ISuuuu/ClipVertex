@@ -35,6 +35,7 @@ pub struct DiagnosticSettingsSnapshot {
     pub language: String,
     pub max_history_count: i32,
     pub history_retention_days: i32,
+    pub max_storage_mb: u32,
     pub sort_mode: String,
     pub sensitive_handling: String,
     pub deduplicate_on_copy: bool,
@@ -107,6 +108,7 @@ pub fn build_diagnostic_report(
             language: settings.language.clone(),
             max_history_count: settings.max_history_count,
             history_retention_days: settings.history_retention_days,
+            max_storage_mb: settings.max_storage_mb,
             sort_mode,
             sensitive_handling,
             deduplicate_on_copy: settings.deduplicate_on_copy,
@@ -169,6 +171,7 @@ mod tests {
             custom_background_image_path: r"C:\Users\SecretAlice\wall.png".to_string(),
             sensitive_handling: Some(SensitiveHandling::Skip),
             sort_mode: SortMode::UseCountDesc,
+            max_storage_mb: 1024,
             ..Default::default()
         };
         let stats = DbStats {
@@ -196,6 +199,7 @@ mod tests {
         assert!(json.contains("\"storageLocation\": \"custom\""));
         assert!(json.contains("\"sensitiveHandling\": \"Skip\""));
         assert!(json.contains("\"sortMode\": \"UseCountDesc\""));
+        assert!(json.contains("\"maxStorageMb\": 1024"));
         assert!(json.contains("\"totalCount\": 12"));
     }
 }

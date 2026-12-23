@@ -1035,7 +1035,8 @@ impl HostState {
     }
 
     /// Polls the dock edge for wake-up and cursor leave for unpinned sidebar auto-retract.
-    pub(crate) fn poll_edge_wake(&mut self) {
+    /// Returns `true` when the caller should wake the window (after releasing the `RefCell` borrow).
+    pub(crate) fn poll_edge_wake(&mut self) -> bool {
         if !self.is_sidebar()
             || self.in_modal
             || self.dragging_slider.is_some()
@@ -1043,10 +1044,10 @@ impl HostState {
         {
             self.edge_dwell_ticks = 0;
             self.auto_retract_ticks = 0;
-            return;
+            return false;
         }
         let Some(pos) = win::window_fx::get_cursor_pos() else {
-            return;
+            return false;
         };
         let s = self.settings_mgr.settings.clone();
         let is_auto = s.dock_edge.eq_ignore_ascii_case("Auto");
@@ -1056,7 +1057,7 @@ impl HostState {
             self.auto_retract_ticks = 0;
             if s.is_manual_dnd_mode || self.last_hide_at.elapsed().as_millis() < 350 {
                 self.edge_dwell_ticks = 0;
-                return;
+                return false;
             }
             let monitor = get_target_monitor_bounds(s.monitor_strategy);
             let work = monitor.work_rect;
@@ -1082,18 +1083,20 @@ impl HostState {
                     self.edge_dwell_ticks = self.edge_dwell_ticks.saturating_add(1);
                     if self.edge_dwell_ticks >= 2 {
                         self.edge_dwell_ticks = 0;
-                        if s.enable_fullscreen_dnd && is_foreground_fullscreen_or_game() {
-                            return;
+                        if (s.enable_fullscreen_dnd && is_foreground_fullscreen_or_game())
+                            || self.should_block_wake_for_foreground()
+                        {
+                            return false;
                         }
                         self.dock_left = side_left;
-                        self.show_window(false);
                         self.mouse_entered_after_show = true;
+                        return true;
                     }
-                    return;
+                    return false;
                 }
             }
             self.edge_dwell_ticks = 0;
-            return;
+            return false;
         }
 
         self.edge_dwell_ticks = 0;
@@ -1103,10 +1106,10 @@ impl HostState {
             || self.shown_at.elapsed().as_millis() < 260
         {
             self.auto_retract_ticks = 0;
-            return;
+            return false;
         }
         let Some(wr) = win::window_fx::get_window_rect(self.hwnd) else {
-            return;
+            return false;
         };
         let inside = pos.x >= wr.left && pos.x <= wr.right && pos.y >= wr.top && pos.y <= wr.bottom;
         if inside {
@@ -1130,6 +1133,7 @@ impl HostState {
                 self.auto_retract_ticks = 0;
             }
         }
+        false
     }
 
     /// Polls the mouse buttons to dismiss an unpinned sidebar on an outside click.
@@ -2166,7 +2170,7 @@ impl HostState {
         self.preview.show(request);
     }
 
-    /// Applies a `WM_HOTKEY` id.
+    /// Applies a `WM_HOTKEY` id (main/Win+V/custom actions are dispatched lock-free in `wnd_proc`).
     pub(crate) fn on_hotkey(&mut self, id: i32) {
         if id == MAIN_HOTKEY_ID || id == WIN_V_HOTKEY_ID {
             self.toggle_window();
@@ -2191,15 +2195,6 @@ impl HostState {
                 }
             }
         }
-    }
-
-    pub(crate) fn on_win_v_hook_toggle(&mut self) {
-        let now = Instant::now();
-        if now.duration_since(self.last_win_v_toggle_at) < Duration::from_millis(150) {
-            return;
-        }
-        self.last_win_v_toggle_at = now;
-        self.toggle_window();
     }
 }
 

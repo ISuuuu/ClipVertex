@@ -985,6 +985,10 @@ fn use_count_updated_at_migration_and_sort_modes() {
         .expect("promote")
         .expect("found");
     assert_eq!(promoted.use_count, 3);
+    assert_eq!(
+        promoted.created_at, "2026-01-01T10:00:00+08:00",
+        "promote must preserve original CreatedAt"
+    );
 
     let by_recent = db
         .get_items_sorted("", &CategoryFilter::All, 10, SortMode::UpdatedAtDesc)
@@ -1008,15 +1012,6 @@ fn use_count_updated_at_migration_and_sort_modes() {
         vec!["pinned-item", "legacy-old", "newer-item"]
     );
 
-    // Manually restore legacy-old's CreatedAt so CreatedAtDesc distinguishes it from newer-item.
-    {
-        let conn = Connection::open(&db_path).expect("reopen");
-        conn.execute(
-            "UPDATE ClipboardItems SET CreatedAt = '2026-01-01T10:00:00+08:00' WHERE Id = ?1",
-            [migrated[0].id],
-        )
-        .expect("set old created_at");
-    }
     let by_created = db
         .get_items_sorted("", &CategoryFilter::All, 10, SortMode::CreatedAtDesc)
         .expect("by created");
@@ -1170,13 +1165,26 @@ fn history_storage_bytes_includes_db_and_images_dir() {
     assert!(base_bytes > 0, "sqlite table pages should be non-zero");
 
     let img_payload = vec![7u8; 4096];
-    std::fs::write(dir.join("images").join("sample.png"), &img_payload).expect("write image");
+    let img_name = format!("{}.png", "b".repeat(64));
+    std::fs::write(dir.join("images").join(&img_name), &img_payload).expect("write image");
+    assert_eq!(
+        db.history_storage_bytes().expect("unreferenced ignored"),
+        base_bytes,
+        "unreferenced image file must not inflate history_storage_bytes"
+    );
+
+    let mut img_item = ClipboardItem {
+        item_type: ItemType::Image,
+        content: format!("images/{img_name}"),
+        summary: "[Image]".to_string(),
+        ..Default::default()
+    };
+    db.insert_item(&mut img_item).expect("insert image item");
 
     let after_img_bytes = db.history_storage_bytes().expect("after image bytes");
-    assert_eq!(
-        after_img_bytes,
-        base_bytes + img_payload.len() as u64,
-        "images/ file bytes must be added to DB history bytes"
+    assert!(
+        after_img_bytes >= base_bytes + img_payload.len() as u64,
+        "referenced images/ file bytes must be added to DB history bytes (base={base_bytes}, after={after_img_bytes})"
     );
 }
 
@@ -1922,4 +1930,130 @@ fn prune_by_storage_limit_accounts_for_rich_content_size() {
     let remaining = db.get_items("", &CategoryFilter::All, 10).expect("list");
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].id, new_plain.id);
+}
+
+#[test]
+fn promote_duplicate_with_rich_upgrades_format_and_preserves_created_at() {
+    let dir = TempDir::new("promote_rich");
+    let db = DatabaseService::open(&dir).expect("open db");
+    db.clear_all().expect("clear seed");
+
+    let mut plain = text_item("hello rich", "hello rich");
+    plain.created_at = "2025-05-01T08:00:00+08:00".to_string();
+    plain.updated_at = "2025-05-01T08:00:00+08:00".to_string();
+    plain.sha256 = "sha-rich-upgrade".to_string();
+    db.insert_item(&mut plain).expect("insert plain");
+
+    let promoted = db
+        .promote_duplicate_with_rich(
+            "sha-rich-upgrade",
+            "Browser",
+            "msedge.exe",
+            "",
+            "html",
+            "<b>hello rich</b>",
+        )
+        .expect("promote")
+        .expect("found");
+    assert_eq!(promoted.created_at, "2025-05-01T08:00:00+08:00");
+    assert_ne!(promoted.updated_at, "2025-05-01T08:00:00+08:00");
+    assert_eq!(promoted.use_count, 2);
+    assert_eq!(promoted.rich_format, "html");
+    assert_eq!(promoted.rich_content, "<b>hello rich</b>");
+
+    let stored = db.get_item_by_id(plain.id).expect("get").expect("exists");
+    assert_eq!(stored.rich_format, "html");
+    assert_eq!(stored.rich_content, "<b>hello rich</b>");
+    assert_eq!(stored.created_at, "2025-05-01T08:00:00+08:00");
+}
+
+#[test]
+fn restore_and_merge_backup_preserve_use_count_and_updated_at() {
+    let dir = TempDir::new("preserve_use_updated");
+    let db = DatabaseService::open(&dir).expect("open db");
+    db.clear_all().expect("clear seed");
+
+    let mut item = text_item("undo keep", "undo keep");
+    item.created_at = "2025-01-01T00:00:00+08:00".to_string();
+    item.updated_at = "2026-06-01T12:00:00+08:00".to_string();
+    item.use_count = 7;
+    item.sha256 = "sha-undo-keep".to_string();
+    db.restore_items(&[item]).expect("restore");
+
+    let mut merged_item = text_item("backup keep", "backup keep");
+    merged_item.created_at = "2025-02-01T00:00:00+08:00".to_string();
+    merged_item.updated_at = "2026-07-01T12:00:00+08:00".to_string();
+    merged_item.use_count = 5;
+    merged_item.sha256 = "sha-backup-keep".to_string();
+    db.merge_backup_tags_and_items(&[], &[merged_item])
+        .expect("merge");
+
+    let rows = db
+        .get_items_sorted(
+            "",
+            &CategoryFilter::All,
+            10,
+            domain::models::SortMode::UseCountDesc,
+        )
+        .expect("list");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].content, "undo keep");
+    assert_eq!(rows[0].use_count, 7);
+    assert_eq!(rows[0].updated_at, "2026-06-01T12:00:00+08:00");
+    assert_eq!(rows[1].content, "backup keep");
+    assert_eq!(rows[1].use_count, 5);
+    assert_eq!(rows[1].updated_at, "2026-07-01T12:00:00+08:00");
+}
+
+#[test]
+fn prune_by_storage_limit_ignores_unreferenced_orphan_images() {
+    let dir = TempDir::new("prune_ignores_orphans");
+    let db = DatabaseService::open(&dir).expect("open db");
+    db.clear_all().expect("clear seed");
+
+    let images_dir = dir.join("images");
+    std::fs::create_dir_all(&images_dir).expect("create images");
+    std::fs::write(images_dir.join("orphan.png"), vec![0u8; 512 * 1024]).expect("write orphan");
+
+    let mut keep = text_item("keep me", "keep me");
+    db.insert_item(&mut keep).expect("insert keep");
+
+    let bytes = db.history_storage_bytes().expect("history bytes");
+    assert!(
+        bytes < 256 * 1024,
+        "unreferenced orphan PNG must not inflate history_storage_bytes, got {bytes}"
+    );
+    let deleted = db.prune_by_storage_limit(256 * 1024).expect("prune");
+    assert_eq!(deleted, 0);
+    assert_eq!(
+        db.get_items("", &CategoryFilter::All, 10)
+            .expect("list")
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn fts5_v2_indexes_source_app_without_or_like_scan() {
+    let dir = TempDir::new("fts5_source_app");
+    let db = DatabaseService::open(&dir).expect("open db");
+    db.clear_all().expect("clear seed");
+
+    let mut item = text_item("ordinary body", "ordinary body");
+    item.source_app = "ObsidianVault".to_string();
+    db.insert_item(&mut item).expect("insert item");
+
+    let hits = db
+        .get_items("Obsidian", &CategoryFilter::All, 10)
+        .expect("search by source_app via fts5");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, item.id);
+
+    let conn = rusqlite::Connection::open(dir.join("clipboard.db")).expect("open raw");
+    let v2: String = conn
+        .query_row("SELECT Value FROM AppMeta WHERE Key = 'fts5_v2'", [], |r| {
+            r.get(0)
+        })
+        .expect("fts5_v2 flag");
+    assert_eq!(v2, "1");
 }

@@ -26,8 +26,8 @@ use win::dialogs::{
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, MessageBoxW, PostMessageW, SetForegroundWindow, TrackPopupMenuEx, IDYES,
-    MB_ICONQUESTION, MB_YESNO, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, WM_NULL,
+    GetCursorPos, MessageBoxW, PostMessageW, SetForegroundWindow, TrackPopupMenuEx, IDNO, IDYES,
+    MB_ICONQUESTION, MB_YESNO, MB_YESNOCANCEL, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, WM_NULL,
 };
 
 use crate::contracts::CardViewItem;
@@ -255,6 +255,27 @@ pub fn confirm_dialog(hwnd: HWND, title: &str, message: &str) -> bool {
     answer == IDYES
 }
 
+/// Yes/No/Cancel dialog: `Some(true)` for Yes, `Some(false)` for No, `None` for Cancel/Esc.
+pub fn confirm_yes_no_cancel(hwnd: HWND, title: &str, message: &str) -> Option<bool> {
+    let title_wide: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+    let message_wide: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
+    let answer = unsafe {
+        MessageBoxW(
+            hwnd,
+            PCWSTR(message_wide.as_ptr()),
+            PCWSTR(title_wide.as_ptr()),
+            MB_YESNOCANCEL | MB_ICONQUESTION,
+        )
+    };
+    if answer == IDYES {
+        Some(true)
+    } else if answer == IDNO {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 /// Folder picker; `None` when cancelled.
 pub fn pick_folder(hwnd: HWND) -> Option<PathBuf> {
     let options = OpenFileDialogOptions {
@@ -289,7 +310,13 @@ pub fn pick_save_file(
     } else {
         Some(default_name)
     };
-    shell_pick_save(hwnd, &options, default_file_name, None)
+    let default_ext = default_file_name.and_then(|name| {
+        PathBuf::from(name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_string)
+    });
+    shell_pick_save(hwnd, &options, default_file_name, default_ext.as_deref())
 }
 
 #[cfg(test)]
@@ -321,6 +348,8 @@ mod tests {
             sensitive: None,
             sha256: String::new(),
             ocr_status: OcrStatus::Pending,
+            missing_files: Vec::new(),
+            file_icon_paths: Vec::new(),
         }
     }
 

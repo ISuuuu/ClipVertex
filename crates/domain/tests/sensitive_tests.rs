@@ -1,4 +1,6 @@
-use domain::sensitive::{id_card_valid, inspect_and_mask, luhn_valid};
+use domain::sensitive::{
+    id_card_valid, inspect_and_mask, inspect_and_mask_no_prefilter, luhn_valid,
+};
 
 #[test]
 fn mask_api_key_and_jwt() {
@@ -221,4 +223,68 @@ fn high_confidence_credential_distinguishes_secrets_from_ordinary_pii() {
     let res = inspect_and_mask(&clean);
     assert!(!res.is_sensitive);
     assert!(!res.is_high_confidence_credential);
+}
+
+#[test]
+fn prefilter_matches_unprefiltered_results_exactly_and_is_faster() {
+    let slack_sample = format!(
+        "slack={}b-{}-{}-{}",
+        "xox", "123456789012", "1234567890123", "abcdef1234567890"
+    );
+    let corpus = [
+        "",
+        "   ",
+        "plain benign text with no secrets",
+        "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----",
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAA\n-----END OPENSSH PRIVATE KEY-----",
+        "-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOYBG...\n-----END PGP PRIVATE KEY BLOCK-----",
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456",
+        "https://alice:hunter2@example.com/private",
+        "password: mySuperSecretPassword",
+        "password=mySuperSecretPassword",
+        "密码：mySuperSecretPassword",
+        "Authorization: Bearer AbCdEfGhIjKlMnOpQrStUvWxYz",
+        "key=sk-proj-abcdef1234567890",
+        "tok=ghp_1234567890abcdefghij1234567890",
+        "pat=github_pat_11ABCDEFGH0123456789_abcdefghijkl",
+        slack_sample.as_str(),
+        "aws=AKIA1234567890ABCDEF",
+        "gcp=AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz1234567",
+        "身份证 11010519491231002X 卡 4111 1111 1111 1111 手机 13812345678",
+        "struct Foo { a: i32, b: String }",
+    ];
+    for sample in corpus {
+        let fast = inspect_and_mask(sample);
+        let slow = inspect_and_mask_no_prefilter(sample);
+        assert_eq!(
+            (
+                fast.is_sensitive,
+                fast.is_high_confidence_credential,
+                fast.badge_key,
+                fast.masked_text.as_str(),
+            ),
+            (
+                slow.is_sensitive,
+                slow.is_high_confidence_credential,
+                slow.badge_key,
+                slow.masked_text.as_str(),
+            ),
+            "prefilter mismatch on sample: {sample}"
+        );
+    }
+
+    let clean = "hello world lorem ipsum dolor sit amet\n".repeat(27_000);
+    let t0 = std::time::Instant::now();
+    let fast = inspect_and_mask(&clean);
+    let fast_elapsed = t0.elapsed();
+
+    let t1 = std::time::Instant::now();
+    let slow = inspect_and_mask_no_prefilter(&clean);
+    let slow_elapsed = t1.elapsed();
+
+    assert!(!fast.is_sensitive && !slow.is_sensitive);
+    assert!(
+        fast_elapsed < slow_elapsed,
+        "expected prefiltered ({fast_elapsed:?}) < unprefiltered ({slow_elapsed:?})"
+    );
 }

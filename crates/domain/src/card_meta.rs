@@ -43,7 +43,7 @@ fn re_email() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"^[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$",
+            r"^[A-Za-z0-9_%+-]+(?:\.[A-Za-z0-9_%+-]+)*@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$",
         )
         .expect("email regex")
     })
@@ -546,6 +546,11 @@ mod tests {
         assert!(extract_email(".leading@example.com").is_none());
         assert!(extract_email("double..dot@example.com").is_none());
         assert!(extract_email("user@-bad.com").is_none());
+        // Must align with win::sys_ctrl::validate_mailto_address.
+        assert!(extract_email("o'brien@example.com").is_none());
+        assert!(extract_email("a&b@example.com").is_none());
+        assert!(extract_email("a?b@example.com").is_none());
+        assert!(extract_email("a#b@example.com").is_none());
         let too_long_local = format!("{}@example.com", "a".repeat(65));
         assert!(extract_email(&too_long_local).is_none());
         let too_long_total = format!("{}@{}.com", "a".repeat(60), "b".repeat(200));

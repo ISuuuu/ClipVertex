@@ -63,6 +63,9 @@ impl PreviewCacheKey {
         card.content.hash(&mut hasher);
         card.ocr_text.hash(&mut hasher);
         card.custom_tag.hash(&mut hasher);
+        card.note.hash(&mut hasher);
+        card.missing_files.hash(&mut hasher);
+        card.file_icon_paths.hash(&mut hasher);
         card.summary.hash(&mut hasher);
         card.source_app.hash(&mut hasher);
         card.created_at.hash(&mut hasher);

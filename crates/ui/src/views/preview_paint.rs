@@ -66,7 +66,12 @@ pub fn compute_preview_dip_size(
     item: &CardViewItem,
     is_masked: bool,
 ) -> (f32, f32) {
-    let chrome_overhead = 34.0 + 24.0 + SHADOW_PAD * 2.0;
+    let note_extra = if !item.note.trim().is_empty() {
+        24.0
+    } else {
+        0.0
+    };
+    let chrome_overhead = 34.0 + 24.0 + SHADOW_PAD * 2.0 + note_extra;
     let meta = analyze_card_meta(&item.content, item.is_image(), item.is_file());
 
     if item.is_image() {
@@ -252,11 +257,13 @@ pub fn render_preview_card(
     );
 
     // 2. Body area
+    let note_text = item.note.trim();
+    let note_reserve = if !note_text.is_empty() { 24.0 } else { 0.0 };
     let body = RectF::new(
         card_r.x + 12.0,
         card_r.y + header_h + 9.0,
         (card_r.w - 24.0).max(20.0),
-        (card_r.h - header_h - footer_h - 18.0).max(20.0),
+        (card_r.h - header_h - footer_h - 18.0 - note_reserve).max(20.0),
     );
 
     let mut img_dims: Option<(u32, u32)> = None;
@@ -376,20 +383,64 @@ pub fn render_preview_card(
             .collect();
         let max_show = 14usize;
         let mut fy = body.y;
-        for path_str in files.iter().take(max_show) {
+        for (idx, path_str) in files.iter().take(max_show).enumerate() {
+            let row_missing = item.missing_files.get(idx).copied().unwrap_or(false);
+            let row_icon_path = item
+                .file_icon_paths
+                .get(idx)
+                .map(String::as_str)
+                .unwrap_or("");
             let file_name = Path::new(path_str)
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or(path_str);
-            c.fill_circle(body.x + 4.0, fy + 8.5, 2.2, th.accent);
+            let truncated = domain::card_meta::middle_truncate_filename(file_name, 40);
+            let display_name = if row_missing {
+                format!("{truncated} ({})", tr(lang, "FileMissingLabel"))
+            } else {
+                truncated
+            };
+            let icon_rect = RectF::new(body.x, fy + 2.5, 13.0, 13.0);
+            if row_icon_path.is_empty() || !c.draw_image_fit(row_icon_path, icon_rect, 32) {
+                c.fill_circle(
+                    body.x + 5.0,
+                    fy + 9.0,
+                    2.5,
+                    if row_missing {
+                        th.text_secondary
+                    } else {
+                        th.accent
+                    },
+                );
+            }
+            let name_rect = RectF::new(body.x + 17.0, fy, (body.w - 17.0).max(20.0), 18.0);
             c.draw_text(
-                file_name,
-                RectF::new(body.x + 12.0, fy, (body.w - 12.0).max(20.0), 18.0),
+                &display_name,
+                name_rect,
                 FontRole::Ui115,
-                th.text_primary,
+                if row_missing {
+                    th.text_secondary
+                } else {
+                    th.text_primary
+                },
                 TextAlign::Left,
                 true,
             );
+            if row_missing {
+                let text_w = c
+                    .gfx
+                    .measure_text_width(&display_name, FontRole::Ui115)
+                    .min(name_rect.w);
+                let strike_y = name_rect.y + name_rect.h * 0.52;
+                c.draw_line(
+                    name_rect.x,
+                    strike_y,
+                    name_rect.x + text_w,
+                    strike_y,
+                    1.0,
+                    th.text_secondary.with_alpha_override(200),
+                );
+            }
             fy += 19.0;
             if fy + 16.0 > body.y + body.h {
                 break;
@@ -495,6 +546,25 @@ pub fn render_preview_card(
         TextAlign::Left,
         true,
     );
+
+    if !note_text.is_empty() {
+        let nr = RectF::new(
+            card_r.x + 12.0,
+            footer_r.y - 22.0,
+            (card_r.w - 24.0).max(20.0),
+            18.0,
+        );
+        c.fill_rounded(nr, 4.0, th.accent_soft);
+        let one_line = note_text.replace(['\r', '\n'], " ");
+        c.draw_text(
+            &one_line,
+            RectF::new(nr.x + 6.0, nr.y, (nr.w - 12.0).max(16.0), nr.h),
+            FontRole::Ui105,
+            th.accent,
+            TextAlign::Left,
+            true,
+        );
+    }
 
     if item.has_custom_tag() {
         c.draw_text(

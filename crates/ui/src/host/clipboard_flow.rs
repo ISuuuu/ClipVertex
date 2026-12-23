@@ -174,9 +174,14 @@ impl ClipboardFlow {
                     sha256,
                 } => {
                     // R-03 / R-01b: In global or per-app Skip mode, drop high-confidence
-                    // credentials before persisting to SQLite or broadcasting over LAN.
+                    // credentials (plain text or rich markup such as URL userinfo in href)
+                    // before persisting to SQLite or broadcasting over LAN.
                     if (self.settings.skips_sensitive() || skip_sensitive)
-                        && domain::sensitive::inspect_and_mask(&text).is_high_confidence_credential
+                        && (domain::sensitive::inspect_and_mask(&text)
+                            .is_high_confidence_credential
+                            || (!rich_content.is_empty()
+                                && domain::sensitive::inspect_and_mask(&rich_content)
+                                    .is_high_confidence_credential))
                     {
                         return None;
                     }
@@ -242,7 +247,6 @@ impl ClipboardFlow {
             from_private_source,
             rich_format: out_rich_fmt,
             rich_content: out_rich_content,
-            skip_sensitive,
         })
     }
 
@@ -452,6 +456,16 @@ mod tests {
         assert!(flow
             .build_payload(make_text("contact 13812345678 today", false, "", ""))
             .is_some());
+        assert!(
+            flow.build_payload(make_text(
+                "Click here",
+                false,
+                "html",
+                r#"<a href="https://alice:hunter2@example.com">Click here</a>"#,
+            ))
+            .is_none(),
+            "Skip mode must inspect rich_content markup for embedded credentials"
+        );
 
         let mask_settings = AppSettings {
             sensitive_handling: Some(domain::models::SensitiveHandling::Mask),

@@ -370,3 +370,30 @@ fn inspect_tar_rejects_symlink_hardlink_and_traversal_entries() {
     write_tar_with_single_entry(&traversal_tar, "../evil.txt", b"boom", b'0', "");
     assert!(inspect_tar_entries(&traversal_tar).is_err());
 }
+
+#[test]
+fn rejects_disallowed_extensions_and_compressed_or_corrupt_tar_headers() {
+    assert!(validate_archive_entry_name("images/drop.exe").is_err());
+    assert!(validate_archive_entry_name("app-icons/evil.dll").is_err());
+    assert!(validate_archive_entry_name("file-icons/noext").is_err());
+    assert!(validate_archive_entry_name("sounds/cue.mp3").is_err());
+    assert_eq!(
+        validate_archive_entry_name("sounds/cue.wav").expect("allow wav"),
+        "sounds/cue.wav"
+    );
+
+    let tmp = TempDir::new("tar_bomb");
+    let gz_fake = tmp.path().join("fake.tar.gz");
+    let mut gz_bytes = vec![0x1f, 0x8b, 0x08, 0x00];
+    gz_bytes.resize(1024, 0);
+    fs::write(&gz_fake, gz_bytes).expect("write fake gzip");
+    assert!(inspect_tar_entries(&gz_fake).is_err());
+
+    let bad_chksum = tmp.path().join("bad_chksum.tar");
+    let mut hdr = build_ustar_header("manifest.json", 0, b'0', "");
+    hdr[0] ^= 0xff; // break POSIX checksum
+    let mut bytes = Vec::from(hdr);
+    bytes.resize(1536, 0);
+    fs::write(&bad_chksum, bytes).expect("write bad chksum");
+    assert!(inspect_tar_entries(&bad_chksum).is_err());
+}

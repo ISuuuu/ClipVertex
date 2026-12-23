@@ -18,6 +18,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 use aes_gcm::aead::{AeadInPlace, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce, Tag};
@@ -45,6 +46,8 @@ pub const MAX_CVBAK_HEADER_BYTES: usize = 1024 * 1024;
 pub const MAX_CVBAK_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Maximum number of tar archive entries inspected or extracted.
 pub const MAX_ARCHIVE_ENTRIES: usize = 50_000;
+/// Maximum allowed single file size inside a `.cvbak` archive (1 GiB).
+pub const MAX_ARCHIVE_SINGLE_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 
 const HEADER_LEN_FIELD_BYTES: usize = 4;
 const SALT_LEN: usize = 16;
@@ -57,7 +60,7 @@ const MAX_ENTRY_PATH_BYTES: usize = 300;
 const WINDOWS_TAR_EXE: &str = r"C:\Windows\System32\tar.exe";
 
 const WHITELIST_TOP_FILES: &[&str] = &["manifest.json", "clipboard.db", "settings.json"];
-const WHITELIST_TOP_DIRS: &[&str] = &["images", "app-icons", "file-icons"];
+const WHITELIST_TOP_DIRS: &[&str] = &["images", "app-icons", "file-icons", "sounds"];
 const WHITELIST_TOP_ALL: &[&str] = &[
     "manifest.json",
     "clipboard.db",
@@ -65,6 +68,7 @@ const WHITELIST_TOP_ALL: &[&str] = &[
     "images",
     "app-icons",
     "file-icons",
+    "sounds",
 ];
 
 #[cfg(windows)]
@@ -108,14 +112,29 @@ pub struct FullBackupInfo {
     pub header: CvbakHeader,
 }
 
-/// Returns the preferred `tar.exe` path (Windows built-in bsdtar first).
-pub fn tar_exe_path() -> &'static Path {
-    let preferred = Path::new(WINDOWS_TAR_EXE);
-    if preferred.exists() {
-        preferred
-    } else {
-        Path::new("tar.exe")
+fn resolve_windows_tar_exe() -> Option<PathBuf> {
+    for var in ["SystemRoot", "WINDIR"] {
+        if let Some(root) = std::env::var_os(var) {
+            let candidate = PathBuf::from(root).join("System32").join("tar.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
     }
+    let fallback = PathBuf::from(WINDOWS_TAR_EXE);
+    if fallback.is_file() {
+        return Some(fallback);
+    }
+    None
+}
+
+/// Returns the resolved Windows built-in `tar.exe` path (`%SystemRoot%\System32\tar.exe`).
+pub fn tar_exe_path() -> &'static Path {
+    static TAR_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    TAR_PATH
+        .get_or_init(resolve_windows_tar_exe)
+        .as_deref()
+        .unwrap_or_else(|| Path::new(WINDOWS_TAR_EXE))
 }
 
 /// Validates a tar entry name against the strict `.cvbak` whitelist.
@@ -187,8 +206,28 @@ pub fn validate_archive_entry_name(name: &str) -> CoreResult<String> {
             "archive entry child filename is invalid: {name}"
         )));
     }
+    if !is_allowed_resource_extension(dir, file) {
+        return Err(CoreError::InvalidInput(format!(
+            "archive entry file extension is not allowed under {dir}: {name}"
+        )));
+    }
 
     Ok(format!("{dir}/{file}"))
+}
+
+fn is_allowed_resource_extension(dir: &str, file: &str) -> bool {
+    let Some(ext) = file.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()) else {
+        return false;
+    };
+    match dir {
+        "images" => matches!(
+            ext.as_str(),
+            "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
+        ),
+        "app-icons" | "file-icons" => matches!(ext.as_str(), "png" | "ico"),
+        "sounds" => ext == "wav",
+        _ => false,
+    }
 }
 
 fn is_safe_child_filename(name: &str) -> bool {
@@ -251,14 +290,21 @@ fn absolutize_path(path: &Path) -> CoreResult<PathBuf> {
     }
 }
 
-fn tar_command() -> Command {
-    let mut cmd = Command::new(tar_exe_path());
+fn tar_command() -> CoreResult<Command> {
+    let exe = tar_exe_path();
+    if !exe.is_file() {
+        return Err(CoreError::InvalidInput(format!(
+            "Windows built-in tar.exe not found at {}",
+            exe.display()
+        )));
+    }
+    let mut cmd = Command::new(exe);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    cmd
+    Ok(cmd)
 }
 
 fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
@@ -381,7 +427,7 @@ pub fn pack_directory_to_tar(stage_dir: &Path, out_tar: &Path) -> CoreResult<()>
         ));
     }
 
-    let mut cmd = tar_command();
+    let mut cmd = tar_command()?;
     cmd.arg("-cf")
         .arg(&abs_out)
         .arg("-C")
@@ -396,8 +442,68 @@ pub fn pack_directory_to_tar(stage_dir: &Path, out_tar: &Path) -> CoreResult<()>
     Ok(())
 }
 
-fn validate_tar_verbose_listing(stdout: &[u8]) -> CoreResult<usize> {
+fn validate_uncompressed_tar_header(tar_path: &Path) -> CoreResult<()> {
+    let mut file = File::open(tar_path)?;
+    let mut hdr = [0u8; 512];
+    let n = file.read(&mut hdr)?;
+    if n < 512 {
+        return Err(CoreError::InvalidInput(
+            "tar archive is shorter than a valid 512-byte header".to_string(),
+        ));
+    }
+    // Reject common compressed/non-tar container magics so libarchive cannot
+    // transparently decompress a small bomb payload.
+    const COMPRESSED_MAGICS: &[&[u8]] = &[
+        b"\x1f\x8b",           // gzip
+        b"\x28\xb5\x2f\xfd",   // zstd
+        b"\xfd7zXZ\x00",       // xz
+        b"BZh",                // bzip2
+        b"PK\x03\x04",         // zip
+        b"PK\x05\x06",         // zip empty
+        b"7z\xbc\xaf\x27\x1c", // 7z
+        b"\x04\x22\x4d\x18",   // lz4 frame
+    ];
+    if COMPRESSED_MAGICS.iter().any(|m| hdr.starts_with(m)) {
+        return Err(CoreError::InvalidInput(
+            "compressed archive payloads are not allowed inside .cvbak".to_string(),
+        ));
+    }
+    // Empty zero-block archive is valid (0 entries) — reject it if not an archive.
+    if hdr.iter().all(|&b| b == 0) {
+        return Err(CoreError::InvalidInput(
+            "tar archive header block is empty".to_string(),
+        ));
+    }
+    // Validate POSIX tar header checksum (bytes 148..156 treated as ASCII spaces).
+    let raw_chksum = std::str::from_utf8(&hdr[148..156])
+        .map_err(|_| CoreError::InvalidInput("invalid tar header checksum encoding".to_string()))?;
+    let trimmed = raw_chksum.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+    let expected = u32::from_str_radix(trimmed, 8)
+        .map_err(|_| CoreError::InvalidInput("invalid tar header checksum".to_string()))?;
+    let unsigned_sum: u32 = hdr
+        .iter()
+        .enumerate()
+        .map(|(i, &b)| {
+            if (148..156).contains(&i) {
+                b' ' as u32
+            } else {
+                b as u32
+            }
+        })
+        .sum();
+    if unsigned_sum != expected {
+        return Err(CoreError::InvalidInput(
+            "tar header checksum mismatch (payload is not a valid uncompressed tar)".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_tar_verbose_listing(stdout: &[u8], max_total_bytes: u64) -> CoreResult<usize> {
     let mut count = 0usize;
+    let mut total_bytes = 0u64;
+    let per_file_cap = MAX_ARCHIVE_SINGLE_FILE_BYTES.min(max_total_bytes);
+
     for raw_line in stdout.split(|&b| b == b'\n') {
         let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
         if line.is_empty() {
@@ -428,13 +534,47 @@ fn validate_tar_verbose_listing(stdout: &[u8]) -> CoreResult<usize> {
                 )));
             }
         }
+
+        if line[0] == b'-' {
+            // bsdtar -tvf format: perms nlinks uid gid size month day time name
+            let line_str = String::from_utf8_lossy(line);
+            let size_token = line_str.split_ascii_whitespace().nth(4).ok_or_else(|| {
+                CoreError::InvalidInput("cannot parse file size from tar listing".to_string())
+            })?;
+            let entry_size = size_token.parse::<u64>().map_err(|_| {
+                CoreError::InvalidInput(format!(
+                    "invalid entry size token in tar listing: {size_token}"
+                ))
+            })?;
+            if entry_size > per_file_cap {
+                return Err(CoreError::InvalidInput(format!(
+                    "archive entry exceeds maximum single-file size ({per_file_cap} bytes)"
+                )));
+            }
+            total_bytes = total_bytes.checked_add(entry_size).ok_or_else(|| {
+                CoreError::InvalidInput("archive total size overflow".to_string())
+            })?;
+            if total_bytes > max_total_bytes {
+                return Err(CoreError::InvalidInput(format!(
+                    "archive uncompressed total exceeds maximum allowed size ({max_total_bytes} bytes)"
+                )));
+            }
+        }
     }
     Ok(count)
 }
 
-/// Inspects a tar archive's entries and rejects symlinks, hardlinks, special
-/// files, excessive entry counts, and any entry outside the whitelist.
+/// Inspects a tar archive's entries using default [`MAX_CVBAK_BYTES`] limit.
 pub fn inspect_tar_entries(tar_path: &Path) -> CoreResult<Vec<String>> {
+    inspect_tar_entries_with_limit(tar_path, MAX_CVBAK_BYTES)
+}
+
+/// Inspects a tar archive's header, per-entry sizes, cumulative uncompressed size,
+/// entry types, counts, and whitelist paths before extraction.
+pub fn inspect_tar_entries_with_limit(
+    tar_path: &Path,
+    max_total_bytes: u64,
+) -> CoreResult<Vec<String>> {
     let abs_tar = absolutize_path(tar_path)?;
     let meta = fs::metadata(&abs_tar)?;
     if !meta.is_file() {
@@ -448,13 +588,15 @@ pub fn inspect_tar_entries(tar_path: &Path) -> CoreResult<Vec<String>> {
         ));
     }
 
-    let verbose = tar_command().arg("-tvf").arg(&abs_tar).output()?;
+    validate_uncompressed_tar_header(&abs_tar)?;
+
+    let verbose = tar_command()?.arg("-tvf").arg(&abs_tar).output()?;
     if !verbose.status.success() {
         return Err(format_cmd_error("tar inspect (-tvf)", &verbose.stderr));
     }
-    let verbose_count = validate_tar_verbose_listing(&verbose.stdout)?;
+    let verbose_count = validate_tar_verbose_listing(&verbose.stdout, max_total_bytes)?;
 
-    let listing = tar_command().arg("-tf").arg(&abs_tar).output()?;
+    let listing = tar_command()?.arg("-tf").arg(&abs_tar).output()?;
     if !listing.status.success() {
         return Err(format_cmd_error("tar inspect (-tf)", &listing.stderr));
     }
@@ -560,7 +702,7 @@ pub fn extract_tar_safely(
     let abs_tar = absolutize_path(tar_path)?;
     let abs_dest = absolutize_path(dest_dir)?;
 
-    inspect_tar_entries(&abs_tar)?;
+    inspect_tar_entries_with_limit(&abs_tar, max_total_bytes)?;
 
     if abs_dest.exists() {
         let mut iter = fs::read_dir(&abs_dest)?;
@@ -573,7 +715,7 @@ pub fn extract_tar_safely(
         fs::create_dir_all(&abs_dest)?;
     }
 
-    let output = tar_command()
+    let output = tar_command()?
         .arg("-xf")
         .arg(&abs_tar)
         .arg("-C")
@@ -784,9 +926,12 @@ pub fn write_cvbak_file(
 
     let (ciphertext, tag) = match (password, salt_bytes, nonce_bytes) {
         (Some(pw), Some(salt), Some(nonce)) => {
-            let key = derive_key(pw, &salt, header.pbkdf2_rounds);
-            let cipher = Aes256Gcm::new_from_slice(&key)
-                .map_err(|e| CoreError::Crypto(format!("invalid AES-256-GCM key: {e}")))?;
+            let mut key = derive_key(pw, &salt, header.pbkdf2_rounds);
+            let cipher_res = Aes256Gcm::new_from_slice(&key)
+                .map_err(|e| CoreError::Crypto(format!("invalid AES-256-GCM key: {e}")));
+            key.fill(0);
+            std::hint::black_box(&key);
+            let cipher = cipher_res?;
             let aad = build_aad(&header_json);
             let mut buf = archive_bytes.to_vec();
             let tag = cipher
@@ -892,9 +1037,12 @@ pub fn read_cvbak_payload(
     let tag = *Tag::from_slice(&payload[tag_start..]);
     payload.truncate(tag_start);
 
-    let key = derive_key(pw, &salt, header.pbkdf2_rounds);
-    let cipher = Aes256Gcm::new_from_slice(&key)
-        .map_err(|e| CoreError::Crypto(format!("invalid AES-256-GCM key: {e}")))?;
+    let mut key = derive_key(pw, &salt, header.pbkdf2_rounds);
+    let cipher_res = Aes256Gcm::new_from_slice(&key)
+        .map_err(|e| CoreError::Crypto(format!("invalid AES-256-GCM key: {e}")));
+    key.fill(0);
+    std::hint::black_box(&key);
+    let cipher = cipher_res?;
     let aad = build_aad(&header_json);
     cipher
         .decrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut payload, &tag)

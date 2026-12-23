@@ -36,7 +36,7 @@ pub fn card_height_sidebar_for_density(
     density: domain::models::CardDensity,
 ) -> f32 {
     use domain::models::CardDensity;
-    match density {
+    let base = match density {
         CardDensity::Compact => {
             if item.is_image() {
                 if item.has_ocr_text() {
@@ -110,6 +110,11 @@ pub fn card_height_sidebar_for_density(
                 }
             }
         }
+    };
+    if !item.note.trim().is_empty() {
+        base + 20.0
+    } else {
+        base
     }
 }
 
@@ -1074,7 +1079,7 @@ pub fn draw_shortcut_help_overlay(
     } else {
         (bounds.w - 24.0).clamp(260.0, 336.0)
     };
-    let mh = header_h + body_pad_y * 2.0 + body_h + footer_h;
+    let mh = (header_h + body_pad_y * 2.0 + body_h + footer_h).min((bounds.h - 24.0).max(200.0));
     let mr = RectF::new(
         bounds.x + (bounds.w - mw) * 0.5,
         bounds.y + (bounds.h - mh) * 0.5,
@@ -2220,6 +2225,8 @@ mod tests {
                 sensitive,
                 sha256: String::new(),
                 ocr_status: OcrStatus::Done,
+                missing_files: Vec::new(),
+                file_icon_paths: Vec::new(),
             }
         };
 

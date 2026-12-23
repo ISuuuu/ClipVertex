@@ -117,7 +117,6 @@ pub struct ClipboardCapturePayload {
     pub from_private_source: bool,
     pub rich_format: String,
     pub rich_content: String,
-    pub skip_sensitive: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -150,6 +149,9 @@ pub enum WorkerRequest {
     GcOrphans,
     PruneExpired {
         retention_days: i32,
+    },
+    ProbeFiles {
+        items: Vec<(i64, Vec<String>)>,
     },
     HardwarePoll,
     SetHardware {
@@ -190,6 +192,9 @@ pub enum WorkerResponse {
     },
     ExpiredPruned {
         removed: usize,
+    },
+    FilesProbed {
+        results: Vec<(i64, Vec<bool>, Vec<String>)>,
     },
     HardwareSynced {
         brightness: i32,

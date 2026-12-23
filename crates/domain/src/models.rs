@@ -222,6 +222,27 @@ pub enum SensitiveHandling {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+pub enum SoundPreset {
+    #[default]
+    Tap,
+    Drop,
+    Chime,
+    Custom,
+}
+
+impl SoundPreset {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SoundPreset::Tap => "Tap",
+            SoundPreset::Drop => "Drop",
+            SoundPreset::Chime => "Chime",
+            SoundPreset::Custom => "Custom",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
 pub enum SortMode {
     #[default]
     UpdatedAtDesc,
@@ -499,6 +520,14 @@ pub struct AppSettings {
 
     pub backdrop_material: BackdropMode,
     pub enable_sound_effects: bool,
+    #[serde(default)]
+    pub copy_sound_enabled: Option<bool>,
+    #[serde(default)]
+    pub paste_sound_enabled: Option<bool>,
+    #[serde(default)]
+    pub sound_preset: SoundPreset,
+    #[serde(default)]
+    pub custom_sound_path: String,
     pub scratchpad_content: String,
     #[serde(default)]
     pub lan_peer_pin: String,
@@ -568,6 +597,10 @@ impl Default for AppSettings {
             multi_copy_separator: "\n".to_string(),
             backdrop_material: BackdropMode::Default,
             enable_sound_effects: false,
+            copy_sound_enabled: None,
+            paste_sound_enabled: None,
+            sound_preset: SoundPreset::Tap,
+            custom_sound_path: String::new(),
             scratchpad_content: String::new(),
             lan_peer_pin: String::new(),
             lan_auto_broadcast_text: false,
@@ -721,6 +754,17 @@ impl AppSettings {
     /// Returns true when high-confidence credentials should be dropped before persistence.
     pub fn skips_sensitive(&self) -> bool {
         self.effective_sensitive_handling() == SensitiveHandling::Skip
+    }
+
+    /// Returns whether copy sound cue is enabled, falling back to legacy `enable_sound_effects`.
+    pub fn effective_copy_sound_enabled(&self) -> bool {
+        self.copy_sound_enabled.unwrap_or(self.enable_sound_effects)
+    }
+
+    /// Returns whether paste sound cue is enabled, falling back to legacy `enable_sound_effects`.
+    pub fn effective_paste_sound_enabled(&self) -> bool {
+        self.paste_sound_enabled
+            .unwrap_or(self.enable_sound_effects)
     }
 
     /// Resolves legacy (`"CopyOnly"`, `"PasteAndHide"`) and 5-way `double_click_action`
@@ -1180,5 +1224,44 @@ mod tests {
         ] {
             assert_eq!(CardClickBehavior::parse_compat(raw), expected, "raw={raw}");
         }
+    }
+
+    #[test]
+    fn sound_settings_defaults_legacy_fallback_and_roundtrip() {
+        let def = AppSettings::default();
+        assert_eq!(def.copy_sound_enabled, None);
+        assert_eq!(def.paste_sound_enabled, None);
+        assert_eq!(def.sound_preset, SoundPreset::Tap);
+        assert_eq!(def.custom_sound_path, "");
+        assert!(!def.effective_copy_sound_enabled());
+        assert!(!def.effective_paste_sound_enabled());
+
+        let legacy: AppSettings = serde_json::from_str(r#"{"EnableSoundEffects": true}"#)
+            .expect("deserialize legacy sound");
+        assert!(legacy.effective_copy_sound_enabled());
+        assert!(legacy.effective_paste_sound_enabled());
+        assert_eq!(legacy.sound_preset, SoundPreset::Tap);
+
+        let custom: AppSettings = serde_json::from_str(
+            r#"{
+                "EnableSoundEffects": false,
+                "CopySoundEnabled": true,
+                "PasteSoundEnabled": false,
+                "SoundPreset": "Chime",
+                "CustomSoundPath": "sounds/abc.wav"
+            }"#,
+        )
+        .expect("deserialize custom sound");
+        assert!(custom.effective_copy_sound_enabled());
+        assert!(!custom.effective_paste_sound_enabled());
+        assert_eq!(custom.sound_preset, SoundPreset::Chime);
+        assert_eq!(custom.custom_sound_path, "sounds/abc.wav");
+
+        let json = serde_json::to_string(&custom).expect("serialize sound");
+        let back: AppSettings = serde_json::from_str(&json).expect("roundtrip sound");
+        assert_eq!(back.copy_sound_enabled, Some(true));
+        assert_eq!(back.paste_sound_enabled, Some(false));
+        assert_eq!(back.sound_preset, SoundPreset::Chime);
+        assert_eq!(back.custom_sound_path, "sounds/abc.wav");
     }
 }

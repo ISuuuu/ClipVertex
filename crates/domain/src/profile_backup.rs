@@ -15,6 +15,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::de::DeserializeOwned;
@@ -29,7 +30,8 @@ use crate::database::{resolve_app_icon_path, resolve_image_path, DatabaseService
 use crate::error::{CoreError, CoreResult};
 use crate::models::{
     now_iso_string, sha256_hex, AppPolicyFlags, AppPolicyOrigin, AppPolicyRule, BackdropMode,
-    ClipboardItem, CustomActionItem, CustomTagItem, ItemType, OcrStatus, ThemeKind,
+    CardDensity, ClipboardItem, CustomActionItem, CustomTagItem, ItemType, OcrStatus,
+    SensitiveHandling, SortMode, SoundPreset, ThemeKind,
 };
 use crate::sensitive::inspect_and_mask;
 use crate::settings::SettingsManager;
@@ -358,6 +360,11 @@ pub fn import_package_with_secret_protector(
     }
     settings_mgr.settings.enable_sound_effects = package.enable_sound_effects;
     settings_mgr.settings.auto_mask_sensitive_data = package.auto_mask_sensitive_data;
+    settings_mgr.settings.sensitive_handling = Some(if package.auto_mask_sensitive_data {
+        SensitiveHandling::Mask
+    } else {
+        SensitiveHandling::Show
+    });
     settings_mgr.try_save_with_secret_protector(protector)?;
 
     Ok(counts)
@@ -371,7 +378,7 @@ pub fn import_package_with_secret_protector(
 pub const MAX_FULL_BACKUP_EXTRACT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 const PENDING_RESTORE_DIR_NAME: &str = ".pending_restore";
-const RESOURCE_SUBDIRS: &[&str] = &["images", "app-icons", "file-icons"];
+const RESOURCE_SUBDIRS: &[&str] = &["images", "app-icons", "file-icons", "sounds"];
 const BACKUP_WHITELIST_FILES: &[&str] = &["manifest.json", "clipboard.db", "settings.json"];
 const MAX_NOTE_CHARS: usize = 1000;
 
@@ -518,10 +525,25 @@ fn validate_sqlite_clipboard_db(db_path: &Path) -> CoreResult<()> {
         ));
     }
     let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(Duration::from_secs(3))?;
+    let integrity: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+    if !integrity.eq_ignore_ascii_case("ok") {
+        return Err(CoreError::InvalidInput(format!(
+            "backup clipboard.db integrity check failed: {integrity}"
+        )));
+    }
     if !table_exists(&conn, "ClipboardItems")? {
         return Err(CoreError::InvalidInput(
             "backup clipboard.db is missing ClipboardItems table".to_string(),
         ));
+    }
+    let cols = table_columns_lower(&conn, "ClipboardItems")?;
+    for required in ["itemtype", "content", "summary", "createdat"] {
+        if !cols.contains(required) {
+            return Err(CoreError::InvalidInput(format!(
+                "backup clipboard.db is missing required column: {required}"
+            )));
+        }
     }
     let _: i64 = conn.query_row("SELECT COUNT(*) FROM ClipboardItems", [], |r| r.get(0))?;
     Ok(())
@@ -923,52 +945,103 @@ fn merge_settings_from_backup(
     if let Some(v) = obj.get("EnableSoundEffects").and_then(Value::as_bool) {
         settings_mgr.settings.enable_sound_effects = v;
     }
-    if let Some(v) = obj.get("AutoMaskSensitiveData").and_then(Value::as_bool) {
+    if let Some(v) = obj.get("CopySoundEnabled").and_then(Value::as_bool) {
+        settings_mgr.settings.copy_sound_enabled = Some(v);
+    }
+    if let Some(v) = obj.get("PasteSoundEnabled").and_then(Value::as_bool) {
+        settings_mgr.settings.paste_sound_enabled = Some(v);
+    }
+    if let Some(v) = obj.get("SoundPreset").and_then(Value::as_str) {
+        if let Some(preset) = sound_preset_from_str(v) {
+            settings_mgr.settings.sound_preset = preset;
+        }
+    }
+    if let Some(v) = obj.get("SensitiveHandling").and_then(Value::as_str) {
+        if let Some(mode) = sensitive_handling_from_str(v) {
+            settings_mgr.settings.sensitive_handling = Some(mode);
+            settings_mgr.settings.auto_mask_sensitive_data = mode != SensitiveHandling::Show;
+        }
+    } else if let Some(v) = obj.get("AutoMaskSensitiveData").and_then(Value::as_bool) {
         settings_mgr.settings.auto_mask_sensitive_data = v;
+        settings_mgr.settings.sensitive_handling = Some(if v {
+            SensitiveHandling::Mask
+        } else {
+            SensitiveHandling::Show
+        });
+    }
+    if let Some(v) = obj.get("SortMode").and_then(Value::as_str) {
+        if let Some(sort) = sort_mode_from_str(v) {
+            settings_mgr.settings.sort_mode = sort;
+        }
+    }
+    if let Some(v) = obj.get("CardDensity").and_then(Value::as_str) {
+        if let Some(density) = card_density_from_str(v) {
+            settings_mgr.settings.card_density = density;
+        }
+    }
+    if let Some(v) = obj.get("MaxStorageMb").and_then(Value::as_u64) {
+        if v <= u64::from(u32::MAX) {
+            settings_mgr.settings.max_storage_mb = v as u32;
+        }
+    }
+    if let Some(v) = obj.get("MaxTextMb").and_then(Value::as_u64) {
+        if (1..=64).contains(&v) {
+            settings_mgr.settings.max_text_mb = v as u32;
+        }
+    }
+    if let Some(v) = obj.get("MaxImageMb").and_then(Value::as_u64) {
+        if v <= 128 {
+            settings_mgr.settings.max_image_mb = v as u32;
+        }
+    }
+    if let Some(v) = obj.get("CopyThenHide").and_then(Value::as_bool) {
+        settings_mgr.settings.copy_then_hide = v;
+    }
+    if let Some(v) = obj.get("ClearFiltersOnOpen").and_then(Value::as_bool) {
+        settings_mgr.settings.clear_filters_on_open = v;
+    }
+    if let Some(v) = obj.get("ScrollToTopOnOpen").and_then(Value::as_bool) {
+        settings_mgr.settings.scroll_to_top_on_open = v;
     }
 
     Ok((actions_merged, actions_skipped))
 }
 
-fn replace_resource_subdir(src_dir: &Path, dst_dir: &Path) -> CoreResult<()> {
-    let src_meta = match fs::symlink_metadata(src_dir) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(CoreError::Io(e)),
-    };
-    if is_symlink_or_reparse(&src_meta) || !src_meta.is_dir() {
-        return Ok(());
+fn sensitive_handling_from_str(raw: &str) -> Option<SensitiveHandling> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "skip" => Some(SensitiveHandling::Skip),
+        "mask" => Some(SensitiveHandling::Mask),
+        "show" => Some(SensitiveHandling::Show),
+        _ => None,
     }
+}
 
-    let seq = BACKUP_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let old_backup = dst_dir.with_file_name(format!(
-        "{}.old.{}.{seq}",
-        dst_dir
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "res".to_string()),
-        std::process::id()
-    ));
-
-    let had_dst = dst_dir.exists();
-    if had_dst {
-        if old_backup.exists() {
-            let _ = fs::remove_dir_all(&old_backup);
-        }
-        fs::rename(dst_dir, &old_backup)?;
+fn sort_mode_from_str(raw: &str) -> Option<SortMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "updatedatdesc" => Some(SortMode::UpdatedAtDesc),
+        "createdatdesc" => Some(SortMode::CreatedAtDesc),
+        "usecountdesc" => Some(SortMode::UseCountDesc),
+        _ => None,
     }
+}
 
-    if let Err(err) = fs::rename(src_dir, dst_dir) {
-        if had_dst {
-            let _ = fs::rename(&old_backup, dst_dir);
-        }
-        return Err(CoreError::Io(err));
+fn card_density_from_str(raw: &str) -> Option<CardDensity> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "compact" => Some(CardDensity::Compact),
+        "standard" => Some(CardDensity::Standard),
+        "comfortable" => Some(CardDensity::Comfortable),
+        _ => None,
     }
+}
 
-    if had_dst {
-        let _ = fs::remove_dir_all(&old_backup);
+fn sound_preset_from_str(raw: &str) -> Option<SoundPreset> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "tap" => Some(SoundPreset::Tap),
+        "drop" => Some(SoundPreset::Drop),
+        "chime" => Some(SoundPreset::Chime),
+        "custom" => Some(SoundPreset::Custom),
+        _ => None,
     }
-    Ok(())
 }
 
 /// Returns `true` when `path` begins with the `CVBAK2` magic header or has a
@@ -983,6 +1056,38 @@ pub fn is_cvbak_file(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("cvbak"))
+}
+
+/// Reads custom quick-command items from inside a `.cvbak` archive so the UI
+/// can show an explicit SEC-08 confirmation prompt before merging them.
+pub fn inspect_full_backup_custom_actions(
+    path: &Path,
+    password: Option<&str>,
+) -> CoreResult<Vec<CustomActionItem>> {
+    let extract_guard = TempDirGuard::new("inspect_actions")?;
+    let extract_dir = extract_guard.path();
+    let _header = extract_cvbak_to_dir(path, password, extract_dir)?;
+    let settings_path = extract_dir.join("settings.json");
+    let meta = match fs::symlink_metadata(&settings_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(CoreError::Io(e)),
+    };
+    if is_symlink_or_reparse(&meta) || !meta.is_file() {
+        return Ok(Vec::new());
+    }
+    let raw = read_backup_bytes_bounded(&settings_path)?;
+    let text = String::from_utf8_lossy(&raw);
+    let trimmed = text.trim_start_matches('\u{feff}');
+    let mut root: Value = serde_json::from_str(trimmed)?;
+    let Some(obj) = root.as_object_mut() else {
+        return Ok(Vec::new());
+    };
+    let actions: Vec<CustomActionItem> = deserialize_lenient_vec(obj.remove("CustomActions"));
+    Ok(actions
+        .into_iter()
+        .filter(|a| !is_dangerous_custom_action(a))
+        .collect())
 }
 
 /// Reads the plaintext header/manifest of a `.cvbak` backup without requiring
@@ -1011,6 +1116,7 @@ pub fn export_full_backup(
     db.checkpoint_truncate()?;
     let snapshot_db = stage_dir.join("clipboard.db");
     let src_conn = Connection::open(db.db_path())?;
+    src_conn.busy_timeout(Duration::from_secs(5))?;
     let snapshot_db_str = snapshot_db.to_string_lossy().into_owned();
     src_conn.execute("VACUUM INTO ?1", params![snapshot_db_str])?;
     drop(src_conn);
@@ -1267,7 +1373,7 @@ pub fn stage_overwrite_backup(
 ) -> CoreResult<FullBackupManifest> {
     let extract_guard = TempDirGuard::new("stage_overwrite")?;
     let extract_dir = extract_guard.path();
-    let _header = extract_cvbak_to_dir(path, password, extract_dir)?;
+    let header = extract_cvbak_to_dir(path, password, extract_dir)?;
 
     let manifest_path = extract_dir.join("manifest.json");
     let manifest_meta = fs::symlink_metadata(&manifest_path).map_err(|_| {
@@ -1280,6 +1386,17 @@ pub fn stage_overwrite_backup(
     }
     let manifest_bytes = read_backup_bytes_bounded(&manifest_path)?;
     let manifest: FullBackupManifest = serde_json::from_slice(&manifest_bytes)?;
+    if manifest.format_version != CVBAK_FORMAT_VERSION {
+        return Err(CoreError::InvalidInput(format!(
+            "unsupported backup manifest version: {}",
+            manifest.format_version
+        )));
+    }
+    if manifest != header.manifest {
+        return Err(CoreError::InvalidInput(
+            "backup manifest.json does not match authenticated container header".to_string(),
+        ));
+    }
 
     validate_sqlite_clipboard_db(&extract_dir.join("clipboard.db"))?;
 
@@ -1302,6 +1419,9 @@ pub fn stage_overwrite_backup(
             }
         }
         for &folder in RESOURCE_SUBDIRS {
+            // Always create resource subdirs so restoring a text-only backup clears
+            // stale images/icons/sounds from the previous installation.
+            fs::create_dir_all(tmp_pending.join(folder))?;
             copy_resource_dir_for_staging(extract_dir, &tmp_pending, folder)?;
         }
         Ok(())
@@ -1326,6 +1446,23 @@ pub fn stage_overwrite_backup(
 /// Applies a previously staged `.pending_restore` snapshot to `storage_dir`
 /// before opening the database. Returns `true` if a restore was applied.
 pub fn apply_pending_restore_if_present(storage_dir: &Path) -> CoreResult<bool> {
+    apply_pending_restore_inner(storage_dir, None)
+}
+
+/// Applies a staged `.pending_restore` snapshot and merges safe preferences
+/// from `.pending_restore/settings.json` into `settings_root` (preserving local
+/// storage path, `lan_peer_pin`, and `custom_actions`).
+pub fn apply_pending_restore_with_settings(
+    storage_dir: &Path,
+    settings_root: &Path,
+) -> CoreResult<bool> {
+    apply_pending_restore_inner(storage_dir, Some(settings_root))
+}
+
+fn apply_pending_restore_inner(
+    storage_dir: &Path,
+    settings_root: Option<&Path>,
+) -> CoreResult<bool> {
     let pending_dir = storage_dir.join(PENDING_RESTORE_DIR_NAME);
     let pending_meta = match fs::symlink_metadata(&pending_dir) {
         Ok(m) => m,
@@ -1342,30 +1479,146 @@ pub fn apply_pending_restore_if_present(storage_dir: &Path) -> CoreResult<bool> 
     let live_db = storage_dir.join("clipboard.db");
     let backup_db = storage_dir.join("clipboard.db.bak");
     let wal_file = storage_dir.join("clipboard.db-wal");
+    let wal_backup = storage_dir.join("clipboard.db-wal.bak");
     let shm_file = storage_dir.join("clipboard.db-shm");
+    let shm_backup = storage_dir.join("clipboard.db-shm.bak");
 
     let had_live_db = live_db.is_file();
+    let had_wal = wal_file.is_file();
+    let had_shm = shm_file.is_file();
+
     if had_live_db {
-        if backup_db.exists() {
-            let _ = fs::remove_file(&backup_db);
-        }
+        let _ = fs::remove_file(&backup_db);
         fs::rename(&live_db, &backup_db)?;
     }
+    if had_wal {
+        let _ = fs::remove_file(&wal_backup);
+        if let Err(err) = fs::rename(&wal_file, &wal_backup) {
+            if had_live_db {
+                let _ = fs::rename(&backup_db, &live_db);
+            }
+            return Err(CoreError::Io(err));
+        }
+    }
+    if had_shm {
+        let _ = fs::remove_file(&shm_backup);
+        if let Err(err) = fs::rename(&shm_file, &shm_backup) {
+            if had_wal {
+                let _ = fs::rename(&wal_backup, &wal_file);
+            }
+            if had_live_db {
+                let _ = fs::rename(&backup_db, &live_db);
+            }
+            return Err(CoreError::Io(err));
+        }
+    }
 
-    let _ = fs::remove_file(&wal_file);
-    let _ = fs::remove_file(&shm_file);
-
-    if let Err(err) = fs::rename(&pending_db, &live_db) {
+    let rollback_db = || {
+        let _ = fs::rename(&live_db, &pending_db);
         if had_live_db {
             let _ = fs::rename(&backup_db, &live_db);
         }
+        if had_wal {
+            let _ = fs::rename(&wal_backup, &wal_file);
+        }
+        if had_shm {
+            let _ = fs::rename(&shm_backup, &shm_file);
+        }
+    };
+
+    if let Err(err) = fs::rename(&pending_db, &live_db) {
+        rollback_db();
         return Err(CoreError::Io(err));
     }
 
+    let seq = BACKUP_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut swapped_dirs: Vec<(PathBuf, Option<PathBuf>, PathBuf)> = Vec::new();
     for &folder in RESOURCE_SUBDIRS {
-        replace_resource_subdir(&pending_dir.join(folder), &storage_dir.join(folder))?;
+        let src_dir = pending_dir.join(folder);
+        let dst_dir = storage_dir.join(folder);
+        let src_meta = match fs::symlink_metadata(&src_dir) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                rollback_resource_dirs(&swapped_dirs);
+                rollback_db();
+                return Err(CoreError::Io(e));
+            }
+        };
+        if is_symlink_or_reparse(&src_meta) || !src_meta.is_dir() {
+            continue;
+        }
+        let had_dst = dst_dir.exists();
+        let old_backup = if had_dst {
+            let p = storage_dir.join(format!("{folder}.old.{}.{seq}", std::process::id()));
+            if p.exists() {
+                let _ = fs::remove_dir_all(&p);
+            }
+            if let Err(err) = fs::rename(&dst_dir, &p) {
+                rollback_resource_dirs(&swapped_dirs);
+                rollback_db();
+                return Err(CoreError::Io(err));
+            }
+            Some(p)
+        } else {
+            None
+        };
+        if let Err(err) = fs::rename(&src_dir, &dst_dir) {
+            if let Some(ref old_p) = old_backup {
+                let _ = fs::rename(old_p, &dst_dir);
+            }
+            rollback_resource_dirs(&swapped_dirs);
+            rollback_db();
+            return Err(CoreError::Io(err));
+        }
+        swapped_dirs.push((dst_dir, old_backup, src_dir));
     }
 
+    // Merge safe preferences from staged settings.json before removing `.pending_restore`.
+    if let Some(root) = settings_root {
+        let staged_settings = pending_dir.join("settings.json");
+        if staged_settings.is_file() {
+            let mut mgr = SettingsManager::load_with_root_no_save(root.to_path_buf());
+            let portable_cfg = mgr.portable_config_path();
+            let cfg_path = if portable_cfg.is_file() {
+                portable_cfg
+            } else {
+                crate::settings::get_local_app_data_dir()
+                    .join("ClipVertex")
+                    .join("settings.json")
+            };
+            let raw_existing_pin = fs::read_to_string(&cfg_path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')).ok())
+                .and_then(|v| {
+                    v.get("LanPeerPin")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .unwrap_or_default();
+            if merge_settings_from_backup(&staged_settings, &mut mgr, false).is_ok() {
+                let _ = mgr.try_save_with_secret_protector(|_| Ok(raw_existing_pin.clone()));
+            }
+        }
+    }
+
+    // Commit succeeded: remove superseded WAL/SHM backups, old resource dirs, and staging dir.
+    let _ = fs::remove_file(&wal_backup);
+    let _ = fs::remove_file(&shm_backup);
+    for (_, old_opt, _) in swapped_dirs {
+        if let Some(old_dir) = old_opt {
+            let _ = fs::remove_dir_all(&old_dir);
+        }
+    }
     let _ = fs::remove_dir_all(&pending_dir);
     Ok(true)
+}
+
+fn rollback_resource_dirs(swapped: &[(PathBuf, Option<PathBuf>, PathBuf)]) {
+    for (dst_dir, old_backup, pending_src) in swapped.iter().rev() {
+        let _ = fs::rename(dst_dir, pending_src);
+        if let Some(old_p) = old_backup {
+            let _ = fs::rename(old_p, dst_dir);
+        }
+    }
 }

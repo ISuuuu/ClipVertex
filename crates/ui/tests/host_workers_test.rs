@@ -148,7 +148,6 @@ fn text_payload(request_id: u64, text: &str, sha256: &str) -> ClipboardCapturePa
         from_private_source: false,
         rich_format: String::new(),
         rich_content: String::new(),
-        skip_sensitive: false,
     }
 }
 
@@ -293,7 +292,6 @@ fn clipboard_persist_rejects_unsafe_image_paths() {
         from_private_source: false,
         rich_format: String::new(),
         rich_content: String::new(),
-        skip_sensitive: false,
     };
     harness.pool().submit(WorkerRequest::PersistClipboard {
         payload: Box::new(payload),
@@ -681,7 +679,6 @@ fn summarize_payload_reports_image_byte_size_from_char_count() {
         from_private_source: false,
         rich_format: String::new(),
         rich_content: String::new(),
-        skip_sensitive: false,
     };
     assert_eq!(summarize_payload(&image_payload), "[截图/图片] 15.0 KB");
 

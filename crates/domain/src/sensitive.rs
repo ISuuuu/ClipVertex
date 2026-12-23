@@ -243,20 +243,56 @@ fn add_simple_matches(
 }
 
 fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
-    if needle.is_empty() {
-        return true;
+    let bytes = haystack.as_bytes();
+    let nlen = needle.len();
+    if nlen == 0 || bytes.len() < nlen {
+        return nlen == 0;
     }
-    haystack
-        .as_bytes()
-        .windows(needle.len())
-        .any(|w| w.eq_ignore_ascii_case(needle))
+    let first_lo = needle[0].to_ascii_lowercase();
+    let first_hi = needle[0].to_ascii_uppercase();
+    let limit = bytes.len() - nlen;
+    let mut i = 0usize;
+    while i <= limit {
+        let b = bytes[i];
+        if (b == first_lo || b == first_hi) && bytes[i..i + nlen].eq_ignore_ascii_case(needle) {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
-fn collect_candidates(input: &str) -> Vec<Candidate> {
+fn collect_candidates_with_mode(input: &str, use_prefilter: bool) -> Vec<Candidate> {
     let mut out: Vec<Candidate> = Vec::new();
 
+    // Single-pass trigger check for expensive regex prefiltering avoids rescanning
+    // multi-megabyte inputs 10+ times under debug builds.
+    let (has_punct_api, has_digit, has_colon_eq, has_dot, has_at) = if use_prefilter {
+        let mut api = false;
+        let mut digit = false;
+        let mut sep = false;
+        let mut dot = false;
+        let mut at = false;
+        for &b in input.as_bytes() {
+            match b {
+                b'_' | b'-' => api = true,
+                b'0'..=b'9' => digit = true,
+                b':' | b'=' => sep = true,
+                b'.' => dot = true,
+                b'@' => at = true,
+                _ => {}
+            }
+            if api && digit && sep && dot && at {
+                break;
+            }
+        }
+        (api, digit, sep, dot, at)
+    } else {
+        (true, true, true, true, true)
+    };
+
     // Private keys / PGP blocks: replace the whole block with a placeholder.
-    if input.contains("PRIVATE KEY") && input.contains("-----BEGIN ") {
+    if !use_prefilter || (input.contains("PRIVATE KEY") && input.contains("-----BEGIN ")) {
         add_simple_matches(
             input,
             re_private_key(),
@@ -270,7 +306,7 @@ fn collect_candidates(input: &str) -> Vec<Candidate> {
     }
 
     // JWT tokens.
-    if input.contains("eyJ") && input.contains('.') {
+    if !use_prefilter || (has_dot && input.contains("eyJ")) {
         for m in re_jwt().find_iter(input) {
             if has_token_end_boundary(input, m.end()) {
                 out.push(Candidate {
@@ -285,7 +321,8 @@ fn collect_candidates(input: &str) -> Vec<Candidate> {
     }
 
     // Well-known API key shapes.
-    if input.bytes().any(|b| b == b'_' || b == b'-')
+    if !use_prefilter
+        || has_punct_api
         || contains_ascii_ci(input, b"akia")
         || contains_ascii_ci(input, b"aiza")
     {
@@ -303,7 +340,7 @@ fn collect_candidates(input: &str) -> Vec<Candidate> {
     }
 
     // `Authorization: Bearer <token>` — mask only the token capture.
-    if contains_ascii_ci(input, b"bearer") {
+    if !use_prefilter || contains_ascii_ci(input, b"bearer") {
         for cap in re_bearer().captures_iter(input) {
             if let Some(token) = cap.get(1) {
                 out.push(Candidate {
@@ -318,7 +355,7 @@ fn collect_candidates(input: &str) -> Vec<Candidate> {
     }
 
     // URL userinfo credentials (`scheme://user:secret@host`) — mask the secret.
-    if input.contains("://") && input.contains('@') {
+    if !use_prefilter || (has_at && has_colon_eq && input.contains("://")) {
         for cap in re_url_cred().captures_iter(input) {
             if let Some(secret) = cap.get(3) {
                 out.push(Candidate {
@@ -333,7 +370,7 @@ fn collect_candidates(input: &str) -> Vec<Candidate> {
     }
 
     // `password = "..."` style pairs — mask only the value capture.
-    if input.contains(':') || input.contains('=') || input.contains('：') {
+    if !use_prefilter || has_colon_eq || input.contains('：') {
         for cap in re_password_kv().captures_iter(input) {
             if let Some(val) = cap.get(1).or_else(|| cap.get(2)).or_else(|| cap.get(3)) {
                 out.push(Candidate {
@@ -348,7 +385,7 @@ fn collect_candidates(input: &str) -> Vec<Candidate> {
     }
 
     // Numeric PII detectors can be skipped completely when no ASCII digit exists.
-    if input.bytes().any(|b| b.is_ascii_digit()) {
+    if !use_prefilter || has_digit {
         // ID cards require the mod-11 checksum to avoid false positives.
         for m in re_id_card().find_iter(input) {
             if !has_digit_boundary(input, m.start(), m.end()) {
@@ -494,6 +531,16 @@ fn merge_candidates(candidates: Vec<Candidate>) -> Vec<Candidate> {
 
 /// Inspect and mask a single text payload.
 pub fn inspect_and_mask(input: &str) -> SensitiveInspection {
+    inspect_and_mask_inner(input, true)
+}
+
+/// Test-only unprefiltered inspection helper used to verify fast-path equivalence.
+#[doc(hidden)]
+pub fn inspect_and_mask_no_prefilter(input: &str) -> SensitiveInspection {
+    inspect_and_mask_inner(input, false)
+}
+
+fn inspect_and_mask_inner(input: &str, use_prefilter: bool) -> SensitiveInspection {
     if input.trim().is_empty() {
         return SensitiveInspection {
             is_sensitive: false,
@@ -504,7 +551,7 @@ pub fn inspect_and_mask(input: &str) -> SensitiveInspection {
         };
     }
 
-    let candidates = collect_candidates(input);
+    let candidates = collect_candidates_with_mode(input, use_prefilter);
     if candidates.is_empty() {
         return SensitiveInspection {
             is_sensitive: false,

@@ -27,6 +27,37 @@ pub fn paint_template_dialog(
     dip_w: f32,
     dip_h: f32,
 ) -> TemplatePaintLayout {
+    paint_input_dialog(
+        c,
+        spec,
+        lang,
+        None,
+        &[],
+        prompts,
+        fields,
+        focused_idx,
+        hover_pt,
+        dip_w,
+        dip_h,
+    )
+}
+
+/// Paints a modal input dialog with an optional custom title and per-field
+/// password masking (`'•'`).
+#[allow(clippy::too_many_arguments)]
+pub fn paint_input_dialog(
+    c: &Canvas<'_>,
+    spec: &PaletteSpec,
+    lang: &str,
+    title_override: Option<&str>,
+    masked_fields: &[bool],
+    prompts: &[TemplateInputPrompt],
+    fields: &[TextBufferView<'_>],
+    focused_idx: usize,
+    hover_pt: Option<(f32, f32)>,
+    dip_w: f32,
+    dip_h: f32,
+) -> TemplatePaintLayout {
     let mut layout = TemplatePaintLayout {
         field_rects: vec![RectF::default(); prompts.len()],
         caret_anchor: (24.0, 82.0),
@@ -48,7 +79,7 @@ pub fn paint_template_dialog(
         border,
     );
     c.draw_text(
-        tr(lang, "TemplateDialogTitle"),
+        title_override.unwrap_or_else(|| tr(lang, "TemplateDialogTitle")),
         RectF::new(16.0, 10.0, dip_w - 32.0, 24.0),
         FontRole::Title13Semi,
         text_p,
@@ -86,10 +117,46 @@ pub fn paint_template_dialog(
             cursor: 0,
             selection: None,
         });
+        let is_masked = masked_fields.get(i).copied().unwrap_or(false);
+        let masked_display: String = if is_masked {
+            "•".repeat(field.text.chars().count())
+        } else {
+            String::new()
+        };
+        let display_text: &str = if is_masked {
+            &masked_display
+        } else {
+            field.text
+        };
+        let prefix_owned: String;
+        let display_prefix: &str = if is_masked {
+            prefix_owned = "•".repeat(field.prefix_up_to_cursor().chars().count());
+            &prefix_owned
+        } else {
+            field.prefix_up_to_cursor()
+        };
         let tr_r = RectF::new(fr.x + 10.0, fr.y, fr.w - 20.0, fr.h);
-        if !field.text.is_empty() {
+        if focused {
+            if let Some((a, b)) = field.selection {
+                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                if hi > lo {
+                    let lo_str: String = display_text.chars().take(lo).collect();
+                    let hi_str: String = display_text.chars().take(hi).collect();
+                    let sx = tr_r.x + c.gfx.measure_text_width(&lo_str, FontRole::Ui115);
+                    let ex = (tr_r.x + c.gfx.measure_text_width(&hi_str, FontRole::Ui115))
+                        .min(tr_r.x + tr_r.w);
+                    if ex > sx {
+                        c.fill_rect(
+                            RectF::new(sx, fr.y + 6.0, ex - sx, fr.h - 12.0),
+                            Rgba::new(accent.r, accent.g, accent.b, 72),
+                        );
+                    }
+                }
+            }
+        }
+        if !display_text.is_empty() {
             c.draw_text(
-                field.text,
+                display_text,
                 tr_r,
                 FontRole::Ui115,
                 text_p,
@@ -98,10 +165,8 @@ pub fn paint_template_dialog(
             );
         }
         if focused {
-            let cx = (tr_r.x
-                + c.gfx
-                    .measure_text_width(field.prefix_up_to_cursor(), FontRole::Ui115))
-            .min(tr_r.x + tr_r.w - 1.0);
+            let cx = (tr_r.x + c.gfx.measure_text_width(display_prefix, FontRole::Ui115))
+                .min(tr_r.x + tr_r.w - 1.0);
             let cy = fr.y + 7.0;
             c.draw_line(cx, cy, cx, cy + 16.0, 1.3, accent);
             layout.caret_anchor = (cx, cy + 18.0);

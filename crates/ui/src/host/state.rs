@@ -10,7 +10,7 @@
 //! The type deliberately does **not** implement `Debug`: it owns Win32 handles
 //! and live services, and printing it would be meaningless.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -41,7 +41,8 @@ use crate::host::lan_flow::LanFlow;
 use crate::host::pin_window::PinWindowManager;
 use crate::host::preview_window::PreviewWindow;
 use crate::host::types::{
-    HostRuntimeConfig, LanViewState, UpdateWorkerEvent, WorkerResponse, SWITCH_ANIM_DURATION_MS,
+    HostRuntimeConfig, LanViewState, UpdateWorkerEvent, WorkerRequest, WorkerResponse,
+    SWITCH_ANIM_DURATION_MS,
 };
 use crate::host::workers::WorkerPool;
 
@@ -585,7 +586,7 @@ pub struct HostState {
     pub app_policies: Arc<AppPolicyCache>,
     pub policy_rules: Vec<AppPolicyRule>,
     pub known_source_apps: Vec<(String, String)>,
-    pub missing_file_ids: HashSet<i64>,
+    pub file_probe_cache: HashMap<i64, (Vec<bool>, Vec<String>)>,
 
     // Derived clipboard data.
     pub cards: Vec<CardViewItem>,
@@ -689,6 +690,7 @@ pub struct HostState {
     pub shown_at: Instant,
     pub last_hide_at: Instant,
     pub drag_start: Option<(i32, i32, i64)>,
+    pub pending_single_click: Option<(i64, u8, f32, f32)>,
     pub slide_anim: Option<SlideAnim>,
     pub slide_pacer_gen: Arc<AtomicU64>,
     pub pending_preview: Option<(i64, usize)>,
@@ -784,7 +786,7 @@ impl HostState {
             app_policies,
             policy_rules,
             known_source_apps,
-            missing_file_ids: HashSet::new(),
+            file_probe_cache: HashMap::new(),
             cards: Vec::new(),
             custom_tags: Vec::new(),
             stats: DbStats::default(),
@@ -860,6 +862,7 @@ impl HostState {
             shown_at: Instant::now() - Duration::from_secs(10),
             last_hide_at: Instant::now() - Duration::from_secs(10),
             drag_start: None,
+            pending_single_click: None,
             slide_anim: None,
             slide_pacer_gen: Arc::new(AtomicU64::new(0)),
             pending_preview: None,
@@ -915,8 +918,9 @@ impl HostState {
         domain::models::CategoryFilter::from_legacy(&self.active_category)
     }
 
-    /// Reloads cards, tags and statistics from the database.
+    /// Reloads cards, tags, statistics and per-app policies from the database.
     pub fn reload_all(&mut self) {
+        self.refresh_app_policies();
         self.refresh_cards();
         self.refresh_tags();
         self.refresh_stats();
@@ -979,19 +983,28 @@ impl HostState {
             return;
         };
         self.cards = items.iter().map(card_view_item).collect();
-        self.missing_file_ids.clear();
-        for card in &self.cards {
+        let mut to_probe: Vec<(i64, Vec<String>)> = Vec::new();
+        for card in &mut self.cards {
             if card.is_file() {
-                let any_exists = card
+                if let Some((missing, icons)) = self.file_probe_cache.get(&card.id) {
+                    card.missing_files = missing.clone();
+                    card.file_icon_paths = icons.clone();
+                }
+                let paths: Vec<String> = card
                     .content
                     .lines()
                     .map(str::trim)
                     .filter(|line| !line.is_empty())
-                    .any(|p| std::path::Path::new(p).exists());
-                if !any_exists {
-                    self.missing_file_ids.insert(card.id);
+                    .map(str::to_string)
+                    .collect();
+                if !paths.is_empty() {
+                    to_probe.push((card.id, paths));
                 }
             }
+        }
+        if !to_probe.is_empty() {
+            self.pool
+                .submit(WorkerRequest::ProbeFiles { items: to_probe });
         }
         self.clamp_selection();
     }
@@ -1148,8 +1161,14 @@ impl HostState {
         {
             self.drag_start = None;
         }
+        if self
+            .pending_single_click
+            .is_some_and(|(id, _, _, _)| removed.contains(&id))
+        {
+            self.pending_single_click = None;
+        }
         self.revealed_masks.retain(|id| !removed.contains(id));
-        self.missing_file_ids.retain(|id| !removed.contains(id));
+        self.file_probe_cache.retain(|id, _| !removed.contains(id));
         self.paste_queue.retain(|card| !removed.contains(&card.id));
         self.external_batch_items
             .retain(|card| !removed.contains(&card.id));
@@ -1176,8 +1195,9 @@ impl HostState {
         self.multi_select_anchor = None;
         self.multi_select_mode = false;
         self.drag_start = None;
+        self.pending_single_click = None;
         self.revealed_masks.clear();
-        self.missing_file_ids.clear();
+        self.file_probe_cache.clear();
         self.paste_queue.clear();
         self.external_batch_items.clear();
         self.external_batch_active = false;
@@ -1385,7 +1405,10 @@ impl HostState {
                                     self.clip_flow.guard(),
                                 );
                                 if ok {
-                                    win::sound::play_copy_cue(&self.settings_mgr.settings);
+                                    win::sound::play_copy_cue_in(
+                                        &self.settings_mgr.settings,
+                                        Some(&self.db.storage_dir()),
+                                    );
                                     played_cue = true;
                                 }
                             }
@@ -1397,7 +1420,10 @@ impl HostState {
                     }
                     if !deduplicated {
                         if !played_cue {
-                            win::sound::play_copy_cue(&self.settings_mgr.settings);
+                            win::sound::play_copy_cue_in(
+                                &self.settings_mgr.settings,
+                                Some(&self.db.storage_dir()),
+                            );
                         }
                         if self.settings_mgr.settings.lan_auto_broadcast_text
                             && self.lan_flow.is_running()
@@ -1410,7 +1436,10 @@ impl HostState {
                         }
                     }
                 } else if !deduplicated {
-                    win::sound::play_copy_cue(&self.settings_mgr.settings);
+                    win::sound::play_copy_cue_in(
+                        &self.settings_mgr.settings,
+                        Some(&self.db.storage_dir()),
+                    );
                 }
                 true
             }
@@ -1425,7 +1454,10 @@ impl HostState {
                     let trimmed = text.trim();
                     if !trimmed.is_empty() {
                         let _ = self.clip_flow.copy_text(&text);
-                        win::sound::play_copy_cue(&self.settings_mgr.settings);
+                        win::sound::play_copy_cue_in(
+                            &self.settings_mgr.settings,
+                            Some(&self.db.storage_dir()),
+                        );
                         let message = domain::i18n::tr_fmt1(
                             &self.lang,
                             "OcrCopiedToast",
@@ -1464,6 +1496,28 @@ impl HostState {
                 } else {
                     false
                 }
+            }
+            WorkerResponse::FilesProbed { results } => {
+                let mut changed = false;
+                for (id, missing, icons) in results {
+                    let entry_changed = self
+                        .file_probe_cache
+                        .get(&id)
+                        .is_none_or(|(old_m, old_i)| *old_m != missing || *old_i != icons);
+                    if entry_changed {
+                        self.file_probe_cache
+                            .insert(id, (missing.clone(), icons.clone()));
+                        changed = true;
+                    }
+                    if let Some(card) = self.cards.iter_mut().find(|c| c.id == id) {
+                        if card.missing_files != missing || card.file_icon_paths != icons {
+                            card.missing_files = missing;
+                            card.file_icon_paths = icons;
+                            changed = true;
+                        }
+                    }
+                }
+                changed
             }
             WorkerResponse::HardwareSynced {
                 brightness,
@@ -1519,7 +1573,6 @@ impl HostState {
 
     /// Builds the immutable render model for the frozen view layer.
     pub fn render_model(&self, caret_anchor_dip: (f32, f32)) -> UiRenderModel<'_> {
-        crate::views::widgets::set_missing_file_ids(&self.missing_file_ids);
         let settings: &AppSettings = &self.settings_mgr.settings;
         let lan = if self.lan.running || !self.lan.url.is_empty() || self.lan.qr.is_some() {
             Some(LanView {
@@ -1718,6 +1771,8 @@ pub fn card_view_item(item: &domain::models::ClipboardItem) -> CardViewItem {
         sensitive,
         sha256: item.sha256.clone(),
         ocr_status: item.ocr_status,
+        missing_files: Vec::new(),
+        file_icon_paths: Vec::new(),
     }
 }
 

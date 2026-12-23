@@ -31,8 +31,8 @@ use windows::Win32::Graphics::Direct2D::{ID2D1HwndRenderTarget, ID2D1RenderTarge
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetFocus, VK_BACK, VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE,
-    VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_V,
+    GetKeyState, ReleaseCapture, SetFocus, VK_A, VK_BACK, VK_C, VK_CONTROL, VK_DELETE, VK_END,
+    VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_V, VK_X,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
@@ -47,7 +47,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::contracts::{RectF, TextBufferView};
 use crate::gfx::{Canvas, GfxContext, ThumbCache};
 use crate::host::types::TemplateDialogResult;
-use crate::views::template_paint::paint_template_dialog;
+use crate::views::template_paint::paint_input_dialog;
 use crate::views::text_input::position_ime_window;
 
 static DIALOG_CLASS: Once = Once::new();
@@ -89,11 +89,19 @@ pub fn next_focus_index(current: usize, prompt_count: usize, backwards: bool) ->
     }
 }
 
-/// Single-line editable text buffer (character-indexed cursor).
+/// Optional customization for [`show_input_dialog`].
+#[derive(Debug, Clone, Default)]
+pub struct InputDialogOptions {
+    pub title: Option<String>,
+    pub masked_fields: Vec<bool>,
+}
+
+/// Single-line editable text buffer (character-indexed cursor and selection).
 #[derive(Debug, Clone, Default)]
 struct TextBuffer {
     text: String,
     cursor: usize,
+    selection: Option<(usize, usize)>,
 }
 
 impl TextBuffer {
@@ -101,6 +109,7 @@ impl TextBuffer {
         Self {
             text: initial.to_string(),
             cursor: initial.chars().count(),
+            selection: None,
         }
     }
 
@@ -112,22 +121,59 @@ impl TextBuffer {
             .unwrap_or(self.text.len())
     }
 
+    fn normalized_selection(&self) -> Option<(usize, usize)> {
+        let (a, b) = self.selection?;
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        (hi > lo).then_some((lo, hi))
+    }
+
+    fn delete_selection(&mut self) -> bool {
+        let Some((lo, hi)) = self.normalized_selection() else {
+            self.selection = None;
+            return false;
+        };
+        let start = self.byte_index(lo);
+        let end = self.byte_index(hi);
+        self.text.replace_range(start..end, "");
+        self.cursor = lo;
+        self.selection = None;
+        true
+    }
+
+    fn select_all(&mut self) {
+        let len = self.text.chars().count();
+        self.cursor = len;
+        self.selection = if len > 0 { Some((0, len)) } else { None };
+    }
+
+    fn selected_text(&self) -> Option<String> {
+        let (lo, hi) = self.normalized_selection()?;
+        let start = self.byte_index(lo);
+        let end = self.byte_index(hi);
+        Some(self.text[start..end].to_string())
+    }
+
     fn insert_char(&mut self, ch: char) {
         if ch.is_control() {
             return;
         }
+        self.delete_selection();
         let at = self.byte_index(self.cursor);
         self.text.insert(at, ch);
         self.cursor += 1;
     }
 
     fn insert_str(&mut self, value: &str) {
+        self.delete_selection();
         let at = self.byte_index(self.cursor);
         self.text.insert_str(at, value);
         self.cursor += value.chars().count();
     }
 
     fn backspace(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
         if self.cursor == 0 {
             return;
         }
@@ -138,6 +184,9 @@ impl TextBuffer {
     }
 
     fn delete(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
         if self.cursor >= self.text.chars().count() {
             return;
         }
@@ -147,22 +196,36 @@ impl TextBuffer {
     }
 
     fn move_left(&mut self) {
+        if let Some((lo, _)) = self.normalized_selection() {
+            self.cursor = lo;
+            self.selection = None;
+            return;
+        }
+        self.selection = None;
         if self.cursor > 0 {
             self.cursor -= 1;
         }
     }
 
     fn move_right(&mut self) {
+        if let Some((_, hi)) = self.normalized_selection() {
+            self.cursor = hi;
+            self.selection = None;
+            return;
+        }
+        self.selection = None;
         if self.cursor < self.text.chars().count() {
             self.cursor += 1;
         }
     }
 
     fn move_home(&mut self) {
+        self.selection = None;
         self.cursor = 0;
     }
 
     fn move_end(&mut self) {
+        self.selection = None;
         self.cursor = self.text.chars().count();
     }
 
@@ -170,7 +233,7 @@ impl TextBuffer {
         TextBufferView {
             text: &self.text,
             cursor: self.cursor,
-            selection: None,
+            selection: self.selection,
         }
     }
 }
@@ -180,6 +243,8 @@ struct TemplateState {
     rt: Option<ID2D1HwndRenderTarget>,
     spec: PaletteSpec,
     lang: String,
+    title_override: Option<String>,
+    masked_fields: Vec<bool>,
     prompts: Vec<TemplateInputPrompt>,
     fields: Vec<TextBuffer>,
     focused_idx: usize,
@@ -242,6 +307,16 @@ pub fn show_template_dialog(
     theme: ThemeKind,
     lang: &str,
 ) -> TemplateDialogResult {
+    show_input_dialog(prompts, theme, lang, InputDialogOptions::default())
+}
+
+/// Shows a modal input dialog with an optional custom title and masked password fields.
+pub fn show_input_dialog(
+    prompts: &[TemplateInputPrompt],
+    theme: ThemeKind,
+    lang: &str,
+    options: InputDialogOptions,
+) -> TemplateDialogResult {
     if prompts.is_empty() {
         // Nothing to ask for: behave like the reference "accepted empty" path.
         return TemplateDialogResult {
@@ -249,13 +324,14 @@ pub fn show_template_dialog(
             values: HashMap::new(),
         };
     }
-    show_dialog(prompts, theme, lang).unwrap_or_else(TemplateDialogResult::cancelled)
+    show_dialog(prompts, theme, lang, options).unwrap_or_else(TemplateDialogResult::cancelled)
 }
 
 fn show_dialog(
     prompts: &[TemplateInputPrompt],
     theme: ThemeKind,
     lang: &str,
+    options: InputDialogOptions,
 ) -> Option<TemplateDialogResult> {
     let gfx = GfxContext::new().ok()?;
     let spec = get_spec(theme.as_str());
@@ -315,6 +391,8 @@ fn show_dialog(
             rt,
             spec,
             lang: lang.to_string(),
+            title_override: options.title,
+            masked_fields: options.masked_fields,
             prompts: prompts.to_vec(),
             fields,
             focused_idx: 0,
@@ -605,10 +683,37 @@ fn handle_key_down(st: &mut TemplateState, wparam: WPARAM) -> bool {
         st.cycle_focus(shift);
         return true;
     }
+    let focused = st.focused_idx;
+    let is_masked = st.masked_fields.get(focused).copied().unwrap_or(false);
+    if ctrl && vk == VK_A.0 {
+        if let Some(field) = st.fields.get_mut(focused) {
+            field.select_all();
+        }
+        return true;
+    }
+    if ctrl && vk == VK_C.0 {
+        if !is_masked {
+            if let Some(selected) = st.fields.get(focused).and_then(TextBuffer::selected_text) {
+                let _ = win::clipboard::set_clipboard_text(&selected);
+            }
+        }
+        return false;
+    }
+    if ctrl && vk == VK_X.0 {
+        if !is_masked {
+            if let Some(field) = st.fields.get_mut(focused) {
+                if let Some(selected) = field.selected_text() {
+                    let _ = win::clipboard::set_clipboard_text(&selected);
+                    field.delete_selection();
+                }
+            }
+            return true;
+        }
+        return false;
+    }
     if ctrl && vk == VK_V.0 {
         if let Some(clip) = win::clipboard::get_clipboard_text() {
             let single = clip.replace(['\r', '\n'], " ");
-            let focused = st.focused_idx;
             if let Some(field) = st.fields.get_mut(focused) {
                 field.insert_str(&single);
             }
@@ -616,7 +721,6 @@ fn handle_key_down(st: &mut TemplateState, wparam: WPARAM) -> bool {
         return true;
     }
 
-    let focused = st.focused_idx;
     let Some(field) = st.fields.get_mut(focused) else {
         return false;
     };
@@ -662,10 +766,12 @@ unsafe fn paint_dialog(hwnd: HWND, st: &mut TemplateState) {
             let base: &ID2D1RenderTarget = target;
             let canvas = Canvas::new(&st.gfx, base, &mut thumbs);
             let views: Vec<TextBufferView<'_>> = st.fields.iter().map(TextBuffer::view).collect();
-            paint_template_dialog(
+            paint_input_dialog(
                 &canvas,
                 &st.spec,
                 &st.lang,
+                st.title_override.as_deref(),
+                &st.masked_fields,
                 &st.prompts,
                 &views,
                 st.focused_idx,

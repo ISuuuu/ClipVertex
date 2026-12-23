@@ -3,11 +3,12 @@
 
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
+pub use domain::models::SoundPreset;
 use domain::models::{sha256_hex, AppSettings};
 use windows::core::PCWSTR;
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
@@ -20,16 +21,6 @@ pub const MAX_CUSTOM_WAV_BYTES: usize = 2 * 1024 * 1024;
 /// Minimum interval between consecutive sound cues in milliseconds.
 pub const SOUND_DEBOUNCE_MS: u64 = 80;
 
-/// Built-in and custom sound presets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SoundPreset {
-    #[default]
-    Tap,
-    Drop,
-    Chime,
-    Custom,
-}
-
 /// Interaction event associated with a sound cue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SoundCueKind {
@@ -39,8 +30,12 @@ pub enum SoundCueKind {
 }
 
 static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
-static LAST_PLAYED_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_COPY_PLAYED_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_PASTE_PLAYED_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_POP_PLAYED_MS: AtomicU64 = AtomicU64::new(0);
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+type CustomWavCache = Option<(PathBuf, Vec<u8>)>;
+static CUSTOM_WAV_CACHE: OnceLock<Mutex<CustomWavCache>> = OnceLock::new();
 
 fn monotonic_now_token() -> u64 {
     let epoch = MONOTONIC_EPOCH.get_or_init(Instant::now);
@@ -55,13 +50,18 @@ pub fn should_play_debounced(last_played_ms: u64, now_ms: u64, min_interval_ms: 
     last_played_ms == 0 || now_ms.saturating_sub(last_played_ms) >= min_interval_ms
 }
 
-fn try_acquire_debounce_slot(now_ms: u64) -> bool {
+fn try_acquire_debounce_slot(kind: SoundCueKind, now_ms: u64) -> bool {
+    let slot = match kind {
+        SoundCueKind::Copy => &LAST_COPY_PLAYED_MS,
+        SoundCueKind::Paste => &LAST_PASTE_PLAYED_MS,
+        SoundCueKind::Pop => &LAST_POP_PLAYED_MS,
+    };
     loop {
-        let prev = LAST_PLAYED_MS.load(Ordering::Relaxed);
+        let prev = slot.load(Ordering::Relaxed);
         if !should_play_debounced(prev, now_ms, SOUND_DEBOUNCE_MS) {
             return false;
         }
-        if LAST_PLAYED_MS
+        if slot
             .compare_exchange_weak(prev, now_ms, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
         {
@@ -114,19 +114,83 @@ pub fn builtin_wav(preset: SoundPreset, kind: SoundCueKind) -> &'static [u8] {
     }
 }
 
+fn load_custom_wav_cached(settings: &AppSettings, storage_dir: Option<&Path>) -> Option<Vec<u8>> {
+    if settings.sound_preset != SoundPreset::Custom {
+        return None;
+    }
+    let rel = settings.custom_sound_path.trim();
+    if rel.is_empty() {
+        return None;
+    }
+    let full_path = if Path::new(rel).is_absolute() {
+        PathBuf::from(rel)
+    } else {
+        storage_dir?.join(rel)
+    };
+    let cache = CUSTOM_WAV_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((cached_path, bytes)) = guard.as_ref() {
+            if *cached_path == full_path {
+                return Some(bytes.clone());
+            }
+        }
+    }
+    let meta = fs::metadata(&full_path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_CUSTOM_WAV_BYTES as u64 {
+        return None;
+    }
+    let bytes = fs::read(&full_path).ok()?;
+    validate_wav_bytes(&bytes).ok()?;
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((full_path, bytes.clone()));
+    }
+    Some(bytes)
+}
+
 pub fn play_copy_cue(settings: &AppSettings) {
-    play_cue_with_preset(settings, true, SoundCueKind::Copy, SoundPreset::Tap, None);
+    play_copy_cue_in(settings, None);
+}
+
+pub fn play_copy_cue_in(settings: &AppSettings, storage_dir: Option<&Path>) {
+    let custom = load_custom_wav_cached(settings, storage_dir);
+    play_cue_with_preset(
+        settings,
+        settings.effective_copy_sound_enabled(),
+        SoundCueKind::Copy,
+        settings.sound_preset,
+        custom.as_deref(),
+    );
 }
 
 pub fn play_paste_cue(settings: &AppSettings) {
-    play_cue_with_preset(settings, true, SoundCueKind::Paste, SoundPreset::Tap, None);
+    play_paste_cue_in(settings, None);
+}
+
+pub fn play_paste_cue_in(settings: &AppSettings, storage_dir: Option<&Path>) {
+    let custom = load_custom_wav_cached(settings, storage_dir);
+    play_cue_with_preset(
+        settings,
+        settings.effective_paste_sound_enabled(),
+        SoundCueKind::Paste,
+        settings.sound_preset,
+        custom.as_deref(),
+    );
 }
 
 pub fn play_pop_cue(settings: &AppSettings) {
-    play_cue_with_preset(settings, true, SoundCueKind::Pop, SoundPreset::Tap, None);
+    let enabled = settings.enable_sound_effects
+        || settings.effective_copy_sound_enabled()
+        || settings.effective_paste_sound_enabled();
+    play_cue_with_preset(
+        settings,
+        enabled,
+        SoundCueKind::Pop,
+        settings.sound_preset,
+        None,
+    );
 }
 
-/// Plays a sound cue honoring global sound settings, DND mode, and 80ms debounce.
+/// Plays a sound cue honoring `enabled`, DND mode, and per-kind 80ms debounce.
 ///
 /// When `preset` is [`SoundPreset::Custom`], `custom_wav` must pass
 /// [`validate_wav_bytes`]; otherwise playback falls back to [`SoundPreset::Tap`].
@@ -137,10 +201,10 @@ pub fn play_cue_with_preset(
     preset: SoundPreset,
     custom_wav: Option<&[u8]>,
 ) {
-    if !enabled || !settings.enable_sound_effects || settings.is_manual_dnd_mode {
+    if !enabled || settings.is_manual_dnd_mode {
         return;
     }
-    if !try_acquire_debounce_slot(monotonic_now_token()) {
+    if !try_acquire_debounce_slot(kind, monotonic_now_token()) {
         return;
     }
     let respect_fullscreen = settings.enable_fullscreen_dnd;
@@ -546,5 +610,18 @@ mod tests {
         assert!(should_play_debounced(100, 180, SOUND_DEBOUNCE_MS));
         assert!(should_play_debounced(100, 260, SOUND_DEBOUNCE_MS));
         assert!(!should_play_debounced(200, 150, SOUND_DEBOUNCE_MS));
+    }
+
+    #[test]
+    fn per_kind_debounce_slots_do_not_block_each_other() {
+        LAST_COPY_PLAYED_MS.store(0, Ordering::Relaxed);
+        LAST_PASTE_PLAYED_MS.store(0, Ordering::Relaxed);
+        LAST_POP_PLAYED_MS.store(0, Ordering::Relaxed);
+
+        assert!(try_acquire_debounce_slot(SoundCueKind::Pop, 100));
+        assert!(try_acquire_debounce_slot(SoundCueKind::Copy, 105));
+        assert!(try_acquire_debounce_slot(SoundCueKind::Paste, 110));
+        assert!(!try_acquire_debounce_slot(SoundCueKind::Copy, 120));
+        assert!(try_acquire_debounce_slot(SoundCueKind::Copy, 190));
     }
 }

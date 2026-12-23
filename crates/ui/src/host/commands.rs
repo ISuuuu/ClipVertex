@@ -16,19 +16,22 @@ use domain::cvbak::FullBackupInfo;
 use domain::diagnostics::{build_diagnostic_report, format_diagnostic_report_json};
 use domain::i18n::{tr, tr_fmt1, tr_fmt2, tr_fmt3};
 use domain::macros::{contains_macro, expand_macros, extract_input_prompts, has_input_prompts};
-use domain::models::{ClipboardItem, ItemType, SensitiveHandling, ThemeKind};
+use domain::models::{
+    AppPolicyFlags, AppPolicyOrigin, AppPolicyRule, ClipboardItem, ItemType, SensitiveHandling,
+    ThemeKind,
+};
 use domain::profile_backup::{
     export_full_backup, export_package_with_options, import_package_with_secret_protector,
-    inspect_backup_custom_actions, inspect_full_backup, is_cvbak_file, merge_full_backup,
-    stage_overwrite_backup,
+    inspect_backup_custom_actions, inspect_full_backup, inspect_full_backup_custom_actions,
+    is_cvbak_file, merge_full_backup, stage_overwrite_backup,
 };
-use win::clipboard::get_clipboard_text;
+use win::clipboard::{convert_image_file_to_png_bytes, get_clipboard_text};
 use win::memory::trim_working_set;
 use win::paste::{
     copy_item_to_clipboard, copy_multiple_items_to_clipboard, copy_text_with_rich,
-    paste_item_to_target, paste_multiple_items_to_target, should_force_plain_paste,
+    paste_item_to_target, paste_multiple_items_to_target_with_policy, should_force_plain_paste,
 };
-use win::sound::{play_copy_cue, play_pop_cue};
+use win::sound::{import_custom_wav, play_copy_cue_in, play_pop_cue, SoundCueKind};
 use win::sys_ctrl::set_start_with_windows;
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
@@ -40,11 +43,11 @@ use crate::contracts::{
     ActiveOverlay, BoolSetting, CardViewItem, FocusedField, SettingPatch, SettingsTab, UiCommand,
 };
 use crate::host::context_menu::{
-    confirm_dialog, pick_folder, pick_open_file, pick_save_file, show_card_context_menu,
-    show_tag_assign_menu_for_card, show_tag_delete_menu,
+    confirm_dialog, confirm_yes_no_cancel, pick_folder, pick_open_file, pick_save_file,
+    show_card_context_menu, show_tag_assign_menu_for_card, show_tag_delete_menu,
 };
 use crate::host::state::{card_to_clipboard_item, HostState};
-use crate::host::template_dialog::show_template_dialog;
+use crate::host::template_dialog::{show_input_dialog, show_template_dialog, InputDialogOptions};
 use crate::host::types::{CardMenuChoice, LanFlowConfig, WorkerRequest};
 
 /// Marks the state as "inside a modal loop" for as long as it lives.
@@ -74,6 +77,9 @@ pub fn dispatch(host: &Rc<RefCell<HostState>>, command: UiCommand) {
         UiCommand::CardContextMenu(id) => return open_card_menu(host, id),
         UiCommand::CardEditNote(id) => return edit_card_note(host, id),
         UiCommand::CardAssignTagMenu(id) => return open_tag_menu(host, id),
+        UiCommand::CardOpenUrl(id) => return open_card_url_host(host, id),
+        UiCommand::CardRevealInExplorer(id) => return reveal_card_in_explorer_host(host, id),
+        UiCommand::CardSendEmail(id) => return send_card_email_host(host, id),
         UiCommand::CardSaveImageAsPng(id) => return save_card_image_as_png(host, id),
         UiCommand::CardCopy(id) => return copy_card(host, id, false),
         UiCommand::DeleteCustomTag(name) => return delete_custom_tag(host, &name),
@@ -84,6 +90,9 @@ pub fn dispatch(host: &Rc<RefCell<HostState>>, command: UiCommand) {
             return crate::host::settings_window::close_settings_window(host)
         }
         UiCommand::OpenUpdateOverlay => return open_update_in_settings(host),
+        UiCommand::OpenUpdateInBrowser => return open_update_in_browser_host(host),
+        UiCommand::AddAppPolicyManual => return add_app_policy_manual(host),
+        UiCommand::ImportCustomSoundWav => return import_custom_sound_wav(host),
         UiCommand::ImportBackup => return import_backup(host),
         UiCommand::ExportBackup => return export_backup(host),
         UiCommand::BrowseWallpaper => return browse_wallpaper(host),
@@ -188,7 +197,7 @@ pub(crate) fn copy_card(host: &Rc<RefCell<HostState>>, id: i64, plain: bool) {
     if ok {
         let _ = state.db.record_item_used(item.id);
         state.refresh_cards();
-        play_copy_cue(&state.settings_mgr.settings);
+        play_copy_cue_in(&state.settings_mgr.settings, Some(&state.db.storage_dir()));
         if state.settings_mgr.settings.copy_then_hide && !state.is_pinned {
             state.hide_window_immediate();
         } else {
@@ -408,7 +417,7 @@ fn copy_card_snapshot(
     if ok {
         let _ = state.db.record_item_used(item.id);
         state.refresh_cards();
-        play_copy_cue(&state.settings_mgr.settings);
+        play_copy_cue_in(&state.settings_mgr.settings, Some(&state.db.storage_dir()));
         if state.settings_mgr.settings.copy_then_hide && !state.is_pinned {
             state.hide_window_immediate();
         } else {
@@ -472,6 +481,9 @@ fn open_card_menu(host: &Rc<RefCell<HostState>>, id: i64) {
         CardMenuChoice::PastePlain => paste_card(host, id, true),
         CardMenuChoice::EditNote => edit_card_note(host, id),
         CardMenuChoice::SaveImageAsPng => save_card_image_as_png(host, id),
+        CardMenuChoice::OpenUrl => open_card_url_host(host, id),
+        CardMenuChoice::RevealInExplorer => reveal_card_in_explorer_host(host, id),
+        CardMenuChoice::SendEmail => send_card_email_host(host, id),
         other => {
             let Ok(mut guard) = host.try_borrow_mut() else {
                 return;
@@ -513,7 +525,13 @@ fn save_card_image_as_png(host: &Rc<RefCell<HostState>>, id: i64) {
     let Some(dest_path) = pick_save_file(hwnd, "PNG Image", "*.png", &default_name) else {
         return;
     };
-    let result = std::fs::copy(&src_path, &dest_path);
+    let result = match convert_image_file_to_png_bytes(&src_path) {
+        Some(png_bytes) => std::fs::write(&dest_path, png_bytes),
+        None => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "failed to encode image as PNG",
+        )),
+    };
     if let Ok(mut guard) = host.try_borrow_mut() {
         let message = match result {
             Ok(_) => tr(&lang, "ToastImageSaved").to_string(),
@@ -545,7 +563,15 @@ fn edit_card_note(host: &Rc<RefCell<HostState>>, id: i64) {
         label: tr(&lang, "NoteDialogPlaceholder").to_string(),
         default_value: card.note,
     }];
-    let result = show_template_dialog(&prompts, theme, &lang);
+    let result = show_input_dialog(
+        &prompts,
+        theme,
+        &lang,
+        InputDialogOptions {
+            title: Some(tr(&lang, "NoteDialogTitle").to_string()),
+            masked_fields: vec![false],
+        },
+    );
     if !result.confirmed {
         return;
     }
@@ -689,7 +715,15 @@ fn prompt_backup_password(theme: ThemeKind, lang: &str) -> Option<String> {
         label: tr(lang, "FullBackupPasswordPrompt").to_string(),
         default_value: String::new(),
     }];
-    let result = show_template_dialog(&prompts, theme, lang);
+    let result = show_input_dialog(
+        &prompts,
+        theme,
+        lang,
+        InputDialogOptions {
+            title: Some(tr(lang, "FullBackupPasswordTitle").to_string()),
+            masked_fields: vec![true],
+        },
+    );
     if !result.confirmed {
         return None;
     }
@@ -702,6 +736,92 @@ fn prompt_backup_password(theme: ThemeKind, lang: &str) -> Option<String> {
         return None;
     }
     Some(password.to_string())
+}
+
+fn prompt_backup_password_with_confirm(
+    theme: ThemeKind,
+    lang: &str,
+) -> Result<String, &'static str> {
+    let prompts = vec![
+        domain::macros::TemplateInputPrompt {
+            key: "password".to_string(),
+            label: tr(lang, "FullBackupPasswordPrompt").to_string(),
+            default_value: String::new(),
+        },
+        domain::macros::TemplateInputPrompt {
+            key: "confirm".to_string(),
+            label: tr(lang, "FullBackupPasswordConfirm").to_string(),
+            default_value: String::new(),
+        },
+    ];
+    let result = show_input_dialog(
+        &prompts,
+        theme,
+        lang,
+        InputDialogOptions {
+            title: Some(tr(lang, "FullBackupPasswordTitle").to_string()),
+            masked_fields: vec![true, true],
+        },
+    );
+    if !result.confirmed {
+        return Err("FullBackupPasswordAborted");
+    }
+    let pw = result
+        .values
+        .get("password")
+        .map(String::as_str)
+        .unwrap_or("");
+    let confirm = result
+        .values
+        .get("confirm")
+        .map(String::as_str)
+        .unwrap_or("");
+    if pw.trim().is_empty() {
+        return Err("FullBackupPasswordAborted");
+    }
+    if pw != confirm {
+        return Err("FullBackupPasswordMismatch");
+    }
+    Ok(pw.to_string())
+}
+
+fn confirm_backup_custom_actions(
+    hwnd: windows::Win32::Foundation::HWND,
+    title: &str,
+    lang: &str,
+    actions: &[domain::models::CustomActionItem],
+) -> bool {
+    if actions.is_empty() {
+        return false;
+    }
+    let preview_lines: Vec<String> = actions
+        .iter()
+        .take(8)
+        .map(|a| format!("• {} -> {}", a.name.trim(), a.command_or_path.trim()))
+        .collect();
+    let extra = if actions.len() > 8 {
+        if lang == "en-US" {
+            format!("\n... ({} commands total)", actions.len())
+        } else {
+            format!("\n... 等共 {} 条命令", actions.len())
+        }
+    } else {
+        String::new()
+    };
+    let actions_message = if lang == "en-US" {
+        format!(
+            "This backup contains custom quick commands (executable on this PC). Import them?\n\n{}{}",
+            preview_lines.join("\n"),
+            extra
+        )
+    } else {
+        format!(
+            "备份包含以下自定义快捷命令（可在本机执行），请确认是否导入：\n\n{}{}",
+            preview_lines.join("\n"),
+            extra
+        )
+    };
+    confirm_dialog(hwnd, title, &actions_message)
 }
 
 fn import_backup(host: &Rc<RefCell<HostState>>) {
@@ -749,8 +869,21 @@ fn import_backup(host: &Rc<RefCell<HostState>>) {
         } else {
             None
         };
-        let merge_mode = confirm_dialog(hwnd, &title, tr(&lang, "FullBackupModeAsk"));
+        let Some(merge_mode) = confirm_yes_no_cancel(hwnd, &title, tr(&lang, "FullBackupModeAsk"))
+        else {
+            return;
+        };
         if merge_mode {
+            let allow_actions = match inspect_full_backup_custom_actions(&path, password.as_deref())
+            {
+                Ok(actions) => confirm_backup_custom_actions(hwnd, &title, &lang, &actions),
+                Err(err) => {
+                    if let Ok(mut guard) = host.try_borrow_mut() {
+                        guard.set_toast(err.to_string());
+                    }
+                    return;
+                }
+            };
             let Ok(mut guard) = host.try_borrow_mut() else {
                 return;
             };
@@ -760,7 +893,7 @@ fn import_backup(host: &Rc<RefCell<HostState>>) {
                 password.as_deref(),
                 &mut state.settings_mgr,
                 state.db.as_ref(),
-                false,
+                allow_actions,
                 HostState::protect_lan_pin,
             ) {
                 Ok(res) => {
@@ -818,38 +951,7 @@ fn import_backup(host: &Rc<RefCell<HostState>>) {
             return;
         }
     };
-    let allow_actions = if actions.is_empty() {
-        false
-    } else {
-        let preview_lines: Vec<String> = actions
-            .iter()
-            .take(8)
-            .map(|a| format!("• {} -> {}", a.name.trim(), a.command_or_path.trim()))
-            .collect();
-        let extra = if actions.len() > 8 {
-            if lang == "en-US" {
-                format!("\n... ({} commands total)", actions.len())
-            } else {
-                format!("\n... 等共 {} 条命令", actions.len())
-            }
-        } else {
-            String::new()
-        };
-        let actions_message = if lang == "en-US" {
-            format!(
-                "This backup contains custom quick commands (executable on this PC). Import them?\n\n{}{}",
-                preview_lines.join("\n"),
-                extra
-            )
-        } else {
-            format!(
-                "备份包含以下自定义快捷命令（可在本机执行），请确认是否导入：\n\n{}{}",
-                preview_lines.join("\n"),
-                extra
-            )
-        };
-        confirm_dialog(hwnd, &title, &actions_message)
-    };
+    let allow_actions = confirm_backup_custom_actions(hwnd, &title, &lang, &actions);
 
     let Ok(mut guard) = host.try_borrow_mut() else {
         return;
@@ -890,7 +992,10 @@ fn export_backup(host: &Rc<RefCell<HostState>>) {
         )
     };
     let title = tr(&lang, "BtnExportBackup").to_string();
-    let export_full = confirm_dialog(hwnd, &title, tr(&lang, "FullBackupFormatAsk"));
+    let Some(export_full) = confirm_yes_no_cancel(hwnd, &title, tr(&lang, "FullBackupFormatAsk"))
+    else {
+        return;
+    };
     if export_full {
         let default_name = format!(
             "ClipVertex_full_{}.cvbak",
@@ -900,13 +1005,16 @@ fn export_backup(host: &Rc<RefCell<HostState>>) {
         else {
             return;
         };
-        let encrypt = confirm_dialog(hwnd, &title, tr(&lang, "FullBackupEncryptAsk"));
+        let Some(encrypt) = confirm_yes_no_cancel(hwnd, &title, tr(&lang, "FullBackupEncryptAsk"))
+        else {
+            return;
+        };
         let password = if encrypt {
-            match prompt_backup_password(theme, &lang) {
-                Some(pw) => Some(pw),
-                None => {
+            match prompt_backup_password_with_confirm(theme, &lang) {
+                Ok(pw) => Some(pw),
+                Err(msg_key) => {
                     if let Ok(mut guard) = host.try_borrow_mut() {
-                        let message = tr(&guard.lang, "FullBackupPasswordAborted").to_string();
+                        let message = tr(&guard.lang, msg_key).to_string();
                         guard.set_toast(message);
                     }
                     return;
@@ -1204,7 +1312,7 @@ fn simple_dispatch(state: &mut HostState, command: UiCommand) {
         UiCommand::CopyScratchpad => {
             let text = state.scratchpad.text.clone();
             if !text.is_empty() && state.clip_flow.copy_text(&text) {
-                play_copy_cue(&state.settings_mgr.settings);
+                play_copy_cue_in(&state.settings_mgr.settings, Some(&state.db.storage_dir()));
                 let message = tr(&lang, "ToastCopied").to_string();
                 state.set_toast(message);
             }
@@ -1261,15 +1369,30 @@ fn simple_dispatch(state: &mut HostState, command: UiCommand) {
             if state.external_batch_items.is_empty() {
                 return;
             }
-            let items = cards_to_items(&state.external_batch_items);
+            let ids: Vec<i64> = state.external_batch_items.iter().map(|c| c.id).collect();
+            let full_items = state
+                .db
+                .get_items_by_ids(&ids)
+                .unwrap_or_else(|_| cards_to_items(&state.external_batch_items));
+            let items: Vec<ClipboardItem> = ids
+                .iter()
+                .filter_map(|id| full_items.iter().find(|it| it.id == *id).cloned())
+                .collect();
+            if items.is_empty() {
+                return;
+            }
             let (ok, as_files) = copy_multiple_items_to_clipboard(
                 &items,
                 &state.settings_mgr.settings,
                 state.clip_flow.guard(),
             );
             if ok {
+                for item in &items {
+                    let _ = state.db.record_item_used(item.id);
+                }
+                state.refresh_cards();
                 state.clip_flow.sync_clipboard_sequence();
-                play_copy_cue(&state.settings_mgr.settings);
+                play_copy_cue_in(&state.settings_mgr.settings, Some(&state.db.storage_dir()));
                 let key = if as_files {
                     "MultiFilesCopiedToast"
                 } else {
@@ -1311,11 +1434,11 @@ fn simple_dispatch(state: &mut HostState, command: UiCommand) {
         }
         UiCommand::CardRequestOcr(id) => request_ocr(state, id),
         UiCommand::CardPinScreen(id) => pin_card(state, id),
-        UiCommand::CardOpenUrl(id) => open_card_url(state, id),
-        UiCommand::CardRevealInExplorer(id) => reveal_card_in_explorer(state, id),
-        UiCommand::CardSaveImageAsPng(_) => {}
-        UiCommand::CardSendEmail(id) => send_card_email(state, id),
-        UiCommand::CardCopy(_) => {}
+        UiCommand::CardOpenUrl(_)
+        | UiCommand::CardRevealInExplorer(_)
+        | UiCommand::CardSaveImageAsPng(_)
+        | UiCommand::CardSendEmail(_)
+        | UiCommand::CardCopy(_) => {}
         UiCommand::CardTogglePin(id) => {
             let _ = state.db.toggle_pin(id);
             state.reload_all();
@@ -1361,6 +1484,7 @@ fn simple_dispatch(state: &mut HostState, command: UiCommand) {
                 state.invalidate();
             }
         }
+        UiCommand::AddAppPolicyManual | UiCommand::ImportCustomSoundWav => {}
         UiCommand::BrowseWallpaper
         | UiCommand::BrowseStorageDir
         | UiCommand::ImportBackup
@@ -1373,27 +1497,7 @@ fn simple_dispatch(state: &mut HostState, command: UiCommand) {
         UiCommand::StartUpdateDownload => state.start_update_download(),
         UiCommand::CancelUpdateDownload => state.cancel_update_download(),
         UiCommand::InstallUpdateAndRestart => state.install_downloaded_update(),
-        UiCommand::OpenUpdateInBrowser => {
-            let fallback = format!("https://github.com/{}/releases", win::updater::GITHUB_REPO);
-            let candidate = state
-                .update
-                .release
-                .as_ref()
-                .map(|r| r.html_url.as_str())
-                .filter(|u| !u.trim().is_empty())
-                .unwrap_or(&fallback);
-            let safe_url = if win::updater::validate_update_url(
-                candidate,
-                win::updater::UpdateUrlPolicy::StrictGitHub,
-            )
-            .is_ok()
-            {
-                candidate
-            } else {
-                &fallback
-            };
-            win::sys_ctrl::open_external_http_url(safe_url);
-        }
+        UiCommand::OpenUpdateInBrowser => {}
         UiCommand::StartBackfillOcr => {
             if state.ocr_backfill_progress.is_some() {
                 state.pool.cancel_backfill();
@@ -1455,7 +1559,7 @@ pub(crate) fn toggle_external_batch(state: &mut HostState) {
     if state.external_batch_active {
         state.external_batch_active = false;
         state.external_batch_items.clear();
-        play_copy_cue(&state.settings_mgr.settings);
+        play_copy_cue_in(&state.settings_mgr.settings, Some(&state.db.storage_dir()));
         let message = tr(&lang, "ExtBatchOffToast").to_string();
         state.set_toast(message);
     } else {
@@ -1613,7 +1717,7 @@ fn request_ocr(state: &mut HostState, id: i64) {
     };
     if !card.ocr_text.trim().is_empty() {
         let _ = state.clip_flow.copy_text(&card.ocr_text);
-        play_copy_cue(&state.settings_mgr.settings);
+        play_copy_cue_in(&state.settings_mgr.settings, Some(&state.db.storage_dir()));
         let message = tr_fmt1(
             &state.lang,
             "OcrCopiedToast",
@@ -1643,34 +1747,52 @@ fn pin_card(state: &mut HostState, id: i64) {
     }
 }
 
-fn open_card_url(state: &mut HostState, id: i64) {
-    let Some((content, is_image, is_file)) = state
-        .card(id)
-        .map(|card| (card.content.clone(), card.is_image(), card.is_file()))
-    else {
+fn open_card_url_host(host: &Rc<RefCell<HostState>>, id: i64) {
+    let snapshot = {
+        let Ok(guard) = host.try_borrow() else {
+            return;
+        };
+        let Some(card) = guard.card(id) else {
+            return;
+        };
+        let meta = analyze_card_meta(&card.content, card.is_image(), card.is_file());
+        meta.extracted_url.map(|url| (url, guard.lang.clone()))
+    };
+    let Some((url, lang)) = snapshot else {
         return;
     };
-    let meta = analyze_card_meta(&content, is_image, is_file);
-    if let Some(url) = meta.extracted_url {
-        if win::sys_ctrl::open_external_http_url(&url) {
-            let message = tr(&state.lang, "ToastUrlOpened").to_string();
-            state.set_toast(message);
+    if win::sys_ctrl::open_external_http_url(&url) {
+        if let Ok(mut guard) = host.try_borrow_mut() {
+            let message = tr(&lang, "ToastUrlOpened").to_string();
+            guard.set_toast(message);
         }
     }
 }
 
-fn reveal_card_in_explorer(state: &mut HostState, id: i64) {
-    let Some((content, is_image, is_file)) = state
-        .card(id)
-        .map(|card| (card.content.clone(), card.is_image(), card.is_file()))
-    else {
-        return;
+fn reveal_card_in_explorer_host(host: &Rc<RefCell<HostState>>, id: i64) {
+    let snapshot = {
+        let Ok(guard) = host.try_borrow() else {
+            return;
+        };
+        let Some(card) = guard.card(id) else {
+            return;
+        };
+        (
+            card.content.clone(),
+            card.is_image(),
+            card.is_file(),
+            guard.lang.clone(),
+        )
     };
+    let (content, is_image, is_file, lang) = snapshot;
     let target = if is_file {
         content
             .lines()
             .map(str::trim)
-            .find(|line| !line.is_empty() && Path::new(line).exists())
+            .filter(|line| {
+                !line.is_empty() && win::sys_ctrl::validate_explorer_reveal_path(line).is_some()
+            })
+            .find(|line| Path::new(line).exists())
             .map(str::to_string)
     } else {
         analyze_card_meta(&content, is_image, is_file).extracted_local_path
@@ -1684,22 +1806,155 @@ fn reveal_card_in_explorer(state: &mut HostState, id: i64) {
     } else {
         "ToastFileNotFound"
     };
-    let message = tr(&state.lang, key).to_string();
-    state.set_toast(message);
+    if let Ok(mut guard) = host.try_borrow_mut() {
+        let message = tr(&lang, key).to_string();
+        guard.set_toast(message);
+    }
 }
 
-fn send_card_email(state: &mut HostState, id: i64) {
-    let Some((content, is_image, is_file)) = state
-        .card(id)
-        .map(|card| (card.content.clone(), card.is_image(), card.is_file()))
-    else {
+fn send_card_email_host(host: &Rc<RefCell<HostState>>, id: i64) {
+    let snapshot = {
+        let Ok(guard) = host.try_borrow() else {
+            return;
+        };
+        let Some(card) = guard.card(id) else {
+            return;
+        };
+        let meta = analyze_card_meta(&card.content, card.is_image(), card.is_file());
+        meta.extracted_email
+            .map(|email| (email, guard.lang.clone()))
+    };
+    let Some((email, lang)) = snapshot else {
         return;
     };
-    let meta = analyze_card_meta(&content, is_image, is_file);
-    if let Some(email) = meta.extracted_email {
-        if win::sys_ctrl::open_mailto(&email) {
-            let message = tr(&state.lang, "ToastEmailOpened").to_string();
-            state.set_toast(message);
+    let key = if win::sys_ctrl::open_mailto(&email) {
+        "ToastEmailOpened"
+    } else {
+        "ToastEmailOpenFailed"
+    };
+    if let Ok(mut guard) = host.try_borrow_mut() {
+        let message = tr(&lang, key).to_string();
+        guard.set_toast(message);
+    }
+}
+
+fn open_update_in_browser_host(host: &Rc<RefCell<HostState>>) {
+    let url = {
+        let Ok(guard) = host.try_borrow() else {
+            return;
+        };
+        let fallback = format!("https://github.com/{}/releases", win::updater::GITHUB_REPO);
+        let candidate = guard
+            .update
+            .release
+            .as_ref()
+            .map(|r| r.html_url.as_str())
+            .filter(|u| !u.trim().is_empty())
+            .unwrap_or(&fallback);
+        if win::updater::validate_update_url(candidate, win::updater::UpdateUrlPolicy::StrictGitHub)
+            .is_ok()
+        {
+            candidate.to_string()
+        } else {
+            fallback
+        }
+    };
+    win::sys_ctrl::open_external_http_url(&url);
+}
+
+fn add_app_policy_manual(host: &Rc<RefCell<HostState>>) {
+    let _modal = begin_modal(host);
+    let (theme, lang) = {
+        let Ok(guard) = host.try_borrow() else {
+            return;
+        };
+        (guard.settings_mgr.settings.theme_mode, guard.lang.clone())
+    };
+    let prompts = vec![domain::macros::TemplateInputPrompt {
+        key: "process".to_string(),
+        label: tr(&lang, "AppPolicyAddPrompt").to_string(),
+        default_value: String::new(),
+    }];
+    let result = show_input_dialog(
+        &prompts,
+        theme,
+        &lang,
+        InputDialogOptions {
+            title: Some(tr(&lang, "AppPolicyAddTitle").to_string()),
+            masked_fields: vec![false],
+        },
+    );
+    if !result.confirmed {
+        return;
+    }
+    let raw = result
+        .values
+        .get("process")
+        .map(String::as_str)
+        .unwrap_or("");
+    let normalized = domain::app_policy::normalize_process_name(raw);
+    let Ok(mut guard) = host.try_borrow_mut() else {
+        return;
+    };
+    if normalized.is_empty() {
+        let message = tr(&guard.lang, "ToastAppPolicyInvalid").to_string();
+        guard.set_toast(message);
+        return;
+    }
+    let rule = AppPolicyRule {
+        process_name: normalized.clone(),
+        display_name: domain::app_policy::friendly_app_name(&normalized, ""),
+        flags: AppPolicyFlags::NONE,
+        origin: AppPolicyOrigin::User,
+        updated_at: domain::models::now_iso_string(),
+    };
+    if let Err(err) = guard.db.upsert_app_policy(&rule) {
+        guard.set_toast(err.to_string());
+    } else {
+        guard.refresh_app_policies();
+        let message = tr_fmt1(&guard.lang, "ToastAppPolicyAdded", &normalized);
+        guard.set_toast(message);
+    }
+}
+
+fn import_custom_sound_wav(host: &Rc<RefCell<HostState>>) {
+    let _modal = begin_modal(host);
+    let (hwnd, lang, storage_dir) = {
+        let Ok(guard) = host.try_borrow() else {
+            return;
+        };
+        (
+            guard.settings_dialog_owner_hwnd(),
+            guard.lang.clone(),
+            guard.db.storage_dir(),
+        )
+    };
+    let Some(picked) = pick_open_file(hwnd, "WAV Audio", "*.wav") else {
+        return;
+    };
+    let res = import_custom_wav(&picked, &storage_dir.join("sounds"));
+    let Ok(mut guard) = host.try_borrow_mut() else {
+        return;
+    };
+    match res {
+        Ok(file_name) => {
+            guard.settings_mgr.settings.custom_sound_path = format!("sounds/{file_name}");
+            guard.settings_mgr.settings.sound_preset = domain::models::SoundPreset::Custom;
+            if !guard.settings_mgr.settings.effective_copy_sound_enabled()
+                && !guard.settings_mgr.settings.effective_paste_sound_enabled()
+            {
+                guard.settings_mgr.settings.copy_sound_enabled = Some(true);
+                guard.settings_mgr.settings.paste_sound_enabled = Some(true);
+                guard.settings_mgr.settings.enable_sound_effects = true;
+            }
+            guard.apply_settings_change();
+            play_copy_cue_in(&guard.settings_mgr.settings, Some(&storage_dir));
+            let message = tr(&lang, "ToastWavImported").to_string();
+            guard.set_toast(message);
+        }
+        Err(_) => {
+            let message = tr(&lang, "ToastWavImportFailed").to_string();
+            guard.set_toast(message);
         }
     }
 }
@@ -1720,25 +1975,39 @@ fn enqueue_cards(state: &mut HostState, cards: &[CardViewItem], lang: &str) {
 }
 
 fn copy_multi_borrowed(state: &mut HostState, paste: bool) {
-    let cards = state.selected_items();
-    if cards.is_empty() {
+    let ids = state.selected_ids();
+    if ids.is_empty() {
         return;
     }
-    let items = cards_to_items(&cards);
+    let Ok(full_items) = state.db.get_items_by_ids(&ids) else {
+        return;
+    };
+    let items: Vec<ClipboardItem> = ids
+        .iter()
+        .filter_map(|id| full_items.iter().find(|it| it.id == *id).cloned())
+        .collect();
+    if items.is_empty() {
+        return;
+    }
     let target = state.target_hwnd;
     if paste && !target.0.is_null() {
         let keep_open = state.is_sidebar() && state.is_pinned;
         if !keep_open {
             state.hide_window_immediate();
         }
-        let (ok, as_files) = paste_multiple_items_to_target(
+        let (ok, as_files) = paste_multiple_items_to_target_with_policy(
             &items,
             target,
             &state.settings_mgr.settings,
             state.clip_flow.guard(),
+            Some(&state.app_policies),
             || {},
         );
         if ok {
+            for item in &items {
+                let _ = state.db.record_item_used(item.id);
+            }
+            state.refresh_cards();
             state.clip_flow.sync_clipboard_sequence();
             state.clear_multi_select();
             if keep_open {
@@ -1761,11 +2030,15 @@ fn copy_multi_borrowed(state: &mut HostState, paste: bool) {
         state.clip_flow.guard(),
     );
     if ok {
+        for item in &items {
+            let _ = state.db.record_item_used(item.id);
+        }
+        state.refresh_cards();
         state.clip_flow.sync_clipboard_sequence();
         if paste {
             state.clear_multi_select();
         }
-        play_copy_cue(&state.settings_mgr.settings);
+        play_copy_cue_in(&state.settings_mgr.settings, Some(&state.db.storage_dir()));
         let lang = state.lang.clone();
         let message = if as_files {
             tr_fmt1(&lang, "MultiFilesCopiedToast", items.len())
@@ -1781,17 +2054,17 @@ fn apply_card_choice(state: &mut HostState, id: i64, choice: CardMenuChoice) {
         CardMenuChoice::Copy
         | CardMenuChoice::PastePlain
         | CardMenuChoice::EditNote
-        | CardMenuChoice::SaveImageAsPng => {}
-        CardMenuChoice::OpenUrl => open_card_url(state, id),
-        CardMenuChoice::RevealInExplorer => reveal_card_in_explorer(state, id),
-        CardMenuChoice::SendEmail => send_card_email(state, id),
+        | CardMenuChoice::SaveImageAsPng
+        | CardMenuChoice::OpenUrl
+        | CardMenuChoice::RevealInExplorer
+        | CardMenuChoice::SendEmail => {}
         CardMenuChoice::FormatJson => {
             let Some(content) = state.card(id).map(|card| card.content.clone()) else {
                 return;
             };
             if let Some(pretty) = try_format_json(&content) {
                 if state.clip_flow.copy_text(&pretty) {
-                    play_copy_cue(&state.settings_mgr.settings);
+                    play_copy_cue_in(&state.settings_mgr.settings, Some(&state.db.storage_dir()));
                     let message = tr(&state.lang, "ToastJsonFormatted").to_string();
                     state.set_toast(message);
                 }
@@ -1974,7 +2247,45 @@ fn apply_setting_patch(state: &mut HostState, patch: SettingPatch) {
             }
         }
         SettingPatch::SoundEffects(value) => {
-            state.settings_mgr.settings.enable_sound_effects = value
+            state.settings_mgr.settings.enable_sound_effects = value;
+            state.settings_mgr.settings.copy_sound_enabled = Some(value);
+            state.settings_mgr.settings.paste_sound_enabled = Some(value);
+        }
+        SettingPatch::CopySoundEnabled(value) => {
+            state.settings_mgr.settings.copy_sound_enabled = Some(value);
+            state.settings_mgr.settings.enable_sound_effects =
+                value || state.settings_mgr.settings.effective_paste_sound_enabled();
+        }
+        SettingPatch::PasteSoundEnabled(value) => {
+            state.settings_mgr.settings.paste_sound_enabled = Some(value);
+            state.settings_mgr.settings.enable_sound_effects =
+                value || state.settings_mgr.settings.effective_copy_sound_enabled();
+        }
+        SettingPatch::SoundPreset(preset) => {
+            state.settings_mgr.settings.sound_preset = preset;
+            let custom = if preset == domain::models::SoundPreset::Custom
+                && !state
+                    .settings_mgr
+                    .settings
+                    .custom_sound_path
+                    .trim()
+                    .is_empty()
+            {
+                let p = state
+                    .db
+                    .storage_dir()
+                    .join(state.settings_mgr.settings.custom_sound_path.trim());
+                std::fs::read(p).ok()
+            } else {
+                None
+            };
+            win::sound::play_cue_with_preset(
+                &state.settings_mgr.settings,
+                true,
+                SoundCueKind::Copy,
+                preset,
+                custom.as_deref(),
+            );
         }
         SettingPatch::FullscreenDnd(value) => {
             state.settings_mgr.settings.enable_fullscreen_dnd = value;
@@ -2030,7 +2341,7 @@ fn apply_setting_patch(state: &mut HostState, patch: SettingPatch) {
         SettingPatch::MaxStorageMb(mb) => {
             let prev = state.settings_mgr.settings.max_storage_mb;
             let normalized = match mb {
-                0 | 512 | 1024 | 2048 | 4096 => mb,
+                0 | 512 | 1024 | 2048 | 4096 | 8192 => mb,
                 other => other.min(1_048_576),
             };
             state.settings_mgr.settings.max_storage_mb = normalized;
@@ -2055,7 +2366,7 @@ fn apply_setting_patch(state: &mut HostState, patch: SettingPatch) {
         }
         SettingPatch::MaxImageMb(mb) => {
             let normalized = match mb {
-                0 | 4 | 8 | 16 => mb,
+                0 | 4 | 8 | 16 | 32 => mb,
                 other => other.min(1024),
             };
             state.settings_mgr.settings.max_image_mb = normalized;
@@ -2152,7 +2463,7 @@ fn copy_diagnostics(state: &mut HostState) {
     // Must go through clip_flow.copy_text so self-write suppression prevents
     // the diagnostic report from being re-captured into clipboard history.
     if state.clip_flow.copy_text(&json) {
-        play_copy_cue(&state.settings_mgr.settings);
+        play_copy_cue_in(&state.settings_mgr.settings, Some(&state.db.storage_dir()));
         let message = tr(&state.lang, "ToastDiagnosticsCopied").to_string();
         state.set_toast(message);
     }
