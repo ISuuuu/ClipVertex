@@ -371,6 +371,10 @@ fn default_history_retention_days() -> i32 {
     180
 }
 
+fn default_max_text_mb() -> u32 {
+    8
+}
+
 fn default_true() -> bool {
     true
 }
@@ -443,6 +447,12 @@ pub struct AppSettings {
     pub takeover_win_v: bool,
     #[serde(default = "default_history_retention_days")]
     pub history_retention_days: i32,
+    #[serde(default)]
+    pub max_storage_mb: u32,
+    #[serde(default = "default_max_text_mb")]
+    pub max_text_mb: u32,
+    #[serde(default)]
+    pub max_image_mb: u32,
     #[serde(default = "default_true")]
     pub auto_check_update: bool,
     #[serde(default)]
@@ -497,6 +507,9 @@ impl Default for AppSettings {
             hide_tray_and_taskbar: false,
             takeover_win_v: false,
             history_retention_days: default_history_retention_days(),
+            max_storage_mb: 0,
+            max_text_mb: default_max_text_mb(),
+            max_image_mb: 0,
             auto_check_update: true,
             last_update_check_ts: 0,
             custom_actions: vec![
@@ -975,5 +988,26 @@ mod tests {
         );
         assert!(legacy.masks_sensitive());
         assert!(legacy.skips_sensitive());
+    }
+
+    #[test]
+    fn storage_and_capture_size_settings_defaults_and_legacy_json() {
+        let def = AppSettings::default();
+        assert_eq!(def.max_storage_mb, 0);
+        assert_eq!(def.max_text_mb, 8);
+        assert_eq!(def.max_image_mb, 0);
+
+        let legacy: AppSettings =
+            serde_json::from_str(r#"{"ThemeMode": "Dark"}"#).expect("deserialize legacy");
+        assert_eq!(legacy.max_storage_mb, 0);
+        assert_eq!(legacy.max_text_mb, 8);
+        assert_eq!(legacy.max_image_mb, 0);
+
+        let custom: AppSettings =
+            serde_json::from_str(r#"{"MaxStorageMb": 512, "MaxTextMb": 16, "MaxImageMb": 10}"#)
+                .expect("deserialize custom");
+        assert_eq!(custom.max_storage_mb, 512);
+        assert_eq!(custom.max_text_mb, 16);
+        assert_eq!(custom.max_image_mb, 10);
     }
 }
