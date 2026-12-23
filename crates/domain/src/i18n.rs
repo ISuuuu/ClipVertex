@@ -232,10 +232,25 @@ fn lookup_zh(key: &str) -> Option<&'static str> {
         "BtnBackfillOcrWorking" => "索引中 {0}/{1}",
         "BackfillOcrDone" => "新增 {0} 张索引",
         "BackfillOcrNone" => "均已建立索引",
-        "BtnExportBackup" => "导出配置",
-        "BtnImportBackup" => "导入配置",
+        "BtnExportBackup" => "导出备份",
+        "BtnImportBackup" => "导入备份",
         "BackupExportDone" => "已导出 {0} 分组 · {1} 短语",
         "BackupImportDone" => "已导入 {0} 分组 · {1} 短语",
+        "FullBackupFormatAsk" => "导出包含完整历史与图片的全量加密备份（.cvbak）？\n\n选择“是”导出 .cvbak 全量包，选择“否”导出轻量 .json 配置备份。",
+        "FullBackupEncryptAsk" => "是否为该全量备份设置密码加密（AES-256-GCM）？\n\n选择“是”输入密码加密，选择“否”导出未加密 .cvbak 文件。",
+        "FullBackupPasswordPrompt" => "备份密码（留空取消）",
+        "FullBackupPasswordAborted" => "已取消：未提供备份密码",
+        "FullBackupExportDone" => "已导出全量备份：{0} 条 · {1}",
+        "FullBackupEncPassword" => "密码加密 (AES-256-GCM)",
+        "FullBackupEncNone" => "未加密",
+        "FullBackupPreviewMeta" => "全量备份（.cvbak · 格式 v{0}）\n应用版本：v{1}\n加密方式：{2}",
+        "FullBackupPreviewCounts" => "条目总数：{0} 条（文本 {1} · 图片 {2}）",
+        "FullBackupPreviewResources" => "文件：{0} 个 · 资源体积：{1}\n导出时间：{2}",
+        "FullBackupPreviewContinue" => "是否继续导入？",
+        "FullBackupModeAsk" => "选择恢复方式：\n\n选择“是”：合并到现有历史（保留本地数据，跳过可执行自定义命令）。\n选择“否”：暂存全量覆盖并在下次启动生效。",
+        "FullBackupOverwriteConfirm" => "确认暂存全量覆盖恢复？\n\n下次启动时将用备份替换当前历史与图片（原数据库会备份为 clipboard.db.bak）。",
+        "FullBackupImportMergeDone" => "已合并 {0} 条 · {1} 分组 · {2} 张图片",
+        "FullBackupStagedRestart" => "已暂存全量覆盖备份，重启 ClipVertex 后生效",
         "ToastThemeToggledDark" => "已切换深色外观",
         "ToastThemeToggledLight" => "已切换浅色外观",
         "StartWithWindows" => "开机自启",
@@ -563,6 +578,21 @@ fn lookup_en(key: &str) -> Option<&'static str> {
         "BtnImportBackup" => "Import",
         "BackupExportDone" => "Exported {0} groups · {1} items",
         "BackupImportDone" => "Imported {0} groups · {1} items",
+        "FullBackupFormatAsk" => "Export a full backup (.cvbak) including complete history and images?\n\nChoose Yes for a full .cvbak archive, or No for a lightweight .json config backup.",
+        "FullBackupEncryptAsk" => "Encrypt this full backup with a password (AES-256-GCM)?\n\nChoose Yes to set a password, or No to export an unencrypted .cvbak archive.",
+        "FullBackupPasswordPrompt" => "Backup password (empty to cancel)",
+        "FullBackupPasswordAborted" => "Cancelled: backup password is required",
+        "FullBackupExportDone" => "Exported full backup: {0} items · {1}",
+        "FullBackupEncPassword" => "Encrypted (AES-256-GCM)",
+        "FullBackupEncNone" => "Unencrypted",
+        "FullBackupPreviewMeta" => "Full backup (.cvbak · format v{0})\nApp version: v{1}\nEncryption: {2}",
+        "FullBackupPreviewCounts" => "Items: {0} (text {1} · images {2})",
+        "FullBackupPreviewResources" => "Files: {0} · Resources: {1}\nExported: {2}",
+        "FullBackupPreviewContinue" => "Continue importing?",
+        "FullBackupModeAsk" => "Choose restore mode:\n\nYes: Merge into existing history (keeps local data; custom commands skipped for safety).\nNo: Stage a full overwrite to apply on next restart.",
+        "FullBackupOverwriteConfirm" => "Stage a full overwrite restore?\n\nOn next restart, current history and images will be replaced by this backup (existing DB saved as clipboard.db.bak).",
+        "FullBackupImportMergeDone" => "Merged {0} items · {1} groups · {2} images",
+        "FullBackupStagedRestart" => "Full overwrite backup staged. Restart ClipVertex to apply",
         "ToastThemeToggledDark" => "Windows dark mode",
         "ToastThemeToggledLight" => "Windows light mode",
         "StartWithWindows" => "Launch at startup",
@@ -830,6 +860,33 @@ mod tests {
             "ChkCopyThenHide",
             "ChkClearFiltersOnOpen",
             "ChkScrollToTopOnOpen",
+        ];
+        for key in keys {
+            let zh = tr("zh-CN", key);
+            let en = tr("en-US", key);
+            assert!(!zh.is_empty() && zh != key, "missing zh for {key}");
+            assert!(!en.is_empty() && en != key, "missing en for {key}");
+        }
+    }
+
+    #[test]
+    fn full_backup_keys_have_non_empty_zh_and_en_translations() {
+        let keys = [
+            "FullBackupFormatAsk",
+            "FullBackupEncryptAsk",
+            "FullBackupPasswordPrompt",
+            "FullBackupPasswordAborted",
+            "FullBackupExportDone",
+            "FullBackupEncPassword",
+            "FullBackupEncNone",
+            "FullBackupPreviewMeta",
+            "FullBackupPreviewCounts",
+            "FullBackupPreviewResources",
+            "FullBackupPreviewContinue",
+            "FullBackupModeAsk",
+            "FullBackupOverwriteConfirm",
+            "FullBackupImportMergeDone",
+            "FullBackupStagedRestart",
         ];
         for key in keys {
             let zh = tr("zh-CN", key);

@@ -12,13 +12,15 @@ use std::path::Path;
 use std::rc::Rc;
 
 use domain::card_meta::{analyze_card_meta, normalize_plain_text, try_format_json};
+use domain::cvbak::FullBackupInfo;
 use domain::diagnostics::{build_diagnostic_report, format_diagnostic_report_json};
-use domain::i18n::{tr, tr_fmt1, tr_fmt2};
+use domain::i18n::{tr, tr_fmt1, tr_fmt2, tr_fmt3};
 use domain::macros::{contains_macro, expand_macros, extract_input_prompts, has_input_prompts};
 use domain::models::{ClipboardItem, ItemType, SensitiveHandling, ThemeKind};
 use domain::profile_backup::{
-    export_package_with_options, import_package_with_secret_protector,
-    inspect_backup_custom_actions,
+    export_full_backup, export_package_with_options, import_package_with_secret_protector,
+    inspect_backup_custom_actions, inspect_full_backup, is_cvbak_file, merge_full_backup,
+    stage_overwrite_backup,
 };
 use win::clipboard::get_clipboard_text;
 use win::memory::trim_working_set;
@@ -631,18 +633,172 @@ fn delete_custom_tag(host: &Rc<RefCell<HostState>>, name: &str) {
     state.invalidate();
 }
 
+fn format_byte_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.2} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_full_backup_preview(lang: &str, info: &FullBackupInfo) -> String {
+    let manifest = &info.header.manifest;
+    let enc_key = if info.encrypted {
+        "FullBackupEncPassword"
+    } else {
+        "FullBackupEncNone"
+    };
+    let meta = tr_fmt3(
+        lang,
+        "FullBackupPreviewMeta",
+        info.header.format_version,
+        &manifest.app_version,
+        tr(lang, enc_key),
+    );
+    let counts = tr_fmt3(
+        lang,
+        "FullBackupPreviewCounts",
+        manifest.total_count,
+        manifest.text_count,
+        manifest.image_count,
+    );
+    let resources = tr_fmt3(
+        lang,
+        "FullBackupPreviewResources",
+        manifest.file_count,
+        format_byte_size(manifest.resource_bytes),
+        &manifest.exported_at,
+    );
+    format!(
+        "{meta}\n{counts}\n{resources}\n\n{}",
+        tr(lang, "FullBackupPreviewContinue")
+    )
+}
+
+fn prompt_backup_password(theme: ThemeKind, lang: &str) -> Option<String> {
+    let prompts = vec![domain::macros::TemplateInputPrompt {
+        key: "password".to_string(),
+        label: tr(lang, "FullBackupPasswordPrompt").to_string(),
+        default_value: String::new(),
+    }];
+    let result = show_template_dialog(&prompts, theme, lang);
+    if !result.confirmed {
+        return None;
+    }
+    let password = result
+        .values
+        .get("password")
+        .map(String::as_str)
+        .unwrap_or("");
+    if password.trim().is_empty() {
+        return None;
+    }
+    Some(password.to_string())
+}
+
 fn import_backup(host: &Rc<RefCell<HostState>>) {
     let _modal = begin_modal(host);
-    let (hwnd, lang) = {
+    let (hwnd, lang, theme) = {
         let Ok(guard) = host.try_borrow() else {
             return;
         };
-        (guard.settings_dialog_owner_hwnd(), guard.lang.clone())
+        (
+            guard.settings_dialog_owner_hwnd(),
+            guard.lang.clone(),
+            guard.settings_mgr.settings.theme_mode,
+        )
     };
-    let Some(path) = pick_open_file(hwnd, "ClipVertex Backup", "*.json") else {
+    let Some(path) = pick_open_file(hwnd, "ClipVertex Backup", "*.cvbak;*.json") else {
         return;
     };
     let title = tr(&lang, "BtnImportBackup").to_string();
+
+    if is_cvbak_file(&path) {
+        let info = match inspect_full_backup(&path) {
+            Ok(info) => info,
+            Err(err) => {
+                if let Ok(mut guard) = host.try_borrow_mut() {
+                    guard.set_toast(err.to_string());
+                }
+                return;
+            }
+        };
+        let preview = format_full_backup_preview(&lang, &info);
+        if !confirm_dialog(hwnd, &title, &preview) {
+            return;
+        }
+        let password = if info.encrypted {
+            match prompt_backup_password(theme, &lang) {
+                Some(pw) => Some(pw),
+                None => {
+                    if let Ok(mut guard) = host.try_borrow_mut() {
+                        let message = tr(&guard.lang, "FullBackupPasswordAborted").to_string();
+                        guard.set_toast(message);
+                    }
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let merge_mode = confirm_dialog(hwnd, &title, tr(&lang, "FullBackupModeAsk"));
+        if merge_mode {
+            let Ok(mut guard) = host.try_borrow_mut() else {
+                return;
+            };
+            let state = &mut *guard;
+            match merge_full_backup(
+                &path,
+                password.as_deref(),
+                &mut state.settings_mgr,
+                state.db.as_ref(),
+                false,
+                HostState::protect_lan_pin,
+            ) {
+                Ok(res) => {
+                    state.apply_settings_change();
+                    state.refresh_app_policies();
+                    state.reload_all();
+                    state.thumbs.clear();
+                    let message = tr_fmt3(
+                        &state.lang,
+                        "FullBackupImportMergeDone",
+                        res.items_added,
+                        res.tags_added,
+                        res.images_restored,
+                    );
+                    state.set_toast(message);
+                }
+                Err(err) => state.set_toast(err.to_string()),
+            }
+        } else {
+            if !confirm_dialog(hwnd, &title, tr(&lang, "FullBackupOverwriteConfirm")) {
+                return;
+            }
+            let Ok(mut guard) = host.try_borrow_mut() else {
+                return;
+            };
+            let state = &mut *guard;
+            let storage_dir = state.db.storage_dir();
+            match stage_overwrite_backup(&path, password.as_deref(), &storage_dir) {
+                Ok(_) => {
+                    let message = tr(&state.lang, "FullBackupStagedRestart").to_string();
+                    state.set_toast(message);
+                }
+                Err(err) => state.set_toast(err.to_string()),
+            }
+        }
+        return;
+    }
+
     let message = if lang == "en-US" {
         "Merge tags, pinned/tagged items and settings from this backup?"
     } else {
@@ -723,12 +879,66 @@ fn import_backup(host: &Rc<RefCell<HostState>>) {
 
 fn export_backup(host: &Rc<RefCell<HostState>>) {
     let _modal = begin_modal(host);
-    let (hwnd, lang) = {
+    let (hwnd, lang, theme) = {
         let Ok(guard) = host.try_borrow() else {
             return;
         };
-        (guard.settings_dialog_owner_hwnd(), guard.lang.clone())
+        (
+            guard.settings_dialog_owner_hwnd(),
+            guard.lang.clone(),
+            guard.settings_mgr.settings.theme_mode,
+        )
     };
+    let title = tr(&lang, "BtnExportBackup").to_string();
+    let export_full = confirm_dialog(hwnd, &title, tr(&lang, "FullBackupFormatAsk"));
+    if export_full {
+        let default_name = format!(
+            "ClipVertex_full_{}.cvbak",
+            chrono::Local::now().format("%Y%m%d")
+        );
+        let Some(path) = pick_save_file(hwnd, "ClipVertex Full Backup", "*.cvbak", &default_name)
+        else {
+            return;
+        };
+        let encrypt = confirm_dialog(hwnd, &title, tr(&lang, "FullBackupEncryptAsk"));
+        let password = if encrypt {
+            match prompt_backup_password(theme, &lang) {
+                Some(pw) => Some(pw),
+                None => {
+                    if let Ok(mut guard) = host.try_borrow_mut() {
+                        let message = tr(&guard.lang, "FullBackupPasswordAborted").to_string();
+                        guard.set_toast(message);
+                    }
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let Ok(mut guard) = host.try_borrow_mut() else {
+            return;
+        };
+        let state = &mut *guard;
+        match export_full_backup(
+            &path,
+            &state.settings_mgr,
+            state.db.as_ref(),
+            password.as_deref(),
+        ) {
+            Ok(summary) => {
+                let message = tr_fmt2(
+                    &state.lang,
+                    "FullBackupExportDone",
+                    summary.manifest.total_count,
+                    format_byte_size(summary.output_bytes),
+                );
+                state.set_toast(message);
+            }
+            Err(err) => state.set_toast(err.to_string()),
+        }
+        return;
+    }
+
     let default_name = format!(
         "ClipVertex_backup_{}.json",
         chrono::Local::now().format("%Y%m%d")
@@ -736,7 +946,6 @@ fn export_backup(host: &Rc<RefCell<HostState>>) {
     let Some(path) = pick_save_file(hwnd, "ClipVertex Backup", "*.json", &default_name) else {
         return;
     };
-    let title = tr(&lang, "BtnExportBackup").to_string();
     let message = if lang == "en-US" {
         "Mask sensitive items (API keys, passwords, IDs) in the exported backup?"
     } else {
@@ -2065,5 +2274,62 @@ fn toggle_bool_setting(state: &mut HostState, setting: BoolSetting) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use domain::cvbak::{CvbakHeader, FullBackupManifest};
+
+    #[test]
+    fn format_byte_size_scales_units() {
+        assert_eq!(format_byte_size(0), "0 B");
+        assert_eq!(format_byte_size(512), "512 B");
+        assert_eq!(format_byte_size(1536), "1.5 KB");
+        assert_eq!(format_byte_size(2 * 1024 * 1024), "2.00 MB");
+        assert_eq!(format_byte_size(3 * 1024 * 1024 * 1024), "3.00 GB");
+    }
+
+    #[test]
+    fn format_full_backup_preview_includes_metadata_in_zh_and_en() {
+        let info = FullBackupInfo {
+            encrypted: true,
+            header: CvbakHeader {
+                format_version: 2,
+                encryption: "password".to_string(),
+                salt: String::new(),
+                nonce: String::new(),
+                pbkdf2_rounds: 210_000,
+                manifest: FullBackupManifest {
+                    format_version: 2,
+                    app_version: "4.2.0".to_string(),
+                    exported_at: "2026-12-23T03:00:00Z".to_string(),
+                    encryption: "password".to_string(),
+                    total_count: 120,
+                    text_count: 90,
+                    image_count: 25,
+                    file_count: 5,
+                    resource_bytes: 2 * 1024 * 1024,
+                },
+            },
+        };
+        let zh = format_full_backup_preview("zh-CN", &info);
+        assert!(zh.contains("v2"));
+        assert!(zh.contains("v4.2.0"));
+        assert!(zh.contains("AES-256-GCM"));
+        assert!(zh.contains("120"));
+        assert!(zh.contains("90"));
+        assert!(zh.contains("25"));
+        assert!(zh.contains("5"));
+        assert!(zh.contains("2.00 MB"));
+
+        let mut plain_info = info;
+        plain_info.encrypted = false;
+        plain_info.header.encryption = "none".to_string();
+        let en = format_full_backup_preview("en-US", &plain_info);
+        assert!(en.contains("Unencrypted"));
+        assert!(en.contains("Items: 120"));
+        assert!(en.contains("2.00 MB"));
     }
 }
