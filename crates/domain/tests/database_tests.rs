@@ -1028,3 +1028,134 @@ fn use_count_updated_at_migration_and_sort_modes() {
         vec!["pinned-item", "newer-item", "legacy-old"]
     );
 }
+
+#[test]
+fn app_policies_crud_normalizes_and_deduplicates() {
+    use domain::models::{AppPolicyFlags, AppPolicyOrigin, AppPolicyRule};
+
+    let dir = TempDir::new("app_policies_crud");
+    let db = DatabaseService::open(&dir).expect("open db");
+
+    assert!(db.list_app_policies().expect("initial list").is_empty());
+
+    // Empty or whitespace-only process names are ignored.
+    db.upsert_app_policy(&AppPolicyRule {
+        process_name: "   ".to_string(),
+        display_name: "Empty".to_string(),
+        flags: AppPolicyFlags::BLOCK_CAPTURE,
+        origin: AppPolicyOrigin::User,
+        updated_at: String::new(),
+    })
+    .expect("ignore empty");
+    assert!(db.list_app_policies().expect("still empty").is_empty());
+
+    db.upsert_app_policy(&AppPolicyRule {
+        process_name: r"C:\Program Files\KeePassXC\KeePassXC.exe".to_string(),
+        display_name: "KeePassXC".to_string(),
+        flags: AppPolicyFlags::BLOCK_CAPTURE | AppPolicyFlags::BLOCK_WAKE,
+        origin: AppPolicyOrigin::System,
+        updated_at: String::new(),
+    })
+    .expect("insert keepassxc");
+
+    db.upsert_app_policy(&AppPolicyRule {
+        process_name: "Code.EXE".to_string(),
+        display_name: "VS Code".to_string(),
+        flags: AppPolicyFlags::COPY_PLAIN | AppPolicyFlags::PASTE_PLAIN,
+        origin: AppPolicyOrigin::User,
+        updated_at: String::new(),
+    })
+    .expect("insert code");
+
+    let list = db.list_app_policies().expect("list after insert");
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0].process_name, "code");
+    assert_eq!(list[0].display_name, "VS Code");
+    assert_eq!(
+        list[0].flags,
+        AppPolicyFlags::COPY_PLAIN | AppPolicyFlags::PASTE_PLAIN
+    );
+    assert_eq!(list[0].origin, AppPolicyOrigin::User);
+    assert!(!list[0].updated_at.is_empty());
+
+    assert_eq!(list[1].process_name, "keepassxc");
+    assert_eq!(list[1].display_name, "KeePassXC");
+    assert_eq!(
+        list[1].flags,
+        AppPolicyFlags::BLOCK_CAPTURE | AppPolicyFlags::BLOCK_WAKE
+    );
+    assert_eq!(list[1].origin, AppPolicyOrigin::System);
+    assert!(!list[1].updated_at.is_empty());
+
+    // Overwrite via an equivalent unnormalized process name.
+    db.upsert_app_policy(&AppPolicyRule {
+        process_name: "  code  ".to_string(),
+        display_name: "Visual Studio Code".to_string(),
+        flags: AppPolicyFlags::SKIP_SENSITIVE,
+        origin: AppPolicyOrigin::User,
+        updated_at: String::new(),
+    })
+    .expect("upsert code");
+
+    let updated = db.list_app_policies().expect("list after upsert");
+    assert_eq!(updated.len(), 2);
+    assert_eq!(updated[0].process_name, "code");
+    assert_eq!(updated[0].display_name, "Visual Studio Code");
+    assert_eq!(updated[0].flags, AppPolicyFlags::SKIP_SENSITIVE);
+    assert!(!updated[0].updated_at.is_empty());
+
+    // Delete using normalized-equivalent input and ignore empty deletes.
+    db.delete_app_policy("").expect("delete empty");
+    db.delete_app_policy(r"C:\Apps\CODE.EXE")
+        .expect("delete code");
+    let after_delete = db.list_app_policies().expect("list after delete");
+    assert_eq!(after_delete.len(), 1);
+    assert_eq!(after_delete[0].process_name, "keepassxc");
+}
+
+#[test]
+fn list_known_source_apps_deduplicates_and_skips_empty_processes() {
+    let dir = TempDir::new("known_source_apps");
+    let db = DatabaseService::open(&dir).expect("open db");
+    db.clear_all().expect("clear seed cards");
+
+    let mut empty_proc = text_item("no proc", "no proc");
+    empty_proc.source_app = "Unknown".to_string();
+    empty_proc.source_process = "   ".to_string();
+    db.insert_item(&mut empty_proc).expect("insert empty");
+
+    let mut code_old = text_item("code old", "code old");
+    code_old.source_app = "VS Code".to_string();
+    code_old.source_process = r"C:\Apps\Code.exe".to_string();
+    code_old.created_at = "2026-01-01T10:00:00+08:00".to_string();
+    db.insert_item(&mut code_old).expect("insert code old");
+
+    let mut code_new_no_label = text_item("code new", "code new");
+    code_new_no_label.source_app = String::new();
+    code_new_no_label.source_process = "code.EXE".to_string();
+    code_new_no_label.created_at = "2026-01-02T10:00:00+08:00".to_string();
+    db.insert_item(&mut code_new_no_label)
+        .expect("insert code new");
+
+    let mut notepad = text_item("note", "note");
+    notepad.source_app = "Notepad".to_string();
+    notepad.source_process = "notepad.exe".to_string();
+    notepad.created_at = "2026-01-03T10:00:00+08:00".to_string();
+    db.insert_item(&mut notepad).expect("insert notepad");
+
+    let mut raw_only = text_item("raw", "raw");
+    raw_only.source_app = "  ".to_string();
+    raw_only.source_process = "WeChat.exe".to_string();
+    raw_only.created_at = "2026-01-04T10:00:00+08:00".to_string();
+    db.insert_item(&mut raw_only).expect("insert wechat");
+
+    let apps = db.list_known_source_apps().expect("list known apps");
+    assert_eq!(
+        apps,
+        vec![
+            ("code".to_string(), "VS Code".to_string()),
+            ("notepad".to_string(), "Notepad".to_string()),
+            ("wechat".to_string(), String::new()),
+        ]
+    );
+}

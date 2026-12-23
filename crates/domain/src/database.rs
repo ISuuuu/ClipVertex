@@ -14,7 +14,7 @@
 //! * orphan image GC is split out (`collect_orphan_image_paths`) so card
 //!   deletion never scans the disk while holding the DB lock.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -26,10 +26,11 @@ use regex::{Regex, RegexBuilder};
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
 use uuid::Uuid;
 
+use crate::app_policy::normalize_process_name;
 use crate::error::CoreResult;
 use crate::models::{
-    now_iso_string, parse_iso_datetime, CategoryFilter, ClipboardItem, CustomTagItem, DbStats,
-    ItemType, OcrStatus, SortMode,
+    now_iso_string, parse_iso_datetime, AppPolicyFlags, AppPolicyOrigin, AppPolicyRule,
+    CategoryFilter, ClipboardItem, CustomTagItem, DbStats, ItemType, OcrStatus, SortMode,
 };
 
 const ITEM_COLUMNS: &str =
@@ -973,6 +974,99 @@ impl DatabaseService {
         tx.commit()?;
         Ok(restored)
     }
+
+    pub fn list_app_policies(&self) -> CoreResult<Vec<AppPolicyRule>> {
+        let guard = self.lock();
+        let mut stmt = guard.conn.prepare(
+            "SELECT ProcessName, DisplayName, Flags, Origin, UpdatedAt \
+             FROM AppPolicies ORDER BY ProcessName ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let flags_raw = r.get::<_, i64>(2)?;
+            let flags =
+                AppPolicyFlags::from_bits_truncate(flags_raw.clamp(0, i64::from(u8::MAX)) as u8);
+            let origin_raw = r.get::<_, Option<String>>(3)?.unwrap_or_default();
+            Ok(AppPolicyRule {
+                process_name: r.get(0)?,
+                display_name: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                flags,
+                origin: AppPolicyOrigin::from_str_lossy(&origin_raw),
+                updated_at: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_app_policy(&self, rule: &AppPolicyRule) -> CoreResult<()> {
+        let process_name = normalize_process_name(&rule.process_name);
+        if process_name.is_empty() {
+            return Ok(());
+        }
+        let display_name = rule.display_name.trim();
+        let flags = i64::from(AppPolicyFlags::from_bits_truncate(rule.flags.bits()).bits());
+        let origin = rule.origin.as_str();
+        let updated_at = now_iso_string();
+        let guard = self.lock();
+        guard.conn.execute(
+            "INSERT INTO AppPolicies (ProcessName, DisplayName, Flags, Origin, UpdatedAt) \
+             VALUES (?1, ?2, ?3, ?4, ?5) \
+             ON CONFLICT(ProcessName) DO UPDATE SET \
+                 DisplayName = excluded.DisplayName, \
+                 Flags = excluded.Flags, \
+                 Origin = excluded.Origin, \
+                 UpdatedAt = excluded.UpdatedAt",
+            params![process_name, display_name, flags, origin, updated_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_app_policy(&self, process_name: &str) -> CoreResult<()> {
+        let normalized = normalize_process_name(process_name);
+        if normalized.is_empty() {
+            return Ok(());
+        }
+        let guard = self.lock();
+        guard.conn.execute(
+            "DELETE FROM AppPolicies WHERE ProcessName = ?1",
+            params![normalized],
+        )?;
+        Ok(())
+    }
+
+    /// Returns deduplicated `(normalized_process_name, display_name)` pairs
+    /// discovered from `ClipboardItems`, preferring the most recent non-empty
+    /// `SourceApp` for each process.
+    pub fn list_known_source_apps(&self) -> CoreResult<Vec<(String, String)>> {
+        let guard = self.lock();
+        let mut stmt = guard.conn.prepare(
+            "SELECT SourceProcess, COALESCE(SourceApp, '') \
+             FROM ClipboardItems \
+             WHERE SourceProcess IS NOT NULL AND TRIM(SourceProcess) != '' \
+             ORDER BY COALESCE(NULLIF(UpdatedAt, ''), CreatedAt) DESC, Id DESC",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut apps: BTreeMap<String, String> = BTreeMap::new();
+        for row in rows {
+            let (raw_proc, raw_app) = row?;
+            let proc_name = normalize_process_name(&raw_proc);
+            if proc_name.is_empty() {
+                continue;
+            }
+            let display_name = raw_app.trim();
+            apps.entry(proc_name)
+                .and_modify(|existing| {
+                    if existing.is_empty() && !display_name.is_empty() {
+                        *existing = display_name.to_string();
+                    }
+                })
+                .or_insert_with(|| display_name.to_string());
+        }
+        Ok(apps.into_iter().collect())
+    }
 }
 
 /// Returns `true` only for filenames matching ClipVertex's own image naming
@@ -1127,6 +1221,14 @@ fn open_inner(storage_dir: &Path) -> CoreResult<DbInner> {
          CREATE TABLE IF NOT EXISTS AppMeta (
              Key TEXT PRIMARY KEY,
              Value TEXT NOT NULL
+         );
+
+         CREATE TABLE IF NOT EXISTS AppPolicies (
+             ProcessName TEXT PRIMARY KEY,
+             DisplayName TEXT DEFAULT '',
+             Flags       INTEGER NOT NULL DEFAULT 0,
+             Origin      TEXT NOT NULL DEFAULT 'user',
+             UpdatedAt   TEXT DEFAULT ''
          );
 
          CREATE INDEX IF NOT EXISTS idx_items_created ON ClipboardItems(CreatedAt DESC);

@@ -229,6 +229,144 @@ pub enum SortMode {
     UseCountDesc,
 }
 
+/// Per-application policy bit flags stored in `AppPolicies.Flags`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+pub struct AppPolicyFlags(pub u8);
+
+impl AppPolicyFlags {
+    pub const NONE: Self = Self(0);
+    pub const BLOCK_CAPTURE: Self = Self(1 << 0);
+    pub const BLOCK_WAKE: Self = Self(1 << 1);
+    pub const COPY_PLAIN: Self = Self(1 << 2);
+    pub const PASTE_PLAIN: Self = Self(1 << 3);
+    pub const SKIP_SENSITIVE: Self = Self(1 << 4);
+
+    const ALL_BITS: u8 = Self::BLOCK_CAPTURE.0
+        | Self::BLOCK_WAKE.0
+        | Self::COPY_PLAIN.0
+        | Self::PASTE_PLAIN.0
+        | Self::SKIP_SENSITIVE.0;
+
+    pub const fn from_bits_truncate(bits: u8) -> Self {
+        Self(bits & Self::ALL_BITS)
+    }
+
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    pub fn insert(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    pub fn remove(&mut self, other: Self) {
+        self.0 &= !other.0;
+    }
+
+    pub fn set(&mut self, other: Self, value: bool) {
+        if value {
+            self.insert(other);
+        } else {
+            self.remove(other);
+        }
+    }
+
+    pub fn toggle(&mut self, other: Self) {
+        self.0 ^= other.0;
+    }
+
+    /// Returns the rules shadowed when `BLOCK_CAPTURE` is enabled.
+    pub const fn disabled_rules(self) -> Self {
+        if self.contains(Self::BLOCK_CAPTURE) {
+            Self(Self::COPY_PLAIN.0 | Self::SKIP_SENSITIVE.0)
+        } else {
+            Self::NONE
+        }
+    }
+
+    /// Returns the active flags after masking unknown bits and any rules
+    /// shadowed by `BLOCK_CAPTURE` (`COPY_PLAIN | SKIP_SENSITIVE`).
+    pub const fn effective_flags(self) -> Self {
+        let masked = if self.contains(Self::BLOCK_CAPTURE) {
+            self.0 & !(Self::COPY_PLAIN.0 | Self::SKIP_SENSITIVE.0)
+        } else {
+            self.0
+        };
+        Self::from_bits_truncate(masked)
+    }
+}
+
+impl std::ops::BitOr for AppPolicyFlags {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl std::ops::BitOrAssign for AppPolicyFlags {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+impl std::ops::BitAnd for AppPolicyFlags {
+    type Output = Self;
+
+    fn bitand(self, rhs: Self) -> Self::Output {
+        Self(self.0 & rhs.0)
+    }
+}
+
+impl std::ops::BitAndAssign for AppPolicyFlags {
+    fn bitand_assign(&mut self, rhs: Self) {
+        self.0 &= rhs.0;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AppPolicyOrigin {
+    System,
+    #[default]
+    User,
+}
+
+impl AppPolicyOrigin {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AppPolicyOrigin::System => "system",
+            AppPolicyOrigin::User => "user",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        if raw.trim().eq_ignore_ascii_case("system") {
+            AppPolicyOrigin::System
+        } else {
+            AppPolicyOrigin::User
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct AppPolicyRule {
+    pub process_name: String,
+    pub display_name: String,
+    pub flags: AppPolicyFlags,
+    pub origin: AppPolicyOrigin,
+    pub updated_at: String,
+}
+
 fn default_history_retention_days() -> i32 {
     180
 }

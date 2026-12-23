@@ -6,6 +6,7 @@
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+pub mod app_policy;
 pub mod card_meta;
 pub mod database;
 pub mod diagnostics;
