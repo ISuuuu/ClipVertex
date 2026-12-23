@@ -70,6 +70,7 @@ fn begin_modal(host: &Rc<RefCell<HostState>>) -> ModalScope<'_> {
 pub fn dispatch(host: &Rc<RefCell<HostState>>, command: UiCommand) {
     match command {
         UiCommand::CardContextMenu(id) => return open_card_menu(host, id),
+        UiCommand::CardEditNote(id) => return edit_card_note(host, id),
         UiCommand::CardAssignTagMenu(id) => return open_tag_menu(host, id),
         UiCommand::CardCopy(id) => return copy_card(host, id, false),
         UiCommand::DeleteCustomTag(name) => return delete_custom_tag(host, &name),
@@ -410,11 +411,67 @@ fn open_card_menu(host: &Rc<RefCell<HostState>>, id: i64) {
     match choice {
         CardMenuChoice::Copy => copy_card(host, id, false),
         CardMenuChoice::PastePlain => paste_card(host, id, true),
+        CardMenuChoice::EditNote => edit_card_note(host, id),
         other => {
             let Ok(mut guard) = host.try_borrow_mut() else {
                 return;
             };
             apply_card_choice(&mut guard, id, other);
+        }
+    }
+}
+
+fn edit_card_note(host: &Rc<RefCell<HostState>>, id: i64) {
+    let _modal = begin_modal(host);
+    let snapshot = {
+        let Ok(guard) = host.try_borrow() else {
+            return;
+        };
+        let state = &*guard;
+        let Some(card) = state.card(id).cloned() else {
+            return;
+        };
+        (
+            card,
+            state.settings_mgr.settings.theme_mode,
+            state.lang.clone(),
+        )
+    };
+    let (card, theme, lang) = snapshot;
+    let prompts = vec![domain::macros::TemplateInputPrompt {
+        key: "note".to_string(),
+        label: tr(&lang, "NoteDialogPlaceholder").to_string(),
+        default_value: card.note,
+    }];
+    let result = show_template_dialog(&prompts, theme, &lang);
+    if !result.confirmed {
+        return;
+    }
+    let next_note = result
+        .values
+        .get("note")
+        .map(String::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    let Ok(mut guard) = host.try_borrow_mut() else {
+        return;
+    };
+    let state = &mut *guard;
+    match state.db.update_item_note(id, &next_note) {
+        Ok(()) => {
+            state.refresh_cards();
+            let toast_key = if next_note.is_empty() {
+                "ToastNoteCleared"
+            } else {
+                "ToastNoteSaved"
+            };
+            let message = tr(&state.lang, toast_key).to_string();
+            state.set_toast(message);
+        }
+        Err(err) => {
+            state.set_toast(err.to_string());
         }
     }
 }
@@ -957,7 +1014,9 @@ fn simple_dispatch(state: &mut HostState, command: UiCommand) {
             state.reload_all();
             state.invalidate();
         }
-        UiCommand::CardAssignTagMenu(_) | UiCommand::CardContextMenu(_) => {}
+        UiCommand::CardEditNote(_)
+        | UiCommand::CardAssignTagMenu(_)
+        | UiCommand::CardContextMenu(_) => {}
         UiCommand::CardDelete(id) => {
             delete_cards_with_undo(state, &[id]);
             state.invalidate();
@@ -1341,7 +1400,7 @@ fn copy_multi_borrowed(state: &mut HostState, paste: bool) {
 
 fn apply_card_choice(state: &mut HostState, id: i64, choice: CardMenuChoice) {
     match choice {
-        CardMenuChoice::Copy | CardMenuChoice::PastePlain => {}
+        CardMenuChoice::Copy | CardMenuChoice::PastePlain | CardMenuChoice::EditNote => {}
         CardMenuChoice::OpenUrl => open_card_url(state, id),
         CardMenuChoice::FormatJson => {
             let Some(content) = state.card(id).map(|card| card.content.clone()) else {

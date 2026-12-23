@@ -303,6 +303,11 @@ fn lookup_zh(key: &str) -> Option<&'static str> {
         "BtnChangeWallpaper" => "更换",
         "BtnBack" => "返回",
         "UpdateReleaseNotesTitle" => "更新日志",
+        "MenuEditNote" => "编辑备注",
+        "NoteDialogTitle" => "编辑备注",
+        "NoteDialogPlaceholder" => "备注（留空清除）",
+        "ToastNoteSaved" => "备注已保存",
+        "ToastNoteCleared" => "备注已清除",
         _ => return None,
     })
 }
@@ -576,6 +581,11 @@ fn lookup_en(key: &str) -> Option<&'static str> {
         "BtnChangeWallpaper" => "Change",
         "BtnBack" => "Back",
         "UpdateReleaseNotesTitle" => "Release Notes",
+        "MenuEditNote" => "Edit note",
+        "NoteDialogTitle" => "Edit Note",
+        "NoteDialogPlaceholder" => "Note (leave empty to clear)",
+        "ToastNoteSaved" => "Note saved",
+        "ToastNoteCleared" => "Note cleared",
         _ => return None,
     })
 }

@@ -48,6 +48,7 @@ const CMD_CLEAR_TAG: u32 = 1010;
 const CMD_NEW_TAG: u32 = 1011;
 const CMD_DELETE: u32 = 1012;
 const CMD_TOGGLE_FAVORITE: u32 = 1013;
+const CMD_EDIT_NOTE: u32 = 1014;
 const CMD_TAG_BASE: u32 = 2000;
 
 const DELETE_TAG_CMD: u32 = 4001;
@@ -175,6 +176,7 @@ pub fn show_card_context_menu(
         tr(lang, fav_key),
         Some(card.is_favorite),
     );
+    menu.append_item(CMD_EDIT_NOTE, tr(lang, "MenuEditNote"), None);
 
     if let Some(submenu) = OwnedMenu::new() {
         populate_tag_menu(&submenu, lang, card, tags);
@@ -196,6 +198,7 @@ pub fn show_card_context_menu(
         CMD_TOGGLE_QUEUE => Some(CardMenuChoice::ToggleQueue),
         CMD_TOGGLE_PIN => Some(CardMenuChoice::TogglePin),
         CMD_TOGGLE_FAVORITE => Some(CardMenuChoice::ToggleFavorite),
+        CMD_EDIT_NOTE => Some(CardMenuChoice::EditNote),
         CMD_DELETE => Some(CardMenuChoice::Delete),
         other => decode_tag_command(other, tags),
     }
@@ -298,6 +301,7 @@ mod tests {
             char_count: 5,
             custom_tag: custom_tag.to_string(),
             ocr_text: String::new(),
+            note: String::new(),
             full_image_path: String::new(),
             full_source_icon_path: String::new(),
             is_ocr_keyword_matched: false,

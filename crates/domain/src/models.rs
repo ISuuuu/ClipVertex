@@ -590,6 +590,8 @@ pub struct ClipboardItem {
     pub use_count: i64,
     #[serde(default)]
     pub updated_at: String,
+    #[serde(default)]
+    pub note: String,
     #[serde(skip)]
     pub full_image_path: String,
     #[serde(skip)]
@@ -618,6 +620,7 @@ impl Default for ClipboardItem {
             ocr_status: OcrStatus::Pending,
             use_count: 1,
             updated_at: String::new(),
+            note: String::new(),
             full_image_path: String::new(),
             full_source_icon_path: String::new(),
             is_ocr_keyword_matched: false,

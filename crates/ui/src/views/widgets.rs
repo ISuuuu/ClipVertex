@@ -1145,12 +1145,24 @@ pub fn draw_card(
     }
 
     // Body region
-    let body = RectF::new(
-        rect.x + pad_x,
-        rect.y + 32.0,
-        rect.w - pad_x * 2.0,
-        (rect.h - 42.0).max(20.0),
-    );
+    let note_text = item.note.trim();
+    let body_h_full = (rect.h - 42.0).max(20.0);
+    let (body_h, note_rect) = if !note_text.is_empty() && body_h_full >= 38.0 {
+        let nh = 16.0;
+        let bh = (body_h_full - nh - 2.0).max(20.0);
+        (
+            bh,
+            Some(RectF::new(
+                rect.x + pad_x,
+                rect.y + 32.0 + bh + 2.0,
+                rect.w - pad_x * 2.0,
+                nh,
+            )),
+        )
+    } else {
+        (body_h_full, None)
+    };
+    let body = RectF::new(rect.x + pad_x, rect.y + 32.0, rect.w - pad_x * 2.0, body_h);
 
     if item.is_image() {
         let has_ocr = item.has_ocr_text();
@@ -1373,6 +1385,19 @@ pub fn draw_card(
             th.text_primary,
             TextAlign::Left,
             false,
+        );
+    }
+
+    if let Some(nr) = note_rect {
+        let one_line = note_text.replace(['\r', '\n'], " ");
+        c.fill_rounded(nr, 4.0, th.accent_soft);
+        c.draw_text(
+            &one_line,
+            RectF::new(nr.x + 6.0, nr.y, (nr.w - 12.0).max(16.0), nr.h),
+            FontRole::Ui10,
+            th.accent,
+            TextAlign::Left,
+            true,
         );
     }
 }
@@ -1821,6 +1846,7 @@ mod tests {
             char_count: 39,
             custom_tag: "非常长的自定义标签名称测试".to_string(),
             ocr_text: String::new(),
+            note: String::new(),
             full_image_path: String::new(),
             full_source_icon_path: icon_path.to_string_lossy().into_owned(),
             is_ocr_keyword_matched: true,

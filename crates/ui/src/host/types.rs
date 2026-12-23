@@ -301,6 +301,7 @@ pub enum CardMenuChoice {
     ToggleQueue,
     TogglePin,
     ToggleFavorite,
+    EditNote,
     AssignTag(String),
     ClearTag,
     CreateNewTag,
