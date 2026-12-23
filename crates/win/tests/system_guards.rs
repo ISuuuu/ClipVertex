@@ -11,7 +11,8 @@ use win::com::{run_in_mta, Apartment, ComGuard, HGlobalGuard, OleGuard};
 use win::hotkey::{register_hotkey_gesture, try_parse_hotkey_gesture, HotkeyError};
 use win::sys_ctrl::{
     classify_custom_action, execute_custom_action, is_allowed_http_url, is_unc_path, is_uri_like,
-    split_command_args, CustomActionRoute, SystemUri,
+    open_mailto, reveal_in_explorer, split_command_args, validate_explorer_reveal_path,
+    validate_mailto_address, CustomActionRoute, SystemUri,
 };
 use win::window_fx::get_target_monitor_bounds;
 use windows::core::PCWSTR;
@@ -280,6 +281,114 @@ fn invalid_hotkey_modifier_tokens_are_rejected() {
 
     let err = register_hotkey_gesture(HWND::default(), 1, "Ctrl+UnknownMod+S").unwrap_err();
     assert!(matches!(err, HotkeyError::InvalidGesture(_)));
+}
+
+#[test]
+fn validate_explorer_reveal_path_accepts_local_and_rejects_unsafe_inputs() {
+    assert_eq!(
+        validate_explorer_reveal_path(r"C:\Windows\notepad.exe"),
+        Some(r"C:\Windows\notepad.exe".to_string())
+    );
+    assert_eq!(
+        validate_explorer_reveal_path(r#"  "C:\Program Files\App\app.exe"  "#),
+        Some(r"C:\Program Files\App\app.exe".to_string())
+    );
+    assert_eq!(
+        validate_explorer_reveal_path("'D:/Work/project/file.txt'"),
+        Some(r"D:\Work\project\file.txt".to_string())
+    );
+    assert_eq!(
+        validate_explorer_reveal_path("c:/temp/a..b.txt"),
+        Some(r"c:\temp\a..b.txt".to_string())
+    );
+
+    for rejected in [
+        "",
+        "   ",
+        r#""""#,
+        "''",
+        r"\\server\share\file.txt",
+        r#""\\server\share\file.txt""#,
+        "//server/share/file.txt",
+        r"\\?\C:\Windows\notepad.exe",
+        r#"C:\Windows\note"pad.exe"#,
+        r#""C:\Windows\notepad.exe"#,
+        "C:\\Windows\\notepad.exe\n",
+        "C:\\Windows\\notepad.exe\r\n",
+        "C:\\Windows\\notepad.exe\0",
+        "C:\\Windows\\\x07notepad.exe",
+        r"C:\Windows\..\System32\cmd.exe",
+        "C:/Windows/../System32/cmd.exe",
+        r"C:\Windows\..",
+        r"relative\file.txt",
+        r".\file.txt",
+        r"..\file.txt",
+        r"\Windows\notepad.exe",
+        "https://example.com/file.txt",
+        "file:///C:/Windows/notepad.exe",
+    ] {
+        assert_eq!(
+            validate_explorer_reveal_path(rejected),
+            None,
+            "{rejected:?} must be rejected"
+        );
+        assert!(
+            !reveal_in_explorer(rejected),
+            "{rejected:?} must not be revealed"
+        );
+    }
+
+    assert!(!reveal_in_explorer(
+        r"C:\__clipvertex_nonexistent_path_for_test__\missing.txt"
+    ));
+}
+
+#[test]
+fn validate_mailto_address_rejects_injection_whitespace_and_invalid_addresses() {
+    assert_eq!(
+        validate_mailto_address("user@example.com"),
+        Some("user@example.com".to_string())
+    );
+    assert_eq!(
+        validate_mailto_address("  user.name+tag@sub.example.com  "),
+        Some("user.name+tag@sub.example.com".to_string())
+    );
+
+    let too_long = format!("{}@example.com", "a".repeat(243));
+    assert!(too_long.len() > 254);
+
+    for rejected in [
+        "",
+        "   ",
+        "not-an-email",
+        "a@b",
+        "a@b.c",
+        "user@example.com?subject=injected",
+        "user?a=1@example.com",
+        "user&cc=evil@example.com",
+        "user@example.com&body=hi",
+        "user#frag@example.com",
+        "user@example.com#frag",
+        "a@b.com;c@d.com",
+        "a@b.com,c@d.com",
+        "\"user\"@example.com",
+        "o'brien@example.com",
+        "user@example.com\n",
+        "user@example.com\r\n",
+        "user@example.com\nline2",
+        "\nuser@example.com",
+        "user@example.com\0",
+        "user name@example.com",
+        "user\tname@example.com",
+        too_long.as_str(),
+    ] {
+        assert_eq!(
+            validate_mailto_address(rejected),
+            None,
+            "{rejected:?} must be rejected"
+        );
+        assert!(!open_mailto(rejected), "{rejected:?} must not open mailto");
+    }
 }
 
 #[test]

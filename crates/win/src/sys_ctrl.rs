@@ -16,6 +16,7 @@ use std::net::{Ipv4Addr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::ptr;
 
+use domain::card_meta::{extract_candidate_local_path, extract_email};
 use domain::models::CustomActionItem;
 use windows::core::{w, GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
@@ -329,6 +330,91 @@ impl SystemUri {
 /// Opens one of the whitelisted Windows settings pages.
 pub fn open_system_uri(uri: SystemUri) -> bool {
     let wide: Vec<u16> = uri.as_str().encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let result = ShellExecuteW(
+            HWND::default(),
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        );
+        result.0 as isize > 32
+    }
+}
+
+/// Validates and normalizes a local Windows drive-letter path suitable for
+/// `explorer.exe /select,"<path>"`.
+///
+/// Reuses [`extract_candidate_local_path`] to strip paired outer quotes and
+/// reject empty strings, control characters/NUL, quotes, illegal filename
+/// characters, and UNC network prefixes (`\\` or `//`). Additionally
+/// normalizes `/` to `\` and rejects `..` parent-directory components.
+pub fn validate_explorer_reveal_path(raw: &str) -> Option<String> {
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let unquoted = extract_candidate_local_path(raw)?;
+    let normalized = unquoted.replace('/', "\\");
+    if normalized.split('\\').any(|segment| segment == "..") {
+        return None;
+    }
+    Some(normalized)
+}
+
+/// Reveals a validated local file or directory in Windows Explorer without
+/// invoking `cmd.exe`. Rejects UNC paths and non-existent targets to avoid
+/// blocking shell calls.
+pub fn reveal_in_explorer(path: &str) -> bool {
+    let Some(clean) = validate_explorer_reveal_path(path) else {
+        return false;
+    };
+    if !Path::new(&clean).exists() {
+        return false;
+    }
+    let args = format!("/select,\"{clean}\"");
+    let wide_args: Vec<u16> = args.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let result = ShellExecuteW(
+            HWND::default(),
+            w!("open"),
+            w!("explorer.exe"),
+            PCWSTR(wide_args.as_ptr()),
+            None,
+            SW_SHOWNORMAL,
+        );
+        result.0 as isize > 32
+    }
+}
+
+/// Validates a plain email address suitable for a `mailto:` URI.
+///
+/// Aligns with [`extract_email`] (single-line, `local@domain.tld`, total length
+/// `<= 254`) while also rejecting any control characters in the raw input and
+/// characters that could inject `mailto:` parameters or delimiters
+/// (`?`, `&`, `#`, `;`, `,`, `"`, `'`).
+pub fn validate_mailto_address(raw: &str) -> Option<String> {
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let email = extract_email(raw)?;
+    if email.chars().any(|ch| {
+        ch.is_whitespace()
+            || ch.is_control()
+            || matches!(ch, '?' | '&' | '#' | ';' | ',' | '"' | '\'')
+    }) {
+        return None;
+    }
+    Some(email)
+}
+
+/// Opens the default mail client for a strictly validated `mailto:` address.
+pub fn open_mailto(email: &str) -> bool {
+    let Some(clean) = validate_mailto_address(email) else {
+        return false;
+    };
+    let uri = format!("mailto:{clean}");
+    let wide: Vec<u16> = uri.encode_utf16().chain(Some(0)).collect();
     unsafe {
         let result = ShellExecuteW(
             HWND::default(),
