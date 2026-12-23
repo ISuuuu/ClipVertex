@@ -575,6 +575,170 @@ impl DatabaseService {
         Ok(total_deleted)
     }
 
+    /// Returns the estimated storage bytes used by clipboard history (SQLite
+    /// tables/indexes via `dbstat` with page-count fallback, plus files in `images/`).
+    pub fn history_storage_bytes(&self) -> CoreResult<u64> {
+        let (db_bytes, storage_dir) = {
+            let guard = self.lock();
+            (
+                db_history_bytes_on_conn(&guard.conn)?,
+                guard.storage_dir.clone(),
+            )
+        };
+        let (_, images_bytes) = scan_images_dir(&storage_dir);
+        Ok(db_bytes.saturating_add(images_bytes))
+    }
+
+    /// Removes the oldest non-protected items until total history storage is at
+    /// or below `max_bytes`.
+    ///
+    /// Returns `0` when `max_bytes == 0` ("unlimited") or already within limit.
+    /// Pinned, favorited, and tagged items are never deleted.
+    pub fn prune_by_storage_limit(&self, max_bytes: u64) -> CoreResult<usize> {
+        if max_bytes == 0 {
+            return Ok(0);
+        }
+
+        const BATCH_SIZE: i64 = 200;
+        const DELETE_CHUNK: usize = 500;
+
+        let mut total_deleted = 0usize;
+        let mut pending_reclaimed_images: HashSet<String> = HashSet::new();
+        let mut pending_reclaim_bytes = 0u64;
+
+        loop {
+            let (db_bytes, storage_dir) = {
+                let guard = self.lock();
+                (
+                    db_history_bytes_on_conn(&guard.conn)?,
+                    guard.storage_dir.clone(),
+                )
+            };
+            let (_, images_bytes) = scan_images_dir(&storage_dir);
+            let effective_current =
+                db_bytes.saturating_add(images_bytes.saturating_sub(pending_reclaim_bytes));
+            if effective_current <= max_bytes {
+                break;
+            }
+            let excess = effective_current - max_bytes;
+
+            let candidates: Vec<(i64, ItemType, String, u64)> = {
+                let guard = self.lock();
+                let mut stmt = guard.conn.prepare(
+                    "SELECT Id, ItemType, Content, \
+                            LENGTH(CAST(Content AS BLOB)) + COALESCE(LENGTH(CAST(OcrText AS BLOB)), 0) \
+                     FROM ClipboardItems \
+                     WHERE IsPinned = 0 AND COALESCE(IsFavorite, 0) = 0 \
+                       AND (CustomTag IS NULL OR CustomTag = '') \
+                     ORDER BY CreatedAt ASC, Id ASC \
+                     LIMIT ?1",
+                )?;
+                let rows = stmt.query_map(params![BATCH_SIZE], |r| {
+                    let id = r.get::<_, i64>(0)?;
+                    let item_type = parse_item_type(&r.get::<_, String>(1)?);
+                    let content = r.get::<_, String>(2)?;
+                    let text_bytes = r.get::<_, i64>(3)?.max(0) as u64;
+                    Ok((id, item_type, content, text_bytes))
+                })?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row?);
+                }
+                out
+            };
+
+            if candidates.is_empty() {
+                break;
+            }
+
+            let mut to_delete_ids: Vec<i64> = Vec::new();
+            let mut deleted_image_refs: Vec<(String, u64)> = Vec::new();
+            let mut freed_est = 0u64;
+
+            for (id, item_type, content, text_bytes) in candidates {
+                let row_bytes = if item_type.is_image() {
+                    if let Some(path) = resolve_image_path(&storage_dir, &content) {
+                        let size = fs::metadata(&path)
+                            .ok()
+                            .filter(|m| m.is_file())
+                            .map(|m| m.len())
+                            .unwrap_or(0);
+                        if let Some(name) = path.file_name() {
+                            deleted_image_refs
+                                .push((name.to_string_lossy().to_ascii_lowercase(), size));
+                        }
+                        size
+                    } else {
+                        0
+                    }
+                } else {
+                    text_bytes
+                };
+                to_delete_ids.push(id);
+                freed_est = freed_est.saturating_add(row_bytes);
+                if freed_est >= excess {
+                    break;
+                }
+            }
+
+            let deleted_this_round = {
+                let mut guard = self.lock();
+                let tx = guard.conn.transaction()?;
+                let mut round_deleted = 0usize;
+                for chunk in to_delete_ids.chunks(DELETE_CHUNK) {
+                    let placeholders = vec!["?"; chunk.len()].join(",");
+                    let sql = format!(
+                        "DELETE FROM ClipboardItems \
+                         WHERE Id IN ({placeholders}) \
+                           AND IsPinned = 0 AND COALESCE(IsFavorite, 0) = 0 \
+                           AND (CustomTag IS NULL OR CustomTag = '')"
+                    );
+                    round_deleted += tx.execute(&sql, params_from_iter(chunk.iter()))?;
+                }
+                tx.commit()?;
+
+                if round_deleted > 0 && !deleted_image_refs.is_empty() {
+                    let mut referenced: HashSet<String> = HashSet::new();
+                    let mut stmt = guard.conn.prepare(
+                        "SELECT Content FROM ClipboardItems \
+                         WHERE LOWER(ItemType) IN ('image', 'png', 'picture')",
+                    )?;
+                    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                    for rel in rows {
+                        let rel = rel?;
+                        if let Some(path) = resolve_image_path(&storage_dir, &rel) {
+                            if let Some(name) = path.file_name() {
+                                referenced.insert(name.to_string_lossy().to_ascii_lowercase());
+                            }
+                        }
+                    }
+                    for (name_lower, size) in deleted_image_refs {
+                        if !referenced.contains(&name_lower)
+                            && pending_reclaimed_images.insert(name_lower)
+                        {
+                            pending_reclaim_bytes = pending_reclaim_bytes.saturating_add(size);
+                        }
+                    }
+                }
+
+                round_deleted
+            };
+
+            if deleted_this_round == 0 {
+                break;
+            }
+            total_deleted += deleted_this_round;
+        }
+
+        if total_deleted > 0 {
+            let guard = self.lock();
+            guard
+                .conn
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        }
+        Ok(total_deleted)
+    }
+
     pub fn count_images_missing_ocr(&self) -> i64 {
         let guard = self.lock();
         guard
@@ -853,18 +1017,7 @@ impl DatabaseService {
         };
 
         let db_size_bytes = fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
-        let mut image_count = 0i64;
-        let mut images_size_bytes = 0u64;
-        if let Ok(entries) = fs::read_dir(storage_dir.join("images")) {
-            for e in entries.flatten() {
-                if let Ok(md) = e.metadata() {
-                    if md.is_file() {
-                        image_count += 1;
-                        images_size_bytes += md.len();
-                    }
-                }
-            }
-        }
+        let (image_count, images_size_bytes) = scan_images_dir(&storage_dir);
 
         DbStats {
             db_size_bytes,
@@ -1413,6 +1566,47 @@ fn insert_seed_items(conn: &Connection) -> CoreResult<()> {
         )?;
     }
     Ok(())
+}
+
+fn scan_images_dir(storage_dir: &Path) -> (i64, u64) {
+    let mut image_count = 0i64;
+    let mut images_size_bytes = 0u64;
+    if let Ok(entries) = fs::read_dir(storage_dir.join("images")) {
+        for e in entries.flatten() {
+            if let Ok(md) = e.metadata() {
+                if md.is_file() {
+                    image_count += 1;
+                    images_size_bytes = images_size_bytes.saturating_add(md.len());
+                }
+            }
+        }
+    }
+    (image_count, images_size_bytes)
+}
+
+fn db_history_bytes_on_conn(conn: &Connection) -> CoreResult<u64> {
+    let dbstat_res = conn.query_row(
+        "SELECT COALESCE(SUM(pgsize), 0) FROM dbstat \
+         WHERE name = 'ClipboardItems' OR name LIKE 'idx_items_%' OR name LIKE 'ClipboardItemsFts%'",
+        [],
+        |r| r.get::<_, i64>(0),
+    );
+    if let Ok(bytes) = dbstat_res {
+        return Ok(bytes.max(0) as u64);
+    }
+
+    let page_count = conn
+        .query_row("PRAGMA page_count", [], |r| r.get::<_, i64>(0))?
+        .max(0) as u64;
+    let freelist_count = conn
+        .query_row("PRAGMA freelist_count", [], |r| r.get::<_, i64>(0))?
+        .max(0) as u64;
+    let page_size = conn
+        .query_row("PRAGMA page_size", [], |r| r.get::<_, i64>(0))?
+        .max(0) as u64;
+    Ok(page_count
+        .saturating_sub(freelist_count)
+        .saturating_mul(page_size))
 }
 
 fn escape_like(input: &str) -> String {

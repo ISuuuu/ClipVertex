@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
@@ -75,6 +75,7 @@ struct Shared {
     latest_ocr: Mutex<Option<(i64, OcrStatus, String)>>,
     deduplicate: AtomicBool,
     max_history_count: AtomicI32,
+    max_storage_mb: AtomicU32,
     backfill_active: AtomicBool,
     backfill_cancel: AtomicBool,
     gc_debounce_ms: AtomicU64,
@@ -90,6 +91,7 @@ impl Shared {
             latest_ocr: Mutex::new(None),
             deduplicate: AtomicBool::new(true),
             max_history_count: AtomicI32::new(1000),
+            max_storage_mb: AtomicU32::new(0),
             backfill_active: AtomicBool::new(false),
             backfill_cancel: AtomicBool::new(false),
             gc_debounce_ms: AtomicU64::new(DEFAULT_GC_DEBOUNCE.as_millis() as u64),
@@ -106,6 +108,10 @@ impl Shared {
 
     fn max_history_count(&self) -> i32 {
         self.max_history_count.load(Ordering::SeqCst)
+    }
+
+    fn max_storage_mb(&self) -> u32 {
+        self.max_storage_mb.load(Ordering::SeqCst)
     }
 
     fn gc_debounce(&self) -> Duration {
@@ -285,6 +291,11 @@ impl WorkerPool {
     /// Mirrors `AppSettings::max_history_count` (default 1000).
     pub fn set_max_history_count(&mut self, max: i32) {
         self.shared.max_history_count.store(max, Ordering::SeqCst);
+    }
+
+    /// Mirrors `AppSettings::max_storage_mb` (default 0 = unlimited).
+    pub fn set_max_storage_mb(&mut self, mb: u32) {
+        self.shared.max_storage_mb.store(mb, Ordering::SeqCst);
     }
 
     /// Debounce window applied before an orphan sweep (default 800 ms).
@@ -591,16 +602,7 @@ fn persist_clipboard(
 
     match database.insert_item(&mut item) {
         Ok(item_id) => {
-            let max = shared.max_history_count();
-            if max > 0 {
-                if let Ok(pruned) = database.prune_old_items(max) {
-                    if pruned > 0 {
-                        if let Some(sender) = gc_sender {
-                            let _ = sender.try_send(WorkerRequest::GcOrphans);
-                        }
-                    }
-                }
-            }
+            run_post_prune_limits(shared, &database, gc_sender, false);
             shared.publish(WorkerResponse::ClipboardStored {
                 request_id: payload.request_id,
                 item_id,
@@ -633,17 +635,44 @@ fn prune_expired_in_worker(
     };
     match database.prune_expired_items(retention_days) {
         Ok(removed) => {
-            if removed > 0 {
-                if let Some(sender) = gc_sender {
-                    let _ = sender.try_send(WorkerRequest::GcOrphans);
-                }
-            }
+            run_post_prune_limits(shared, &database, gc_sender, removed > 0);
             shared.publish(WorkerResponse::ExpiredPruned { removed });
         }
         Err(error) => shared.publish(WorkerResponse::Failed {
             request_id: None,
             message: format!("expire prune failed: {error}"),
         }),
+    }
+}
+
+fn run_post_prune_limits(
+    shared: &Shared,
+    database: &DatabaseService,
+    gc_sender: Option<&SyncSender<WorkerRequest>>,
+    already_pruned: bool,
+) {
+    let mut any_pruned = already_pruned;
+    let max_count = shared.max_history_count();
+    if max_count > 0 {
+        if let Ok(pruned) = database.prune_old_items(max_count) {
+            if pruned > 0 {
+                any_pruned = true;
+            }
+        }
+    }
+    let max_storage_mb = shared.max_storage_mb();
+    if max_storage_mb > 0 {
+        let max_bytes = u64::from(max_storage_mb).saturating_mul(1024 * 1024);
+        if let Ok(pruned) = database.prune_by_storage_limit(max_bytes) {
+            if pruned > 0 {
+                any_pruned = true;
+            }
+        }
+    }
+    if any_pruned {
+        if let Some(sender) = gc_sender {
+            let _ = sender.try_send(WorkerRequest::GcOrphans);
+        }
     }
 }
 

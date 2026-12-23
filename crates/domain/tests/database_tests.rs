@@ -1159,3 +1159,162 @@ fn list_known_source_apps_deduplicates_and_skips_empty_processes() {
         ]
     );
 }
+
+#[test]
+fn history_storage_bytes_includes_db_and_images_dir() {
+    let dir = TempDir::new("history_storage_bytes");
+    let db = DatabaseService::open(&dir).expect("open db");
+    db.clear_all().expect("clear seed");
+
+    let base_bytes = db.history_storage_bytes().expect("base storage bytes");
+    assert!(base_bytes > 0, "sqlite table pages should be non-zero");
+
+    let img_payload = vec![7u8; 4096];
+    std::fs::write(dir.join("images").join("sample.png"), &img_payload).expect("write image");
+
+    let after_img_bytes = db.history_storage_bytes().expect("after image bytes");
+    assert_eq!(
+        after_img_bytes,
+        base_bytes + img_payload.len() as u64,
+        "images/ file bytes must be added to DB history bytes"
+    );
+}
+
+#[test]
+fn prune_by_storage_limit_respects_zero_and_under_limit() {
+    let dir = TempDir::new("prune_storage_noop");
+    let db = DatabaseService::open(&dir).expect("open db");
+    db.clear_all().expect("clear seed");
+
+    let mut item = text_item(&"a".repeat(2048), "a");
+    item.created_at = "2026-01-01T00:00:00Z".to_string();
+    db.insert_item(&mut item).expect("insert");
+
+    let current = db.history_storage_bytes().expect("storage bytes");
+    assert_eq!(
+        db.prune_by_storage_limit(0).expect("zero limit"),
+        0,
+        "0 means unlimited"
+    );
+    assert_eq!(
+        db.prune_by_storage_limit(current).expect("exact limit"),
+        0,
+        "equal to limit must not prune"
+    );
+    assert_eq!(
+        db.prune_by_storage_limit(current + 1024)
+            .expect("over current limit"),
+        0,
+        "under limit must not prune"
+    );
+    assert_eq!(
+        db.get_items("", &CategoryFilter::All, 10)
+            .expect("query")
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn prune_by_storage_limit_removes_oldest_unprotected_and_protects_special_items() {
+    let dir = TempDir::new("prune_storage_protect");
+    let db = DatabaseService::open(&dir).expect("open db");
+    db.clear_all().expect("clear seed");
+    db.add_custom_tag("保留标签", "").expect("add tag");
+
+    let large_text = "x".repeat(8192);
+
+    let mut pinned = text_item(&large_text, "pinned");
+    pinned.is_pinned = true;
+    pinned.created_at = "2025-01-01T00:00:00Z".to_string();
+    db.insert_item(&mut pinned).expect("insert pinned");
+
+    let mut favorite = text_item(&large_text, "favorite");
+    favorite.is_favorite = true;
+    favorite.created_at = "2025-01-02T00:00:00Z".to_string();
+    db.insert_item(&mut favorite).expect("insert favorite");
+
+    let mut tagged = text_item(&large_text, "tagged");
+    tagged.custom_tag = "保留标签".to_string();
+    tagged.created_at = "2025-01-03T00:00:00Z".to_string();
+    db.insert_item(&mut tagged).expect("insert tagged");
+
+    let mut ord_oldest = text_item(&large_text, "ord_oldest");
+    ord_oldest.created_at = "2026-01-01T00:00:00Z".to_string();
+    db.insert_item(&mut ord_oldest).expect("insert ord_oldest");
+
+    let mut ord_newest = text_item(&large_text, "ord_newest");
+    ord_newest.created_at = "2026-01-02T00:00:00Z".to_string();
+    db.insert_item(&mut ord_newest).expect("insert ord_newest");
+
+    let before_bytes = db.history_storage_bytes().expect("before bytes");
+    // Require freeing some bytes, enough to remove ord_oldest but leave ord_newest.
+    let target_limit = before_bytes.saturating_sub(4096);
+    let pruned = db
+        .prune_by_storage_limit(target_limit)
+        .expect("prune oldest");
+    assert!(pruned >= 1, "expected at least oldest unprotected removed");
+
+    let remaining = db.get_items("", &CategoryFilter::All, 50).expect("query");
+    let remaining_ids: Vec<i64> = remaining.iter().map(|i| i.id).collect();
+    assert!(!remaining_ids.contains(&ord_oldest.id));
+    assert!(remaining_ids.contains(&pinned.id));
+    assert!(remaining_ids.contains(&favorite.id));
+    assert!(remaining_ids.contains(&tagged.id));
+
+    // Even with an impossibly tiny limit (1 byte), protected items must never be deleted.
+    let _ = db.prune_by_storage_limit(1).expect("prune to 1 byte");
+    let after_tiny = db.get_items("", &CategoryFilter::All, 50).expect("query");
+    let after_tiny_ids: Vec<i64> = after_tiny.iter().map(|i| i.id).collect();
+    assert_eq!(after_tiny.len(), 3);
+    assert!(after_tiny_ids.contains(&pinned.id));
+    assert!(after_tiny_ids.contains(&favorite.id));
+    assert!(after_tiny_ids.contains(&tagged.id));
+
+    // Calling again when only protected items remain returns 0 cleanly.
+    assert_eq!(db.prune_by_storage_limit(1).expect("prune noop"), 0);
+}
+
+#[test]
+fn prune_by_storage_limit_counts_image_sizes_without_double_counting_shared_file() {
+    let dir = TempDir::new("prune_storage_images");
+    let db = DatabaseService::open(&dir).expect("open db");
+    db.clear_all().expect("clear seed");
+
+    let big_img_name = "1111111111111111111111111111111111111111111111111111111111111111.png";
+    let small_img_name = "2222222222222222222222222222222222222222222222222222222222222222.png";
+    std::fs::write(dir.join("images").join(big_img_name), vec![1u8; 50_000]).expect("write big");
+    std::fs::write(dir.join("images").join(small_img_name), vec![2u8; 10_000])
+        .expect("write small");
+
+    let mut old_big = ClipboardItem {
+        item_type: ItemType::Image,
+        content: format!("images/{big_img_name}"),
+        summary: "[截图/图片] big".to_string(),
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+        ..Default::default()
+    };
+    db.insert_item(&mut old_big).expect("insert old big");
+
+    let mut mid_small = ClipboardItem {
+        item_type: ItemType::Image,
+        content: format!("images/{small_img_name}"),
+        summary: "[截图/图片] small".to_string(),
+        created_at: "2026-01-02T00:00:00Z".to_string(),
+        ..Default::default()
+    };
+    db.insert_item(&mut mid_small).expect("insert mid small");
+
+    let before_bytes = db.history_storage_bytes().expect("before bytes");
+    let target_limit = before_bytes - 30_000;
+    let deleted = db
+        .prune_by_storage_limit(target_limit)
+        .expect("prune big image");
+    assert_eq!(
+        deleted, 1,
+        "deleting old_big alone reclaims 50KB > 30KB excess, keeping mid_small"
+    );
+    let remaining = db.get_items("", &CategoryFilter::All, 10).expect("query");
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, mid_small.id);
+}
