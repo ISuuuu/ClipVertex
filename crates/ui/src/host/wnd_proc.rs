@@ -906,6 +906,12 @@ fn on_key_down(host: &Rc<RefCell<HostState>>, wparam: WPARAM) {
                         .map(|card| KeyPostAction::CopyCard(card.id, false))
                         .unwrap_or(KeyPostAction::None)
                 }
+            } else if control && !alt && !shift && key == b'M' as u16 {
+                state
+                    .cards
+                    .get(state.selected_index)
+                    .map(|card| KeyPostAction::Dispatch(UiCommand::CardEditNote(card.id)))
+                    .unwrap_or(KeyPostAction::None)
             } else if !control && !alt && key == b'P' as u16 {
                 state
                     .cards

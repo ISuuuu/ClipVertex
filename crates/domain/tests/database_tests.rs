@@ -1318,3 +1318,162 @@ fn prune_by_storage_limit_counts_image_sizes_without_double_counting_shared_file
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].id, mid_small.id);
 }
+
+#[test]
+fn migrates_legacy_db_without_note_column_idempotently() {
+    let dir = TempDir::new("migrate_note");
+    {
+        let conn = rusqlite::Connection::open(dir.join("clipboard.db")).expect("open legacy");
+        conn.execute_batch(
+            "CREATE TABLE ClipboardItems (
+                 Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 ItemType TEXT NOT NULL,
+                 Content TEXT NOT NULL,
+                 Summary TEXT NOT NULL,
+                 SourceApp TEXT,
+                 SourceProcess TEXT,
+                 CreatedAt TEXT NOT NULL,
+                 IsPinned INTEGER DEFAULT 0,
+                 CharCount INTEGER DEFAULT 0,
+                 Sha256 TEXT,
+                 CustomTag TEXT DEFAULT '',
+                 OcrText TEXT DEFAULT '',
+                 OcrStatus TEXT DEFAULT 'Pending',
+                 SourceIcon TEXT DEFAULT '',
+                 IsFavorite INTEGER DEFAULT 0,
+                 UseCount INTEGER DEFAULT 1,
+                 UpdatedAt TEXT DEFAULT ''
+             );
+             CREATE TABLE AppMeta (Key TEXT PRIMARY KEY, Value TEXT NOT NULL);
+             INSERT INTO AppMeta (Key, Value) VALUES ('seeded', '1');
+             INSERT INTO ClipboardItems
+                 (ItemType, Content, Summary, CreatedAt, IsPinned, CharCount, Sha256)
+             VALUES ('Text', 'legacy before note', 'legacy', '2026-01-01T00:00:00Z', 0, 18, 'h-note');",
+        )
+        .expect("seed legacy");
+    }
+
+    let db = DatabaseService::open(&dir).expect("open migrated db");
+    let items = db.get_items("", &CategoryFilter::All, 10).expect("query");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].note, "");
+    db.update_item_note(items[0].id, "migrated note")
+        .expect("update note");
+    drop(db);
+
+    // Reopening must be idempotent and preserve the written note.
+    let reopened = DatabaseService::open(&dir).expect("reopen migrated db");
+    let loaded = reopened
+        .get_item_by_id(items[0].id)
+        .expect("get")
+        .expect("exists");
+    assert_eq!(loaded.note, "migrated note");
+}
+
+#[test]
+fn update_item_note_trims_limits_length_and_clears() {
+    let dir = TempDir::new("note_crud");
+    let db = DatabaseService::open(&dir).expect("open db");
+    let mut item = text_item("payload", "payload");
+    db.insert_item(&mut item).expect("insert");
+
+    db.update_item_note(item.id, "  发布用 token 备注  ")
+        .expect("save trimmed note");
+    let saved = db.get_item_by_id(item.id).expect("get").expect("exists");
+    assert_eq!(saved.note, "发布用 token 备注");
+
+    let long_note = "中".repeat(1205);
+    db.update_item_note(item.id, &long_note)
+        .expect("save long note");
+    let capped = db.get_item_by_id(item.id).expect("get").expect("exists");
+    assert_eq!(capped.note.chars().count(), 1000);
+
+    db.update_item_note(item.id, "   \t\n  ")
+        .expect("clear note");
+    let cleared = db.get_item_by_id(item.id).expect("get").expect("exists");
+    assert_eq!(cleared.note, "");
+}
+
+#[test]
+fn search_matches_item_note_with_like_escape_and_regex() {
+    let dir = TempDir::new("note_search");
+    let db = DatabaseService::open(&dir).expect("open db");
+    db.clear_all().expect("clear seed");
+
+    let mut special = text_item("plain body alpha", "alpha");
+    special.note = "折扣码 50%_off\\prod ticket-99".to_string();
+    db.insert_item(&mut special).expect("insert special");
+
+    let mut plain = text_item("plain body beta", "beta");
+    plain.note = "ordinary memo".to_string();
+    db.insert_item(&mut plain).expect("insert plain");
+
+    let by_plain = db
+        .get_items("折扣码", &CategoryFilter::All, 20)
+        .expect("plain note search");
+    assert_eq!(by_plain.len(), 1);
+    assert_eq!(by_plain[0].id, special.id);
+
+    let by_percent = db
+        .get_items("%", &CategoryFilter::All, 20)
+        .expect("percent escape");
+    assert_eq!(by_percent.len(), 1);
+    assert_eq!(by_percent[0].id, special.id);
+
+    let by_underscore = db
+        .get_items("_", &CategoryFilter::All, 20)
+        .expect("underscore escape");
+    assert_eq!(by_underscore.len(), 1);
+    assert_eq!(by_underscore[0].id, special.id);
+
+    let by_backslash = db
+        .get_items("\\prod", &CategoryFilter::All, 20)
+        .expect("backslash escape");
+    assert_eq!(by_backslash.len(), 1);
+    assert_eq!(by_backslash[0].id, special.id);
+
+    let by_regex = db
+        .get_items("/ticket-\\d+/", &CategoryFilter::All, 20)
+        .expect("regex note search");
+    assert_eq!(by_regex.len(), 1);
+    assert_eq!(by_regex[0].id, special.id);
+}
+
+#[test]
+fn restore_items_and_backup_merge_preserve_note() {
+    let dir = TempDir::new("note_restore_merge");
+    let db = DatabaseService::open(&dir).expect("open db");
+
+    let mut item = text_item("secret config", "config");
+    item.note = "预发环境专用".to_string();
+    item.sha256 = "sha-note-restore".to_string();
+    db.insert_item(&mut item).expect("insert");
+
+    let snapshot = db.get_item_by_id(item.id).expect("get").expect("exists");
+    db.delete_item(item.id).expect("delete");
+    let restored_count = db
+        .restore_items(std::slice::from_ref(&snapshot))
+        .expect("restore");
+    assert_eq!(restored_count, 1);
+
+    let restored = db
+        .get_items("预发环境专用", &CategoryFilter::All, 10)
+        .expect("query restored");
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].note, "预发环境专用");
+
+    let mut backup_item = snapshot;
+    backup_item.content = "merged config".to_string();
+    backup_item.sha256 = "sha-note-merge".to_string();
+    backup_item.note = "备份导入备注".to_string();
+    let merge = db
+        .merge_backup_tags_and_items(&[], &[backup_item])
+        .expect("merge backup");
+    assert_eq!(merge.items_added, 1);
+
+    let merged = db
+        .get_items("备份导入备注", &CategoryFilter::All, 10)
+        .expect("query merged");
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].note, "备份导入备注");
+}

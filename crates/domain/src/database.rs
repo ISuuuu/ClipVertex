@@ -35,7 +35,7 @@ use crate::models::{
 
 const ITEM_COLUMNS: &str =
     "Id, ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, \
-     CharCount, Sha256, CustomTag, OcrText, OcrStatus, SourceIcon, IsFavorite, UseCount, UpdatedAt";
+     CharCount, Sha256, CustomTag, OcrText, OcrStatus, SourceIcon, IsFavorite, UseCount, UpdatedAt, Note";
 
 const ORPHAN_FILE_MIN_AGE: Duration = Duration::from_secs(15);
 
@@ -129,10 +129,11 @@ impl DatabaseService {
         }
         let use_count = item.use_count.max(1);
         item.use_count = use_count;
+        let clean_note = sanitize_note(&item.note);
         guard.conn.execute(
             "INSERT INTO ClipboardItems
-             (ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText, OcrStatus, SourceIcon, IsFavorite, UseCount, UpdatedAt)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+             (ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText, OcrStatus, SourceIcon, IsFavorite, UseCount, UpdatedAt, Note)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 item.item_type.as_str(),
                 item.content,
@@ -150,8 +151,10 @@ impl DatabaseService {
                 i64::from(item.is_favorite),
                 use_count,
                 item.updated_at,
+                clean_note,
             ],
         )?;
+        item.note = clean_note;
         let id = guard.conn.last_insert_rowid();
         item.id = id;
         if item.item_type.is_image() {
@@ -202,7 +205,7 @@ impl DatabaseService {
             conditions.push(format!(
                 "(Content LIKE ?{idx} ESCAPE '\\' OR Summary LIKE ?{idx} ESCAPE '\\' \
                  OR SourceApp LIKE ?{idx} ESCAPE '\\' OR CustomTag LIKE ?{idx} ESCAPE '\\' \
-                 OR OcrText LIKE ?{idx} ESCAPE '\\')"
+                 OR OcrText LIKE ?{idx} ESCAPE '\\' OR Note LIKE ?{idx} ESCAPE '\\')"
             ));
             bind_vals.push(format!("%{}%", escape_like(term)));
         }
@@ -293,6 +296,7 @@ impl DatabaseService {
                         || re.is_match(&it.ocr_text)
                         || re.is_match(&it.source_app)
                         || re.is_match(&it.custom_tag)
+                        || re.is_match(&it.note)
                 });
                 if !all_match {
                     continue;
@@ -384,6 +388,17 @@ impl DatabaseService {
         guard.conn.execute(
             "UPDATE ClipboardItems SET IsPinned = CASE WHEN IsPinned = 1 THEN 0 ELSE 1 END WHERE Id = ?1",
             params![id],
+        )?;
+        Ok(())
+    }
+
+    /// Updates the user note for one item (trimmed and bounded to 1000 characters).
+    pub fn update_item_note(&self, id: i64, note: &str) -> CoreResult<()> {
+        let clean = sanitize_note(note);
+        let guard = self.lock();
+        guard.conn.execute(
+            "UPDATE ClipboardItems SET Note = ?1 WHERE Id = ?2",
+            params![clean, id],
         )?;
         Ok(())
     }
@@ -864,10 +879,11 @@ impl DatabaseService {
             } else {
                 ""
             };
+            let clean_note = sanitize_note(&s.note);
             tx.execute(
                 "INSERT INTO ClipboardItems
-                 (ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText, OcrStatus, SourceIcon, IsFavorite)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                 (ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText, OcrStatus, SourceIcon, IsFavorite, Note)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
                     s.item_type.as_str(),
                     s.content,
@@ -883,6 +899,7 @@ impl DatabaseService {
                     ocr_status.as_str(),
                     safe_icon,
                     i64::from(s.is_favorite),
+                    clean_note,
                 ],
             )?;
             result.items_added += 1;
@@ -1100,11 +1117,12 @@ impl DatabaseService {
         let tx = guard.conn.transaction()?;
         let mut restored = 0usize;
         for item in items {
+            let clean_note = sanitize_note(&item.note);
             tx.execute(
                 "INSERT INTO ClipboardItems
                  (ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned,
-                  CharCount, Sha256, CustomTag, OcrText, OcrStatus, SourceIcon, IsFavorite)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                  CharCount, Sha256, CustomTag, OcrText, OcrStatus, SourceIcon, IsFavorite, Note)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
                     item.item_type.as_str(),
                     item.content,
@@ -1120,6 +1138,7 @@ impl DatabaseService {
                     item.ocr_status.as_str(),
                     item.source_icon,
                     item.is_favorite as i32,
+                    clean_note,
                 ],
             )?;
             restored += 1;
@@ -1360,7 +1379,8 @@ fn open_inner(storage_dir: &Path) -> CoreResult<DbInner> {
              SourceIcon TEXT DEFAULT '',
              IsFavorite INTEGER DEFAULT 0,
              UseCount INTEGER DEFAULT 1,
-             UpdatedAt TEXT DEFAULT ''
+             UpdatedAt TEXT DEFAULT '',
+             Note TEXT DEFAULT ''
          );
 
          CREATE TABLE IF NOT EXISTS CustomTags (
@@ -1407,6 +1427,7 @@ fn ensure_v3_columns(conn: &Connection) -> CoreResult<()> {
     let mut has_favorite = false;
     let mut has_use_count = false;
     let mut has_updated_at = false;
+    let mut has_note = false;
     {
         let mut stmt = conn.prepare("PRAGMA table_info(ClipboardItems)")?;
         let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
@@ -1426,6 +1447,8 @@ fn ensure_v3_columns(conn: &Connection) -> CoreResult<()> {
                 has_use_count = true;
             } else if col.eq_ignore_ascii_case("UpdatedAt") {
                 has_updated_at = true;
+            } else if col.eq_ignore_ascii_case("Note") {
+                has_note = true;
             }
         }
     }
@@ -1479,6 +1502,12 @@ fn ensure_v3_columns(conn: &Connection) -> CoreResult<()> {
         )?;
         conn.execute(
             "UPDATE ClipboardItems SET UpdatedAt = CreatedAt WHERE UpdatedAt IS NULL OR UpdatedAt = ''",
+            [],
+        )?;
+    }
+    if !has_note {
+        conn.execute(
+            "ALTER TABLE ClipboardItems ADD COLUMN Note TEXT DEFAULT ''",
             [],
         )?;
     }
@@ -1609,6 +1638,10 @@ fn db_history_bytes_on_conn(conn: &Connection) -> CoreResult<u64> {
         .saturating_mul(page_size))
 }
 
+fn sanitize_note(raw: &str) -> String {
+    raw.trim().chars().take(1000).collect()
+}
+
 fn escape_like(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
@@ -1715,6 +1748,7 @@ fn read_item_row(r: &Row<'_>, storage_dir: &Path) -> rusqlite::Result<ClipboardI
         ocr_status: parse_ocr_status(&r.get::<_, Option<String>>(12)?.unwrap_or_default()),
         use_count,
         updated_at,
+        note: r.get::<_, Option<String>>(17)?.unwrap_or_default(),
         full_image_path,
         full_source_icon_path,
         is_ocr_keyword_matched: false,

@@ -166,6 +166,7 @@ mod tests {
             char_count: 5,
             custom_tag: String::new(),
             ocr_text: String::new(),
+            note: String::new(),
             full_image_path: String::new(),
             full_source_icon_path: String::new(),
             is_ocr_keyword_matched: false,
