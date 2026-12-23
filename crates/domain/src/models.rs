@@ -229,6 +229,61 @@ pub enum SortMode {
     UseCountDesc,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub enum CardDensity {
+    Compact,
+    #[default]
+    Standard,
+    Comfortable,
+}
+
+impl CardDensity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CardDensity::Compact => "Compact",
+            CardDensity::Standard => "Standard",
+            CardDensity::Comfortable => "Comfortable",
+        }
+    }
+}
+
+/// Normalized 5-way card click behavior parsed from legacy or new `double_click_action`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub enum CardClickBehavior {
+    Disabled,
+    SingleClickPaste,
+    DoubleClickPaste,
+    SingleClickCopy,
+    #[default]
+    DoubleClickCopy,
+}
+
+impl CardClickBehavior {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CardClickBehavior::Disabled => "Disabled",
+            CardClickBehavior::SingleClickPaste => "SingleClickPaste",
+            CardClickBehavior::DoubleClickPaste => "DoubleClickPaste",
+            CardClickBehavior::SingleClickCopy => "SingleClickCopy",
+            CardClickBehavior::DoubleClickCopy => "DoubleClickCopy",
+        }
+    }
+
+    /// Maps legacy (`"CopyOnly"`, `"PasteAndHide"`) and 5-way spellings into a typed value.
+    pub fn parse_compat(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "disabled" | "none" => CardClickBehavior::Disabled,
+            "singleclickpaste" => CardClickBehavior::SingleClickPaste,
+            "doubleclickpaste" | "pasteandhide" => CardClickBehavior::DoubleClickPaste,
+            "singleclickcopy" => CardClickBehavior::SingleClickCopy,
+            "doubleclickcopy" | "copyonly" | "" => CardClickBehavior::DoubleClickCopy,
+            _ => CardClickBehavior::DoubleClickCopy,
+        }
+    }
+}
+
 /// Per-application policy bit flags stored in `AppPolicies.Flags`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
 pub struct AppPolicyFlags(pub u8);
@@ -431,6 +486,14 @@ pub struct AppSettings {
     pub sensitive_handling: Option<SensitiveHandling>,
     #[serde(default)]
     pub sort_mode: SortMode,
+    #[serde(default)]
+    pub card_density: CardDensity,
+    #[serde(default)]
+    pub copy_then_hide: bool,
+    #[serde(default)]
+    pub clear_filters_on_open: bool,
+    #[serde(default)]
+    pub scroll_to_top_on_open: bool,
     pub enable_hover_preview: bool,
     pub multi_copy_separator: String,
 
@@ -497,6 +560,10 @@ impl Default for AppSettings {
             auto_mask_sensitive_data: true,
             sensitive_handling: None,
             sort_mode: SortMode::UpdatedAtDesc,
+            card_density: CardDensity::Standard,
+            copy_then_hide: false,
+            clear_filters_on_open: false,
+            scroll_to_top_on_open: false,
             enable_hover_preview: true,
             multi_copy_separator: "\n".to_string(),
             backdrop_material: BackdropMode::Default,
@@ -654,6 +721,12 @@ impl AppSettings {
     /// Returns true when high-confidence credentials should be dropped before persistence.
     pub fn skips_sensitive(&self) -> bool {
         self.effective_sensitive_handling() == SensitiveHandling::Skip
+    }
+
+    /// Resolves legacy (`"CopyOnly"`, `"PasteAndHide"`) and 5-way `double_click_action`
+    /// strings into a typed [`CardClickBehavior`].
+    pub fn effective_click_behavior(&self) -> CardClickBehavior {
+        CardClickBehavior::parse_compat(&self.double_click_action)
     }
 }
 
@@ -1043,5 +1116,69 @@ mod tests {
         assert_eq!(back.content, "hello");
         assert_eq!(back.rich_format, "html");
         assert_eq!(back.rich_content, "<b>hello</b>");
+    }
+
+    #[test]
+    fn card_density_and_click_behavior_defaults_and_legacy_json() {
+        let def = AppSettings::default();
+        assert_eq!(def.card_density, CardDensity::Standard);
+        assert!(!def.copy_then_hide);
+        assert!(!def.clear_filters_on_open);
+        assert!(!def.scroll_to_top_on_open);
+        assert_eq!(
+            def.effective_click_behavior(),
+            CardClickBehavior::DoubleClickCopy
+        );
+
+        let legacy: AppSettings =
+            serde_json::from_str(r#"{"ThemeMode": "Dark", "DoubleClickAction": "PasteAndHide"}"#)
+                .expect("deserialize legacy");
+        assert_eq!(legacy.card_density, CardDensity::Standard);
+        assert!(!legacy.copy_then_hide);
+        assert!(!legacy.clear_filters_on_open);
+        assert!(!legacy.scroll_to_top_on_open);
+        assert_eq!(
+            legacy.effective_click_behavior(),
+            CardClickBehavior::DoubleClickPaste
+        );
+
+        let legacy_copy: AppSettings = serde_json::from_str(r#"{"DoubleClickAction": "CopyOnly"}"#)
+            .expect("deserialize legacy copy");
+        assert_eq!(
+            legacy_copy.effective_click_behavior(),
+            CardClickBehavior::DoubleClickCopy
+        );
+
+        let custom: AppSettings = serde_json::from_str(
+            r#"{
+                "CardDensity": "Compact",
+                "CopyThenHide": true,
+                "ClearFiltersOnOpen": true,
+                "ScrollToTopOnOpen": true,
+                "DoubleClickAction": "SingleClickPaste"
+            }"#,
+        )
+        .expect("deserialize custom");
+        assert_eq!(custom.card_density, CardDensity::Compact);
+        assert!(custom.copy_then_hide);
+        assert!(custom.clear_filters_on_open);
+        assert!(custom.scroll_to_top_on_open);
+        assert_eq!(
+            custom.effective_click_behavior(),
+            CardClickBehavior::SingleClickPaste
+        );
+
+        for (raw, expected) in [
+            ("Disabled", CardClickBehavior::Disabled),
+            ("SingleClickPaste", CardClickBehavior::SingleClickPaste),
+            ("DoubleClickPaste", CardClickBehavior::DoubleClickPaste),
+            ("SingleClickCopy", CardClickBehavior::SingleClickCopy),
+            ("DoubleClickCopy", CardClickBehavior::DoubleClickCopy),
+            ("CopyOnly", CardClickBehavior::DoubleClickCopy),
+            ("PasteAndHide", CardClickBehavior::DoubleClickPaste),
+            ("", CardClickBehavior::DoubleClickCopy),
+        ] {
+            assert_eq!(CardClickBehavior::parse_compat(raw), expected, "raw={raw}");
+        }
     }
 }

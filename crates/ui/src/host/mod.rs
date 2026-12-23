@@ -790,6 +790,14 @@ impl HostState {
         }
         self.clip_flow.set_paste_target(self.target_hwnd);
         self.memory_text = get_formatted_memory_usage();
+        if self.settings_mgr.settings.clear_filters_on_open {
+            self.search.clear();
+            self.active_category = "all".to_string();
+        }
+        if self.settings_mgr.settings.scroll_to_top_on_open {
+            self.list_scroll_y = 0.0;
+            self.selected_index = 0;
+        }
         self.reload_all();
         if let Some(msg) = self.pending_startup_toast.take() {
             self.set_toast(msg);

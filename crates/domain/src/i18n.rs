@@ -347,6 +347,18 @@ fn lookup_zh(key: &str) -> Option<&'static str> {
         "ToastImageSaveFailed" => "保存图片失败",
         "ToastEmailOpened" => "已打开邮件客户端",
         "FileMissingLabel" => "文件已丢失或移动",
+        "CardDensityLabel" => "列表密度",
+        "DensityCompact" => "紧凑",
+        "DensityStandard" => "标准",
+        "DensityComfortable" => "舒适",
+        "ClickDisabled" => "禁用",
+        "ClickSinglePaste" => "单击贴入",
+        "ClickDoublePaste" => "双击贴入",
+        "ClickSingleCopy" => "单击复制",
+        "ClickDoubleCopy" => "双击复制",
+        "ChkCopyThenHide" => "复制后自动隐藏",
+        "ChkClearFiltersOnOpen" => "打开时清空搜索与分类",
+        "ChkScrollToTopOnOpen" => "打开时回到顶部",
         _ => return None,
     })
 }
@@ -664,6 +676,18 @@ fn lookup_en(key: &str) -> Option<&'static str> {
         "ToastImageSaveFailed" => "Failed to save image",
         "ToastEmailOpened" => "Opened mail client",
         "FileMissingLabel" => "File missing or moved",
+        "CardDensityLabel" => "Card density",
+        "DensityCompact" => "Compact",
+        "DensityStandard" => "Standard",
+        "DensityComfortable" => "Comfortable",
+        "ClickDisabled" => "Off",
+        "ClickSinglePaste" => "1-click paste",
+        "ClickDoublePaste" => "2-click paste",
+        "ClickSingleCopy" => "1-click copy",
+        "ClickDoubleCopy" => "2-click copy",
+        "ChkCopyThenHide" => "Hide after copy",
+        "ChkClearFiltersOnOpen" => "Clear filters on open",
+        "ChkScrollToTopOnOpen" => "Scroll to top on open",
         _ => return None,
     })
 }
@@ -782,6 +806,30 @@ mod tests {
             "ShortcutUndoDelete",
             "ShortcutMultiSelect",
             "ShortcutHelpOverlay",
+        ];
+        for key in keys {
+            let zh = tr("zh-CN", key);
+            let en = tr("en-US", key);
+            assert!(!zh.is_empty() && zh != key, "missing zh for {key}");
+            assert!(!en.is_empty() && en != key, "missing en for {key}");
+        }
+    }
+
+    #[test]
+    fn density_and_click_behavior_keys_have_non_empty_zh_and_en_translations() {
+        let keys = [
+            "CardDensityLabel",
+            "DensityCompact",
+            "DensityStandard",
+            "DensityComfortable",
+            "ClickDisabled",
+            "ClickSinglePaste",
+            "ClickDoublePaste",
+            "ClickSingleCopy",
+            "ClickDoubleCopy",
+            "ChkCopyThenHide",
+            "ChkClearFiltersOnOpen",
+            "ChkScrollToTopOnOpen",
         ];
         for key in keys {
             let zh = tr("zh-CN", key);

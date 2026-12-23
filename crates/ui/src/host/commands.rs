@@ -187,8 +187,12 @@ pub(crate) fn copy_card(host: &Rc<RefCell<HostState>>, id: i64, plain: bool) {
         let _ = state.db.record_item_used(item.id);
         state.refresh_cards();
         play_copy_cue(&state.settings_mgr.settings);
-        let message = tr(&state.lang, "ToastCopied").to_string();
-        state.set_toast(message);
+        if state.settings_mgr.settings.copy_then_hide && !state.is_pinned {
+            state.hide_window_immediate();
+        } else {
+            let message = tr(&state.lang, "ToastCopied").to_string();
+            state.set_toast(message);
+        }
     }
 }
 
@@ -403,8 +407,12 @@ fn copy_card_snapshot(
         let _ = state.db.record_item_used(item.id);
         state.refresh_cards();
         play_copy_cue(&state.settings_mgr.settings);
-        let message = tr(&state.lang, "ToastCopied").to_string();
-        state.set_toast(message);
+        if state.settings_mgr.settings.copy_then_hide && !state.is_pinned {
+            state.hide_window_immediate();
+        } else {
+            let message = tr(&state.lang, "ToastCopied").to_string();
+            state.set_toast(message);
+        }
     }
 }
 
@@ -1780,6 +1788,18 @@ fn apply_setting_patch(state: &mut HostState, patch: SettingPatch) {
             state.selected_index = 0;
             state.list_scroll_y = 0.0;
             state.refresh_cards();
+        }
+        SettingPatch::CardDensity(value) => {
+            state.settings_mgr.settings.card_density = value;
+        }
+        SettingPatch::CopyThenHide(value) => {
+            state.settings_mgr.settings.copy_then_hide = value;
+        }
+        SettingPatch::ClearFiltersOnOpen(value) => {
+            state.settings_mgr.settings.clear_filters_on_open = value;
+        }
+        SettingPatch::ScrollToTopOnOpen(value) => {
+            state.settings_mgr.settings.scroll_to_top_on_open = value;
         }
         SettingPatch::IgnorePasswordManagers(value) => {
             state.settings_mgr.settings.ignore_password_managers = value;

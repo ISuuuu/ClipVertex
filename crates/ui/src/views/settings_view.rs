@@ -5,8 +5,8 @@ use std::path::Path;
 use domain::app_policy::normalize_process_name;
 use domain::i18n::{tr, tr_fmt1, tr_fmt2, tr_fmt3};
 use domain::models::{
-    AppPolicyFlags, AppPolicyOrigin, AppPolicyRule, BackdropMode, MonitorStrategy, ThemeKind,
-    WindowMode,
+    AppPolicyFlags, AppPolicyOrigin, AppPolicyRule, BackdropMode, CardClickBehavior, CardDensity,
+    MonitorStrategy, ThemeKind, WindowMode,
 };
 use domain::theme::{get_spec, Rgba};
 
@@ -572,6 +572,11 @@ enum CardRow<'a> {
         checked: bool,
         setting: BoolSetting,
     },
+    PatchToggle {
+        label: &'a str,
+        checked: bool,
+        command: UiCommand,
+    },
     Segmented(SegRowData<'a>),
     SliderWithPresets {
         label: &'a str,
@@ -700,6 +705,7 @@ fn row_height(row: &CardRow<'_>) -> f32 {
                 38.0
             }
         }
+        CardRow::PatchToggle { .. } => 38.0,
         CardRow::Segmented(seg) => {
             if seg.inline {
                 40.0
@@ -1128,6 +1134,7 @@ fn build_tab_cards<'a>(
         SettingsTab::Appearance => {
             let op_norm = domain::theme::normalize_window_opacity(s.window_opacity);
             let transp_pct = ((1.0 - op_norm) * 100.0).round().clamp(0.0, 85.0) as i32;
+            let click_behavior = s.effective_click_behavior();
             vec![
                 CardGroup {
                     title: tr(lang, "SettingsCardTheme"),
@@ -1188,6 +1195,107 @@ fn build_tab_cards<'a>(
                         checked: s.enable_sound_effects,
                         setting: BoolSetting::SoundEffects,
                     }],
+                },
+                CardGroup {
+                    title: tr(lang, "CardDensityLabel"),
+                    danger: false,
+                    rows: vec![seg_row(
+                        c,
+                        tr(lang, "CardDensityLabel"),
+                        inner_w,
+                        vec![
+                            (
+                                tr(lang, "DensityCompact"),
+                                s.card_density == CardDensity::Compact,
+                                UiCommand::UpdateSetting(SettingPatch::CardDensity(
+                                    CardDensity::Compact,
+                                )),
+                            ),
+                            (
+                                tr(lang, "DensityStandard"),
+                                s.card_density == CardDensity::Standard,
+                                UiCommand::UpdateSetting(SettingPatch::CardDensity(
+                                    CardDensity::Standard,
+                                )),
+                            ),
+                            (
+                                tr(lang, "DensityComfortable"),
+                                s.card_density == CardDensity::Comfortable,
+                                UiCommand::UpdateSetting(SettingPatch::CardDensity(
+                                    CardDensity::Comfortable,
+                                )),
+                            ),
+                        ],
+                    )],
+                },
+                CardGroup {
+                    title: tr(lang, "SettingsCardBehavior"),
+                    danger: false,
+                    rows: vec![
+                        seg_row(
+                            c,
+                            tr(lang, "DoubleClickTitle"),
+                            inner_w,
+                            vec![
+                                (
+                                    tr(lang, "ClickDisabled"),
+                                    click_behavior == CardClickBehavior::Disabled,
+                                    UiCommand::UpdateSetting(SettingPatch::DoubleClickAction(
+                                        CardClickBehavior::Disabled.as_str().to_string(),
+                                    )),
+                                ),
+                                (
+                                    tr(lang, "ClickSinglePaste"),
+                                    click_behavior == CardClickBehavior::SingleClickPaste,
+                                    UiCommand::UpdateSetting(SettingPatch::DoubleClickAction(
+                                        CardClickBehavior::SingleClickPaste.as_str().to_string(),
+                                    )),
+                                ),
+                                (
+                                    tr(lang, "ClickDoublePaste"),
+                                    click_behavior == CardClickBehavior::DoubleClickPaste,
+                                    UiCommand::UpdateSetting(SettingPatch::DoubleClickAction(
+                                        CardClickBehavior::DoubleClickPaste.as_str().to_string(),
+                                    )),
+                                ),
+                                (
+                                    tr(lang, "ClickSingleCopy"),
+                                    click_behavior == CardClickBehavior::SingleClickCopy,
+                                    UiCommand::UpdateSetting(SettingPatch::DoubleClickAction(
+                                        CardClickBehavior::SingleClickCopy.as_str().to_string(),
+                                    )),
+                                ),
+                                (
+                                    tr(lang, "ClickDoubleCopy"),
+                                    click_behavior == CardClickBehavior::DoubleClickCopy,
+                                    UiCommand::UpdateSetting(SettingPatch::DoubleClickAction(
+                                        CardClickBehavior::DoubleClickCopy.as_str().to_string(),
+                                    )),
+                                ),
+                            ],
+                        ),
+                        CardRow::PatchToggle {
+                            label: tr(lang, "ChkCopyThenHide"),
+                            checked: s.copy_then_hide,
+                            command: UiCommand::UpdateSetting(SettingPatch::CopyThenHide(
+                                !s.copy_then_hide,
+                            )),
+                        },
+                        CardRow::PatchToggle {
+                            label: tr(lang, "ChkClearFiltersOnOpen"),
+                            checked: s.clear_filters_on_open,
+                            command: UiCommand::UpdateSetting(SettingPatch::ClearFiltersOnOpen(
+                                !s.clear_filters_on_open,
+                            )),
+                        },
+                        CardRow::PatchToggle {
+                            label: tr(lang, "ChkScrollToTopOnOpen"),
+                            checked: s.scroll_to_top_on_open,
+                            command: UiCommand::UpdateSetting(SettingPatch::ScrollToTopOnOpen(
+                                !s.scroll_to_top_on_open,
+                            )),
+                        },
+                    ],
                 },
             ]
         }
@@ -1753,6 +1861,41 @@ fn draw_card_row(
                 progress,
             );
             st.push_hit(hit_r, UiCommand::ToggleSetting(*setting), true);
+        }
+
+        CardRow::PatchToggle {
+            label,
+            checked,
+            command,
+        } => {
+            let hit_r = RectF::new(card_r.x + 4.0, row_r.y + 2.0, card_r.w - 8.0, row_r.h - 4.0);
+            let hov = hover_pt
+                .map(|(px, py)| hit_r.contains(px, py))
+                .unwrap_or(false);
+            if hov {
+                c.fill_rounded(hit_r, 6.0, th.card_hover);
+            }
+            let text_w = (row_r.w - 46.0).max(20.0);
+            c.draw_text(
+                label,
+                RectF::new(row_r.x, row_r.y, text_w, row_r.h),
+                FontRole::Ui115,
+                th.text_primary,
+                TextAlign::Left,
+                true,
+            );
+            draw_switch(
+                c,
+                th,
+                RectF::new(
+                    row_r.right() - 34.0,
+                    row_r.y + (row_r.h - 18.0) * 0.5,
+                    32.0,
+                    18.0,
+                ),
+                if *checked { 1.0 } else { 0.0 },
+            );
+            st.push_hit(hit_r, command.clone(), true);
         }
 
         CardRow::Segmented(seg) => {
@@ -4046,6 +4189,41 @@ let ok = true;
             SettingPatch::MaxImageMb(4),
             SettingPatch::MaxImageMb(8),
             SettingPatch::MaxImageMb(16),
+        ] {
+            assert!(
+                out.hit_zones
+                    .iter()
+                    .any(|z| z.command == UiCommand::UpdateSetting(expected.clone())),
+                "missing setting patch {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn appearance_tab_emits_density_click_behavior_and_open_reset_patches() {
+        let _com = ComGuard::sta();
+        let gfx = GfxContext::new().expect("gfx");
+        let settings = AppSettings::default();
+        let stats = DbStats::default();
+        let model = settings_model(&settings, &stats, "zh-CN", SettingsTab::Appearance);
+        let mut out = FrameLayoutOutput::default();
+        gfx.render_offscreen_rgba(SETTINGS_WIN_DIP_W as u32, 1000, 1.0, |c| {
+            render_settings_window(c, &model, &mut out, SETTINGS_WIN_DIP_W, 1000.0, None);
+        })
+        .expect("render appearance tab");
+
+        for expected in [
+            SettingPatch::CardDensity(CardDensity::Compact),
+            SettingPatch::CardDensity(CardDensity::Standard),
+            SettingPatch::CardDensity(CardDensity::Comfortable),
+            SettingPatch::DoubleClickAction("Disabled".to_string()),
+            SettingPatch::DoubleClickAction("SingleClickPaste".to_string()),
+            SettingPatch::DoubleClickAction("DoubleClickPaste".to_string()),
+            SettingPatch::DoubleClickAction("SingleClickCopy".to_string()),
+            SettingPatch::DoubleClickAction("DoubleClickCopy".to_string()),
+            SettingPatch::CopyThenHide(true),
+            SettingPatch::ClearFiltersOnOpen(true),
+            SettingPatch::ScrollToTopOnOpen(true),
         ] {
             assert!(
                 out.hit_zones
