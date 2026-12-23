@@ -87,6 +87,24 @@ fn report_startup_error(log_path: &std::path::Path, message: &str, silent: bool)
     }
 }
 
+fn apply_pending_restore_on_startup(storage_dir: &std::path::Path, log_path: &std::path::Path) {
+    match domain::profile_backup::apply_pending_restore_if_present(storage_dir) {
+        Ok(true) => {
+            append_crash_log(
+                log_path,
+                "Applied staged full backup from .pending_restore before opening database.",
+            );
+        }
+        Ok(false) => {}
+        Err(err) => {
+            append_crash_log(
+                log_path,
+                &format!("Failed to apply staged full backup from .pending_restore: {err}"),
+            );
+        }
+    }
+}
+
 /// Loads the embedded named icon resource `APP_ICON`.
 fn load_app_icon() -> Option<HICON> {
     unsafe {
@@ -155,6 +173,10 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::FAILURE;
     }
 
+    // Runs after acquiring the single-instance guard so a second launch cannot
+    // race the running instance's database files.
+    apply_pending_restore_on_startup(&storage_dir, &crash_log);
+
     let config = HostRuntimeConfig {
         self_test,
         start_silent,
@@ -176,7 +198,24 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{append_crash_log, MAX_CRASH_ENTRY_BYTES, MAX_CRASH_LOG_BYTES};
+    use super::{
+        append_crash_log, apply_pending_restore_on_startup, MAX_CRASH_ENTRY_BYTES,
+        MAX_CRASH_LOG_BYTES,
+    };
+
+    fn unique_temp_dir(label: &str) -> std::path::PathBuf {
+        let unique = format!(
+            "clipvertex_{label}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let root = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&root).expect("create temp root");
+        root
+    }
 
     #[test]
     fn append_crash_log_creates_missing_parent_and_appends() {
@@ -236,6 +275,62 @@ mod tests {
         assert!(rotated.len() < 9000);
         assert!(rotated.contains("测"));
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apply_pending_restore_on_startup_is_noop_when_absent() {
+        let root = unique_temp_dir("pending_restore_noop");
+        let log_path = root.join("crash.log");
+
+        apply_pending_restore_on_startup(&root, &log_path);
+
+        assert!(!log_path.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apply_pending_restore_on_startup_logs_error_and_preserves_live_db() {
+        let root = unique_temp_dir("pending_restore_err");
+        let log_path = root.join("crash.log");
+        let live_db = root.join("clipboard.db");
+        let pending_dir = root.join(".pending_restore");
+        std::fs::create_dir_all(&pending_dir).expect("create pending dir");
+        std::fs::write(&live_db, b"existing-live-db").expect("write live db");
+        std::fs::write(pending_dir.join("clipboard.db"), b"not-a-sqlite-db")
+            .expect("write invalid pending db");
+
+        apply_pending_restore_on_startup(&root, &log_path);
+
+        assert_eq!(
+            std::fs::read(&live_db).expect("read live db"),
+            b"existing-live-db"
+        );
+        let log = std::fs::read_to_string(&log_path).expect("error logged");
+        assert!(log.contains("Failed to apply staged full backup"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apply_pending_restore_on_startup_applies_valid_snapshot_and_logs() {
+        let root = unique_temp_dir("pending_restore_ok");
+        let log_path = root.join("crash.log");
+        let pending_dir = root.join(".pending_restore");
+        std::fs::create_dir_all(&pending_dir).expect("create pending dir");
+
+        let pending_db_svc =
+            domain::database::DatabaseService::open(&pending_dir).expect("open pending db");
+        pending_db_svc
+            .checkpoint_truncate()
+            .expect("checkpoint pending db");
+        drop(pending_db_svc);
+
+        apply_pending_restore_on_startup(&root, &log_path);
+
+        assert!(root.join("clipboard.db").is_file());
+        assert!(!pending_dir.exists());
+        let log = std::fs::read_to_string(&log_path).expect("restore logged");
+        assert!(log.contains("Applied staged full backup"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }
