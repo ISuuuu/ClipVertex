@@ -16,6 +16,14 @@ use crate::views::ViewCtx;
 pub const CENTERED_CARD_H: f32 = 114.0;
 pub const CENTERED_CARD_GAP: f32 = 10.0;
 
+pub fn centered_card_height_for_density(density: domain::models::CardDensity) -> f32 {
+    match density {
+        domain::models::CardDensity::Compact => 84.0,
+        domain::models::CardDensity::Standard => CENTERED_CARD_H,
+        domain::models::CardDensity::Comfortable => 156.0,
+    }
+}
+
 /// Computes the responsive card grid column count (1..=4) for Centered mode.
 pub fn centered_grid_cols(dip_w: f32) -> usize {
     if dip_w < 640.0 {
@@ -479,7 +487,7 @@ fn render_centered_inner(
     let cols = centered_grid_cols(dip_w);
     let gap = CENTERED_CARD_GAP;
     let col_w = (dip_w - pad * 2.0 - gap * (cols.saturating_sub(1) as f32)) / cols as f32;
-    let card_h = CENTERED_CARD_H;
+    let card_h = centered_card_height_for_density(st.settings.card_density);
     let rows = st.cards.len().div_ceil(cols);
     let total_h = rows as f32 * (card_h + gap) + 12.0;
     st.list_max_scroll = (total_h - grid_r.h).max(0.0);
@@ -981,5 +989,18 @@ mod tests {
                 "expected backdrop + close button OverlayCancel hit zones for {lang}, got {cancel_count}"
             );
         }
+    }
+
+    #[test]
+    fn centered_card_height_scales_monotonically_with_density() {
+        use domain::models::CardDensity;
+        let compact = centered_card_height_for_density(CardDensity::Compact);
+        let standard = centered_card_height_for_density(CardDensity::Standard);
+        let comfortable = centered_card_height_for_density(CardDensity::Comfortable);
+        assert_eq!(compact, 84.0);
+        assert_eq!(standard, CENTERED_CARD_H);
+        assert_eq!(standard, 114.0);
+        assert_eq!(comfortable, 156.0);
+        assert!(compact < standard && standard < comfortable);
     }
 }

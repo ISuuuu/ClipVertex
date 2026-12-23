@@ -16,41 +16,105 @@ use crate::views::ViewCtx;
 
 pub const SIDEBAR_CARD_GAP: f32 = 8.0;
 
-pub fn card_height_sidebar(item: &CardViewItem) -> f32 {
-    if item.is_image() {
-        if item.has_ocr_text() {
-            144.0
-        } else {
-            124.0
-        }
-    } else if item.is_file() {
-        78.0
-    } else if domain::card_meta::parse_color_swatch(&item.content).is_some() {
-        86.0
-    } else if item.sensitive.is_some()
-        || domain::card_meta::extract_single_line_url(&item.content).is_some()
-    {
-        76.0
-    } else if item.is_code() {
-        110.0
-    } else {
-        let mut visual_lines = 0usize;
-        for line in item.content.lines() {
-            let units: f32 = line
-                .chars()
-                .map(|ch| if ch.is_ascii() { 1.0 } else { 1.85 })
-                .sum();
-            visual_lines += (units / 42.0).ceil().max(1.0) as usize;
-            if visual_lines >= 3 {
-                break;
-            }
-        }
-        match visual_lines.max(1) {
-            1 => 70.0,
-            2 => 86.0,
-            _ => 104.0,
+fn sidebar_visual_lines(content: &str, max_lines: usize) -> usize {
+    let mut visual_lines = 0usize;
+    for line in content.lines() {
+        let units: f32 = line
+            .chars()
+            .map(|ch| if ch.is_ascii() { 1.0 } else { 1.85 })
+            .sum();
+        visual_lines += (units / 42.0).ceil().max(1.0) as usize;
+        if visual_lines >= max_lines {
+            break;
         }
     }
+    visual_lines.max(1).min(max_lines)
+}
+
+pub fn card_height_sidebar_for_density(
+    item: &CardViewItem,
+    density: domain::models::CardDensity,
+) -> f32 {
+    use domain::models::CardDensity;
+    match density {
+        CardDensity::Compact => {
+            if item.is_image() {
+                if item.has_ocr_text() {
+                    96.0
+                } else {
+                    84.0
+                }
+            } else if item.is_file() {
+                76.0
+            } else if domain::card_meta::parse_color_swatch(&item.content).is_some() {
+                82.0
+            } else if item.sensitive.is_some()
+                || domain::card_meta::extract_single_line_url(&item.content).is_some()
+            {
+                70.0
+            } else if item.is_code() {
+                84.0
+            } else {
+                64.0
+            }
+        }
+        CardDensity::Standard => {
+            if item.is_image() {
+                if item.has_ocr_text() {
+                    144.0
+                } else {
+                    124.0
+                }
+            } else if item.is_file() {
+                78.0
+            } else if domain::card_meta::parse_color_swatch(&item.content).is_some() {
+                86.0
+            } else if item.sensitive.is_some()
+                || domain::card_meta::extract_single_line_url(&item.content).is_some()
+            {
+                76.0
+            } else if item.is_code() {
+                110.0
+            } else {
+                match sidebar_visual_lines(&item.content, 3) {
+                    1 => 70.0,
+                    2 => 86.0,
+                    _ => 104.0,
+                }
+            }
+        }
+        CardDensity::Comfortable => {
+            if item.is_image() {
+                if item.has_ocr_text() {
+                    164.0
+                } else {
+                    146.0
+                }
+            } else if item.is_file() {
+                122.0
+            } else if domain::card_meta::parse_color_swatch(&item.content).is_some() {
+                100.0
+            } else if item.sensitive.is_some()
+                || domain::card_meta::extract_single_line_url(&item.content).is_some()
+            {
+                90.0
+            } else if item.is_code() {
+                142.0
+            } else {
+                match sidebar_visual_lines(&item.content, 5) {
+                    1 => 78.0,
+                    2 => 94.0,
+                    3 => 110.0,
+                    4 => 124.0,
+                    _ => 136.0,
+                }
+            }
+        }
+    }
+}
+
+pub fn card_height_sidebar(item: &CardViewItem) -> f32 {
+    card_height_sidebar_for_density(item, domain::models::CardDensity::Standard)
 }
 
 pub fn render_sidebar(
@@ -495,10 +559,11 @@ fn draw_sidebar_clipboard(
     // Virtualized Card List
     let list_r = RectF::new(area.x, y, area.w, (area.y + area.h - y).max(40.0));
     let gap = SIDEBAR_CARD_GAP;
+    let density = st.settings.card_density;
     let total_h: f32 = st
         .cards
         .iter()
-        .map(|it| card_height_sidebar(it) + gap)
+        .map(|it| card_height_sidebar_for_density(it, density) + gap)
         .sum::<f32>()
         + 10.0;
     st.list_max_scroll = (total_h - list_r.h).max(0.0);
@@ -510,7 +575,7 @@ fn draw_sidebar_clipboard(
     let card_w = list_r.w - pad * 2.0;
     let count = st.cards.len();
     for idx in 0..count {
-        let ch = card_height_sidebar(&st.cards[idx]);
+        let ch = card_height_sidebar_for_density(&st.cards[idx], density);
         let next_y = cur_y + ch + gap;
         if cur_y > list_r.y + list_r.h + 20.0 {
             break;
@@ -2125,5 +2190,116 @@ mod tests {
                 "expected backdrop + close button OverlayCancel hit zones for {lang}, got {cancel_count}"
             );
         }
+    }
+
+    #[test]
+    fn card_height_sidebar_scales_monotonically_with_density() {
+        use crate::contracts::SensitiveView;
+        use domain::models::{CardDensity, ItemType, OcrStatus};
+
+        let make_item = |item_type: ItemType,
+                         content: &str,
+                         ocr_text: &str,
+                         sensitive: Option<SensitiveView>| {
+            CardViewItem {
+                id: 1,
+                item_type,
+                content: content.to_string(),
+                summary: content.to_string(),
+                source_app: "Test".to_string(),
+                created_at: "2026-01-01T00:00:00".to_string(),
+                is_pinned: false,
+                is_favorite: false,
+                char_count: content.chars().count() as i64,
+                custom_tag: String::new(),
+                ocr_text: ocr_text.to_string(),
+                note: String::new(),
+                full_image_path: String::new(),
+                full_source_icon_path: String::new(),
+                is_ocr_keyword_matched: false,
+                sensitive,
+                sha256: String::new(),
+                ocr_status: OcrStatus::Done,
+            }
+        };
+
+        let cases = [
+            make_item(ItemType::Image, "", "hello ocr", None),
+            make_item(ItemType::Image, "", "", None),
+            make_item(ItemType::File, "C:\\a.txt\nC:\\b.txt", "", None),
+            make_item(ItemType::Text, "#3b82f6", "", None),
+            make_item(
+                ItemType::Text,
+                "sk-1234567890",
+                "",
+                Some(SensitiveView {
+                    badge_key: "MaskTagApiKey".to_string(),
+                    masked_text: "sk-***7890".to_string(),
+                }),
+            ),
+            make_item(ItemType::Text, "https://example.com/path", "", None),
+            make_item(ItemType::Code, "fn main() {}", "", None),
+            make_item(ItemType::Text, "single line", "", None),
+            make_item(ItemType::Text, "line1\nline2", "", None),
+            make_item(ItemType::Text, "line1\nline2\nline3", "", None),
+            make_item(ItemType::Text, "l1\nl2\nl3\nl4\nl5", "", None),
+        ];
+
+        for item in &cases {
+            let compact = card_height_sidebar_for_density(item, CardDensity::Compact);
+            let standard = card_height_sidebar_for_density(item, CardDensity::Standard);
+            let comfortable = card_height_sidebar_for_density(item, CardDensity::Comfortable);
+            assert_eq!(standard, card_height_sidebar(item));
+            assert!(
+                compact < standard && standard < comfortable,
+                "expected compact < standard < comfortable for {:?} ({:?}): {compact} < {standard} < {comfortable}",
+                item.item_type,
+                item.content
+            );
+        }
+
+        // Exact Standard compatibility checks
+        assert_eq!(card_height_sidebar(&cases[0]), 144.0);
+        assert_eq!(card_height_sidebar(&cases[1]), 124.0);
+        assert_eq!(card_height_sidebar(&cases[2]), 78.0);
+        assert_eq!(card_height_sidebar(&cases[3]), 86.0);
+        assert_eq!(card_height_sidebar(&cases[4]), 76.0);
+        assert_eq!(card_height_sidebar(&cases[5]), 76.0);
+        assert_eq!(card_height_sidebar(&cases[6]), 110.0);
+        assert_eq!(card_height_sidebar(&cases[7]), 70.0);
+        assert_eq!(card_height_sidebar(&cases[8]), 86.0);
+        assert_eq!(card_height_sidebar(&cases[9]), 104.0);
+        assert_eq!(
+            card_height_sidebar_for_density(&cases[0], CardDensity::Compact),
+            96.0
+        );
+        assert_eq!(
+            card_height_sidebar_for_density(&cases[1], CardDensity::Compact),
+            84.0
+        );
+        assert_eq!(
+            card_height_sidebar_for_density(&cases[2], CardDensity::Compact),
+            76.0
+        );
+        assert_eq!(
+            card_height_sidebar_for_density(&cases[7], CardDensity::Compact),
+            64.0
+        );
+        assert_eq!(
+            card_height_sidebar_for_density(&cases[0], CardDensity::Comfortable),
+            164.0
+        );
+        assert_eq!(
+            card_height_sidebar_for_density(&cases[1], CardDensity::Comfortable),
+            146.0
+        );
+        assert_eq!(
+            card_height_sidebar_for_density(&cases[2], CardDensity::Comfortable),
+            122.0
+        );
+        assert_eq!(
+            card_height_sidebar_for_density(&cases[10], CardDensity::Comfortable),
+            136.0
+        );
     }
 }
