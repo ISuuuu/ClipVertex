@@ -901,4 +901,85 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn centered_shortcut_help_overlay_renders_in_zh_and_en_with_cancel_hit_zone() {
+        let _com = win::com::ComGuard::sta();
+        let gfx = GfxContext::new().expect("gfx");
+        let settings = AppSettings {
+            window_mode: domain::models::WindowMode::Centered,
+            hotkey_modifiers: "Ctrl+Alt".to_string(),
+            hotkey_key: "C".to_string(),
+            ..Default::default()
+        };
+        let stats = DbStats::default();
+        let empty = TextBufferView::default();
+
+        for lang in ["zh-CN", "en-US"] {
+            let model = UiRenderModel {
+                settings: &settings,
+                lang,
+                cards: &[],
+                custom_tags: &[],
+                stats: &stats,
+                paste_queue: &[],
+                external_batch_items: &[],
+                revealed_masks: &[],
+                active_category: "all",
+                selected_index: 0,
+                hovered_card_idx: None,
+                hovered_card_rect: None,
+                multi_select_mode: false,
+                selected_card_ids: &[],
+                external_batch_active: false,
+                sidebar_view: SidebarView::Clipboard,
+                settings_tab: crate::contracts::SettingsTab::General,
+                overlay: ActiveOverlay::ShortcutHelp,
+                focused: FocusedField::None,
+                is_pinned: false,
+                search_input: empty,
+                scratchpad_input: empty,
+                scratchpad_expanded: false,
+                blacklist_input: empty,
+                add_tag_name: empty,
+                add_tag_icon: empty,
+                add_tag_template: empty,
+                list_scroll_y: 0.0,
+                list_max_scroll: 0.0,
+                settings_scroll_y: 0.0,
+                settings_max_scroll: 0.0,
+                actions_scroll_y: 0.0,
+                actions_max_scroll: 0.0,
+                pills_scroll_x: 0.0,
+                pills_max_scroll_x: 0.0,
+                dragging_slider: None,
+                slider_track_rect: RectF::default(),
+                brightness: 100,
+                volume: 50,
+                vol_muted: false,
+                media: MediaView::default(),
+                memory_text: "12 MB",
+                toast: None,
+                lan: None,
+                ocr_backfill_progress: None,
+                update: UpdateView::default(),
+                switch_anims: &[],
+                caret_anchor_dip: (0.0, 0.0),
+            };
+            let mut out = FrameLayoutOutput::default();
+            gfx.render_offscreen_rgba(860, 580, 1.0, |c| {
+                render_centered(c, &model, &mut out, 860.0, 580.0, None);
+            })
+            .expect("render centered shortcut help overlay");
+            let cancel_count = out
+                .hit_zones
+                .iter()
+                .filter(|z| z.command == UiCommand::OverlayCancel)
+                .count();
+            assert!(
+                cancel_count >= 2,
+                "expected backdrop + close button OverlayCancel hit zones for {lang}, got {cancel_count}"
+            );
+        }
+    }
 }

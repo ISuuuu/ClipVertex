@@ -308,6 +308,20 @@ fn lookup_zh(key: &str) -> Option<&'static str> {
         "NoteDialogPlaceholder" => "备注（留空清除）",
         "ToastNoteSaved" => "备注已保存",
         "ToastNoteCleared" => "备注已清除",
+        "ShortcutHelpTitle" => "快捷键速查",
+        "ShortcutHelpCloseHint" => "按 Esc 或点击空白处关闭",
+        "ShortcutWakePanel" => "唤出/收起面板",
+        "ShortcutPaste" => "贴入选中项",
+        "ShortcutPastePlain" => "纯文本贴入",
+        "ShortcutCopy" => "复制选中项",
+        "ShortcutSearch" => "聚焦搜索",
+        "ShortcutPreview" => "切换预览",
+        "ShortcutEditNote" => "编辑备注",
+        "ShortcutPinCard" => "置顶/取消",
+        "ShortcutDelete" => "删除记录",
+        "ShortcutUndoDelete" => "撤销删除",
+        "ShortcutMultiSelect" => "全选/多选",
+        "ShortcutHelpOverlay" => "快捷键速查",
         _ => return None,
     })
 }
@@ -586,6 +600,20 @@ fn lookup_en(key: &str) -> Option<&'static str> {
         "NoteDialogPlaceholder" => "Note (leave empty to clear)",
         "ToastNoteSaved" => "Note saved",
         "ToastNoteCleared" => "Note cleared",
+        "ShortcutHelpTitle" => "Keyboard Shortcuts",
+        "ShortcutHelpCloseHint" => "Press Esc or click outside to close",
+        "ShortcutWakePanel" => "Toggle panel",
+        "ShortcutPaste" => "Paste item",
+        "ShortcutPastePlain" => "Paste plain text",
+        "ShortcutCopy" => "Copy item",
+        "ShortcutSearch" => "Search",
+        "ShortcutPreview" => "Toggle preview",
+        "ShortcutEditNote" => "Edit note",
+        "ShortcutPinCard" => "Pin / Unpin",
+        "ShortcutDelete" => "Delete item",
+        "ShortcutUndoDelete" => "Undo delete",
+        "ShortcutMultiSelect" => "Select all",
+        "ShortcutHelpOverlay" => "Shortcut help",
         _ => return None,
     })
 }
@@ -678,6 +706,32 @@ mod tests {
             "BtnChangeWallpaper",
             "BtnBack",
             "UpdateReleaseNotesTitle",
+        ];
+        for key in keys {
+            let zh = tr("zh-CN", key);
+            let en = tr("en-US", key);
+            assert!(!zh.is_empty() && zh != key, "missing zh for {key}");
+            assert!(!en.is_empty() && en != key, "missing en for {key}");
+        }
+    }
+
+    #[test]
+    fn shortcut_help_keys_have_non_empty_zh_and_en_translations() {
+        let keys = [
+            "ShortcutHelpTitle",
+            "ShortcutHelpCloseHint",
+            "ShortcutWakePanel",
+            "ShortcutPaste",
+            "ShortcutPastePlain",
+            "ShortcutCopy",
+            "ShortcutSearch",
+            "ShortcutPreview",
+            "ShortcutEditNote",
+            "ShortcutPinCard",
+            "ShortcutDelete",
+            "ShortcutUndoDelete",
+            "ShortcutMultiSelect",
+            "ShortcutHelpOverlay",
         ];
         for key in keys {
             let zh = tr("zh-CN", key);

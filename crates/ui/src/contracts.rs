@@ -64,6 +64,7 @@ pub enum ActiveOverlay {
     AddTag,
     CenteredSettings,
     Update,
+    ShortcutHelp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
