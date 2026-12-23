@@ -21,6 +21,132 @@ pub fn normalize_process_name(raw: &str) -> String {
     lower.strip_suffix(".exe").unwrap_or(&lower).to_string()
 }
 
+/// Resolves a clean human-readable application name from a process name and a
+/// potentially noisy window title (`ClipboardItems.SourceApp`).
+///
+/// Historical records store `GetWindowTextW` (e.g.
+/// `"100.64.2.1和另外8个页面 - 个人 - Microsoft Edge"`). This helper maps well-known
+/// processes directly, otherwise extracts the trailing app segment from a
+/// title or falls back to the normalized process name.
+pub fn friendly_app_name(process_name: &str, raw_source_app: &str) -> String {
+    let key = normalize_process_name(process_name);
+    if let Some(known) = known_app_display_name(&key) {
+        return known.to_string();
+    }
+    let trimmed = raw_source_app.trim();
+    if trimmed.is_empty() {
+        return key;
+    }
+    // Windows window titles commonly follow `<document/tab> - <app>`.
+    let candidate = [" - ", " — ", " – "]
+        .iter()
+        .filter_map(|sep| trimmed.rfind(sep).map(|idx| idx + sep.len()))
+        .max()
+        .map(|start| trimmed[start..].trim())
+        .filter(|seg| !seg.is_empty())
+        .unwrap_or(trimmed);
+    if is_noisy_window_title(candidate) {
+        if !key.is_empty() {
+            key
+        } else {
+            trimmed.to_string()
+        }
+    } else {
+        candidate.to_string()
+    }
+}
+
+fn is_noisy_window_title(s: &str) -> bool {
+    if s.is_empty() || s.chars().count() > 36 {
+        return true;
+    }
+    let lower = s.to_ascii_lowercase();
+    if lower.contains("://")
+        || s.contains("和另外")
+        || (lower.contains("more page") && lower.contains(" and "))
+    {
+        return true;
+    }
+    // Reject bare IP/port strings such as `100.64.2.1` or `127.0.0.1:8080`.
+    s.bytes()
+        .all(|b| b.is_ascii_digit() || b == b'.' || b == b':')
+}
+
+fn known_app_display_name(normalized_proc: &str) -> Option<&'static str> {
+    match normalized_proc {
+        "msedge" => Some("Microsoft Edge"),
+        "chrome" => Some("Google Chrome"),
+        "firefox" => Some("Firefox"),
+        "brave" => Some("Brave"),
+        "opera" => Some("Opera"),
+        "vivaldi" => Some("Vivaldi"),
+        "arc" => Some("Arc"),
+        "code" => Some("Visual Studio Code"),
+        "cursor" => Some("Cursor"),
+        "devenv" => Some("Visual Studio"),
+        "zed" => Some("Zed"),
+        "sublime_text" => Some("Sublime Text"),
+        "idea64" => Some("IntelliJ IDEA"),
+        "pycharm64" => Some("PyCharm"),
+        "webstorm64" => Some("WebStorm"),
+        "goland64" => Some("GoLand"),
+        "rustrover64" => Some("RustRover"),
+        "rider64" => Some("Rider"),
+        "clion64" => Some("CLion"),
+        "notepad" => Some("Notepad"),
+        "notepad++" => Some("Notepad++"),
+        "explorer" => Some("File Explorer"),
+        "windowsterminal" => Some("Windows Terminal"),
+        "powershell" | "pwsh" => Some("PowerShell"),
+        "cmd" => Some("Command Prompt"),
+        "mintty" | "git-bash" => Some("Git Bash"),
+        "winword" => Some("Microsoft Word"),
+        "excel" => Some("Microsoft Excel"),
+        "powerpnt" => Some("Microsoft PowerPoint"),
+        "onenote" => Some("OneNote"),
+        "outlook" => Some("Outlook"),
+        "wps" => Some("WPS Office"),
+        "et" => Some("WPS Spreadsheets"),
+        "wpp" => Some("WPS Presentation"),
+        "wechat" | "weixin" | "wechatappex" => Some("WeChat"),
+        "qq" => Some("QQ"),
+        "tim" => Some("TIM"),
+        "dingtalk" => Some("DingTalk"),
+        "feishu" | "lark" => Some("Feishu"),
+        "telegram" => Some("Telegram"),
+        "discord" => Some("Discord"),
+        "slack" => Some("Slack"),
+        "thunderbird" => Some("Thunderbird"),
+        "keepass" => Some("KeePass"),
+        "keepassxc" => Some("KeePassXC"),
+        "1password" => Some("1Password"),
+        "bitwarden" => Some("Bitwarden"),
+        "mstsc" => Some("Remote Desktop"),
+        "obsidian" => Some("Obsidian"),
+        "notion" => Some("Notion"),
+        "typora" => Some("Typora"),
+        "postman" => Some("Postman"),
+        "apifox" => Some("Apifox"),
+        "navicat" => Some("Navicat"),
+        "dbeaver" => Some("DBeaver"),
+        "mobaxterm" => Some("MobaXterm"),
+        "xshell" => Some("Xshell"),
+        "finalshell" => Some("FinalShell"),
+        "putty" => Some("PuTTY"),
+        "snippingtool" | "screenclippinghost" => Some("Snipping Tool"),
+        "snipaste" => Some("Snipaste"),
+        "pixpin" => Some("PixPin"),
+        "acrobat" | "acrord32" => Some("Adobe Acrobat"),
+        "sumatrapdf" => Some("SumatraPDF"),
+        "calc" | "calculatorapp" => Some("Calculator"),
+        "spotify" => Some("Spotify"),
+        "cloudmusic" => Some("NetEase Cloud Music"),
+        "qqmusic" => Some("QQ Music"),
+        "vlc" => Some("VLC"),
+        _ => None,
+    }
+}
+
 /// Thread-safe, poison-tolerant in-memory cache of per-application policies.
 #[derive(Debug, Default)]
 pub struct AppPolicyCache {
@@ -297,5 +423,27 @@ mod tests {
         cache.replace_all(&[rule("vault.exe", AppPolicyFlags::BLOCK_WAKE)]);
         assert!(!cache.blocks_capture("vault"));
         assert!(cache.blocks_wake("vault"));
+    }
+
+    #[test]
+    fn friendly_app_name_cleans_window_titles_and_maps_known_apps() {
+        assert_eq!(
+            friendly_app_name("msedge.exe", "100.64.2.1和另外8个页面-个人-microsoft edge"),
+            "Microsoft Edge"
+        );
+        assert_eq!(
+            friendly_app_name(r"C:\Program Files\VS Code\Code.exe", "main.rs - ClipVertex"),
+            "Visual Studio Code"
+        );
+        assert_eq!(
+            friendly_app_name("myeditor.exe", "notes.md - MyEditor"),
+            "MyEditor"
+        );
+        assert_eq!(friendly_app_name("mytool.exe", "My Tool"), "My Tool");
+        assert_eq!(friendly_app_name("weirdapp.exe", "100.64.2.1"), "weirdapp");
+        assert_eq!(
+            friendly_app_name("browserx.exe", "https://example.com/login"),
+            "browserx"
+        );
     }
 }

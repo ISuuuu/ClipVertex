@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use domain::app_policy::normalize_process_name;
+use domain::app_policy::{friendly_app_name, normalize_process_name};
 use domain::i18n::{tr, tr_fmt1, tr_fmt2, tr_fmt3};
 use domain::models::{
     AppPolicyFlags, AppPolicyOrigin, AppPolicyRule, BackdropMode, CardClickBehavior, CardDensity,
@@ -766,8 +766,8 @@ fn merged_app_policy_rules(
         map.insert(
             key.clone(),
             AppPolicyRule {
+                display_name: friendly_app_name(&key, &rule.display_name),
                 process_name: key,
-                display_name: rule.display_name.trim().to_string(),
                 flags: AppPolicyFlags::from_bits_truncate(rule.flags.bits()),
                 origin: rule.origin,
                 updated_at: rule.updated_at.clone(),
@@ -779,15 +779,16 @@ fn merged_app_policy_rules(
         if key.is_empty() {
             continue;
         }
+        let cleaned_display = friendly_app_name(&key, raw_display);
         map.entry(key.clone())
             .and_modify(|existing| {
-                if existing.display_name.is_empty() && !raw_display.trim().is_empty() {
-                    existing.display_name = raw_display.trim().to_string();
+                if existing.display_name.is_empty() && !cleaned_display.is_empty() {
+                    existing.display_name = cleaned_display.clone();
                 }
             })
             .or_insert_with(|| AppPolicyRule {
                 process_name: key,
-                display_name: raw_display.trim().to_string(),
+                display_name: cleaned_display,
                 flags: AppPolicyFlags::NONE,
                 origin: AppPolicyOrigin::User,
                 updated_at: String::new(),
