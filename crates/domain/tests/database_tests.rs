@@ -1477,3 +1477,300 @@ fn restore_items_and_backup_merge_preserve_note() {
     assert_eq!(merged.len(), 1);
     assert_eq!(merged[0].note, "备份导入备注");
 }
+
+#[test]
+fn fts5_is_enabled_and_matches_all_indexed_columns_source_app_and_short_fallback() {
+    let dir = TempDir::new("fts5_match_all");
+    let db = DatabaseService::open(&dir).expect("open db");
+    assert!(
+        db.is_fts5_enabled(),
+        "rusqlite bundled should enable FTS5 trigram"
+    );
+    db.clear_all().expect("clear seed");
+
+    let mut content_item = text_item("剪贴板高性能搜索引擎 rust-engine", "普通摘要");
+    content_item.source_app = "VisualStudioCode".to_string();
+    content_item.custom_tag = "核心模块标签".to_string();
+    content_item.note = "生产发布备注清单".to_string();
+    db.insert_item(&mut content_item).expect("insert content");
+
+    let mut ocr_item = ClipboardItem {
+        item_type: ItemType::Image,
+        content: "images/fts-ocr.png".to_string(),
+        summary: "发票截图概览".to_string(),
+        source_app: "Snipaste".to_string(),
+        ocr_text: "增值税电子发票金额汇总".to_string(),
+        ocr_status: OcrStatus::Done,
+        ..Default::default()
+    };
+    db.insert_item(&mut ocr_item).expect("insert ocr");
+
+    // 3+ char hits across Content, Summary, OcrText, CustomTag, Note, SourceApp.
+    for (query, expected_id, label) in [
+        ("高性能搜索", content_item.id, "content zh"),
+        (
+            "RUST-ENGINE",
+            content_item.id,
+            "content en case-insensitive",
+        ),
+        ("发票截图概览", ocr_item.id, "summary zh"),
+        ("电子发票金", ocr_item.id, "ocr zh"),
+        ("核心模块", content_item.id, "custom_tag zh"),
+        ("发布备注清", content_item.id, "note zh"),
+        ("VisualStudio", content_item.id, "source_app en"),
+        ("Snipaste", ocr_item.id, "source_app en ocr item"),
+    ] {
+        let hits = db
+            .get_items(query, &CategoryFilter::All, 20)
+            .unwrap_or_else(|e| panic!("query {label} failed: {e}"));
+        assert_eq!(hits.len(), 1, "expected 1 hit for {label} ({query})");
+        assert_eq!(hits[0].id, expected_id, "wrong item for {label}");
+    }
+
+    // Verify OCR keyword match flag is still populated when FTS5 matches OcrText.
+    let ocr_hits = db
+        .get_items("电子发票", &CategoryFilter::All, 20)
+        .expect("ocr hit flag");
+    assert_eq!(ocr_hits.len(), 1);
+    assert!(ocr_hits[0].is_ocr_keyword_matched);
+
+    // 1-2 char terms must fall back to LIKE and still match.
+    for (query, expected_id, label) in [
+        ("搜索", content_item.id, "2-char zh"),
+        ("发", ocr_item.id, "1-char zh"),
+        ("ru", content_item.id, "2-char en"),
+        ("Sn", ocr_item.id, "2-char source_app"),
+    ] {
+        let hits = db
+            .get_items(query, &CategoryFilter::All, 20)
+            .unwrap_or_else(|e| panic!("fallback query {label} failed: {e}"));
+        assert!(
+            hits.iter().any(|i| i.id == expected_id),
+            "expected fallback hit for {label} ({query})"
+        );
+    }
+
+    // Shortcut filter syntax remains composable with FTS5 terms.
+    let combined = db
+        .get_items(
+            "@visual #核心模块 /rust-engine/ 高性能",
+            &CategoryFilter::All,
+            20,
+        )
+        .expect("combined fts5 query");
+    assert_eq!(combined.len(), 1);
+    assert_eq!(combined[0].id, content_item.id);
+}
+
+#[test]
+fn fts5_escapes_special_syntax_characters_safely() {
+    let dir = TempDir::new("fts5_escape");
+    let db = DatabaseService::open(&dir).expect("open db");
+    db.clear_all().expect("clear seed");
+
+    let mut quoted = text_item(r#"say "hello" OR "world""#, "quoted");
+    db.insert_item(&mut quoted).expect("insert quoted");
+
+    let mut ops = text_item("alpha-beta AND gamma*delta NOT (omega)", "ops");
+    db.insert_item(&mut ops).expect("insert ops");
+
+    // Raw FTS5 operators/punctuation must be treated as literal phrase chars.
+    let q_hit = db
+        .get_items(r#""hello""#, &CategoryFilter::All, 20)
+        .expect("double quote search");
+    assert_eq!(q_hit.len(), 1);
+    assert_eq!(q_hit[0].id, quoted.id);
+
+    let or_hit = db
+        .get_items(r#""hello" OR "world""#, &CategoryFilter::All, 20)
+        .expect("OR phrase search");
+    assert_eq!(or_hit.len(), 1);
+    assert_eq!(or_hit[0].id, quoted.id);
+
+    for (term, expected_id) in [
+        ("AND", ops.id),
+        ("gamma*delta", ops.id),
+        ("alpha-beta", ops.id),
+        ("(omega)", ops.id),
+        ("NOT", ops.id),
+    ] {
+        let hits = db
+            .get_items(term, &CategoryFilter::All, 20)
+            .unwrap_or_else(|e| panic!("query {term:?} errored: {e}"));
+        assert_eq!(hits.len(), 1, "expected literal hit for {term:?}");
+        assert_eq!(hits[0].id, expected_id);
+    }
+
+    // Syntax-breaking sequences must return empty cleanly instead of SQL error.
+    for tricky in [r#""""#, r#""""hello"#, "col:val*", "foo^bar", "a - b )("] {
+        let _ = db
+            .get_items(tricky, &CategoryFilter::All, 20)
+            .unwrap_or_else(|e| panic!("tricky query {tricky:?} errored: {e}"));
+    }
+}
+
+#[test]
+fn fts5_stays_in_sync_across_note_ocr_delete_restore_and_clear_all() {
+    let dir = TempDir::new("fts5_sync");
+    let db = DatabaseService::open(&dir).expect("open db");
+    db.clear_all().expect("clear seed");
+    assert!(db.is_fts5_enabled());
+
+    let mut item = text_item("待同步文本条目", "待同步");
+    item.note = "初始备注关键字".to_string();
+    db.insert_item(&mut item).expect("insert item");
+
+    assert_eq!(
+        db.get_items("初始备注关键字", &CategoryFilter::All, 10)
+            .expect("initial note")
+            .len(),
+        1
+    );
+
+    // Update note: old token disappears, new token immediately searchable.
+    db.update_item_note(item.id, "更新后的新备注词")
+        .expect("update note");
+    assert!(db
+        .get_items("初始备注关键字", &CategoryFilter::All, 10)
+        .expect("old note gone")
+        .is_empty());
+    assert_eq!(
+        db.get_items("更新后的新备注词", &CategoryFilter::All, 10)
+            .expect("new note hit")
+            .len(),
+        1
+    );
+
+    // Update OCR result on an image item.
+    let mut img = ClipboardItem {
+        item_type: ItemType::Image,
+        content: "images/sync.png".to_string(),
+        summary: "截图".to_string(),
+        ..Default::default()
+    };
+    db.insert_item(&mut img).expect("insert img");
+    db.update_ocr_result(img.id, "识别出订单编号XYZ123", OcrStatus::Done)
+        .expect("update ocr");
+    assert_eq!(
+        db.get_items("订单编号XYZ123", &CategoryFilter::All, 10)
+            .expect("ocr hit")
+            .len(),
+        1
+    );
+
+    // Update custom tag syncs FTS5.
+    db.set_item_custom_tag(item.id, "专项归档标签")
+        .expect("set tag");
+    assert_eq!(
+        db.get_items("专项归档标签", &CategoryFilter::All, 10)
+            .expect("tag hit")
+            .len(),
+        1
+    );
+
+    // Delete & restore keep FTS5 accurate.
+    let snapshot = db.get_item_by_id(item.id).expect("get").expect("exists");
+    db.delete_item(item.id).expect("delete");
+    assert!(db
+        .get_items("更新后的新备注词", &CategoryFilter::All, 10)
+        .expect("deleted gone")
+        .is_empty());
+    db.restore_items(&[snapshot]).expect("restore");
+    assert_eq!(
+        db.get_items("更新后的新备注词", &CategoryFilter::All, 10)
+            .expect("restored back")
+            .len(),
+        1
+    );
+
+    // Clear all removes ordinary items from FTS5 while keeping protected items searchable.
+    let mut pinned = text_item("置顶保护全文检索样本", "置顶保护");
+    pinned.is_pinned = true;
+    db.insert_item(&mut pinned).expect("insert pinned");
+
+    db.clear_all().expect("clear all");
+    assert!(db
+        .get_items("订单编号XYZ123", &CategoryFilter::All, 10)
+        .expect("cleared ocr gone")
+        .is_empty());
+    assert_eq!(
+        db.get_items("置顶保护全文检索样本", &CategoryFilter::All, 10)
+            .expect("pinned stays indexed")
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn fts5_migrates_legacy_db_and_rebuilds_existing_rows() {
+    let dir = TempDir::new("fts5_legacy_rebuild");
+    {
+        let conn = rusqlite::Connection::open(dir.join("clipboard.db")).expect("open legacy");
+        conn.execute_batch(
+            "CREATE TABLE ClipboardItems (
+                 Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 ItemType TEXT NOT NULL,
+                 Content TEXT NOT NULL,
+                 Summary TEXT NOT NULL,
+                 SourceApp TEXT,
+                 SourceProcess TEXT,
+                 CreatedAt TEXT NOT NULL,
+                 IsPinned INTEGER DEFAULT 0,
+                 CharCount INTEGER DEFAULT 0,
+                 Sha256 TEXT,
+                 CustomTag TEXT DEFAULT '',
+                 OcrText TEXT DEFAULT '',
+                 OcrStatus TEXT DEFAULT 'Pending',
+                 SourceIcon TEXT DEFAULT '',
+                 IsFavorite INTEGER DEFAULT 0,
+                 UseCount INTEGER DEFAULT 1,
+                 UpdatedAt TEXT DEFAULT ''
+             );
+             CREATE TABLE AppMeta (Key TEXT PRIMARY KEY, Value TEXT NOT NULL);
+             INSERT INTO AppMeta (Key, Value) VALUES ('seeded', '1');
+             INSERT INTO ClipboardItems
+                 (ItemType, Content, Summary, SourceApp, SourceProcess, CreatedAt, IsPinned, CharCount, Sha256, CustomTag, OcrText)
+             VALUES
+                 ('Text', '历史遗留中文全文检索记录 LegacyArchiveToken', '老数据摘要', 'OldApp', 'old.exe', '2025-06-01T00:00:00Z', 0, 30, 'h-fts-old', '历史标签', '历史OCR文本');",
+        )
+        .expect("seed legacy db");
+    }
+
+    let db = DatabaseService::open(&dir).expect("open migrated db");
+    assert!(db.is_fts5_enabled());
+
+    // Existing rows created before FTS5 existed must be rebuilt and searchable.
+    for q in [
+        "历史遗留中文",
+        "legacyarchivetoken",
+        "历史标签",
+        "历史OCR文本",
+    ] {
+        let hits = db
+            .get_items(q, &CategoryFilter::All, 10)
+            .unwrap_or_else(|e| panic!("legacy query {q} failed: {e}"));
+        assert_eq!(hits.len(), 1, "expected rebuilt hit for {q}");
+    }
+    drop(db);
+
+    // Marker persisted and reopening is idempotent.
+    {
+        let conn = rusqlite::Connection::open(dir.join("clipboard.db")).expect("inspect meta");
+        let marker: String = conn
+            .query_row("SELECT Value FROM AppMeta WHERE Key = 'fts5_v1'", [], |r| {
+                r.get(0)
+            })
+            .expect("fts5_v1 marker");
+        assert_eq!(marker, "1");
+    }
+
+    let reopened = DatabaseService::open(&dir).expect("reopen");
+    assert!(reopened.is_fts5_enabled());
+    assert_eq!(
+        reopened
+            .get_items("历史遗留中文", &CategoryFilter::All, 10)
+            .expect("reopen query")
+            .len(),
+        1
+    );
+}

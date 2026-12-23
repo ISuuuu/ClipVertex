@@ -54,6 +54,7 @@ struct DbInner {
     storage_dir: PathBuf,
     db_path: PathBuf,
     conn: Connection,
+    fts5_enabled: bool,
 }
 
 impl DatabaseService {
@@ -117,6 +118,11 @@ impl DatabaseService {
             .conn
             .query_row("PRAGMA secure_delete", [], |r| r.get(0))?;
         Ok(enabled != 0)
+    }
+
+    /// Returns whether the SQLite FTS5 `trigram` full-text index is active.
+    pub fn is_fts5_enabled(&self) -> bool {
+        self.lock().fts5_enabled
     }
 
     pub fn insert_item(&self, item: &mut ClipboardItem) -> CoreResult<i64> {
@@ -201,13 +207,24 @@ impl DatabaseService {
         let mut bind_vals: Vec<String> = Vec::new();
 
         for term in &parsed.plain_terms {
-            let idx = bind_vals.len() + 1;
-            conditions.push(format!(
-                "(Content LIKE ?{idx} ESCAPE '\\' OR Summary LIKE ?{idx} ESCAPE '\\' \
-                 OR SourceApp LIKE ?{idx} ESCAPE '\\' OR CustomTag LIKE ?{idx} ESCAPE '\\' \
-                 OR OcrText LIKE ?{idx} ESCAPE '\\' OR Note LIKE ?{idx} ESCAPE '\\')"
-            ));
-            bind_vals.push(format!("%{}%", escape_like(term)));
+            if guard.fts5_enabled && term.chars().count() >= 3 {
+                let fts_idx = bind_vals.len() + 1;
+                bind_vals.push(fts5_escape_phrase(term));
+                let like_idx = bind_vals.len() + 1;
+                bind_vals.push(format!("%{}%", escape_like(term)));
+                conditions.push(format!(
+                    "(Id IN (SELECT rowid FROM ClipboardItemsFts WHERE ClipboardItemsFts MATCH ?{fts_idx}) \
+                      OR SourceApp LIKE ?{like_idx} ESCAPE '\\')"
+                ));
+            } else {
+                let idx = bind_vals.len() + 1;
+                conditions.push(format!(
+                    "(Content LIKE ?{idx} ESCAPE '\\' OR Summary LIKE ?{idx} ESCAPE '\\' \
+                     OR SourceApp LIKE ?{idx} ESCAPE '\\' OR CustomTag LIKE ?{idx} ESCAPE '\\' \
+                     OR OcrText LIKE ?{idx} ESCAPE '\\' OR Note LIKE ?{idx} ESCAPE '\\')"
+                ));
+                bind_vals.push(format!("%{}%", escape_like(term)));
+            }
         }
 
         for app in &parsed.app_filters {
@@ -512,6 +529,14 @@ impl DatabaseService {
             "DELETE FROM ClipboardItems WHERE IsPinned = 0 AND COALESCE(IsFavorite, 0) = 0 AND (CustomTag IS NULL OR CustomTag = '')",
             [],
         )?;
+        if guard.fts5_enabled {
+            // Rebuild FTS5 after row deletion so tombstoned trigram tokens do not
+            // linger inside shadow tables after VACUUM scrubs free pages.
+            guard.conn.execute(
+                "INSERT INTO ClipboardItemsFts(ClipboardItemsFts) VALUES('rebuild')",
+                [],
+            )?;
+        }
         // SEC-06: scrub free pages and truncate the WAL so deleted plaintext cannot linger on disk.
         guard
             .conn
@@ -1410,12 +1435,14 @@ fn open_inner(storage_dir: &Path) -> CoreResult<DbInner> {
     )?;
 
     ensure_v3_columns(&conn)?;
+    let fts5_enabled = ensure_fts5_index(&conn)?;
     seed_if_needed(&conn)?;
 
     Ok(DbInner {
         storage_dir: storage_dir.to_path_buf(),
         db_path,
         conn,
+        fts5_enabled,
     })
 }
 
@@ -1524,6 +1551,46 @@ fn ensure_v3_columns(conn: &Connection) -> CoreResult<()> {
         [],
     )?;
     Ok(())
+}
+
+fn ensure_fts5_index(conn: &Connection) -> CoreResult<bool> {
+    let create_sql = "CREATE VIRTUAL TABLE IF NOT EXISTS ClipboardItemsFts USING fts5(
+        Content, Summary, OcrText, CustomTag, Note,
+        content='ClipboardItems',
+        content_rowid='Id',
+        tokenize='trigram'
+    );";
+    if conn.execute_batch(create_sql).is_err() {
+        return Ok(false);
+    }
+
+    conn.execute_batch(
+        "CREATE TRIGGER IF NOT EXISTS trg_items_fts_ai AFTER INSERT ON ClipboardItems BEGIN
+             INSERT INTO ClipboardItemsFts(rowid, Content, Summary, OcrText, CustomTag, Note)
+             VALUES (new.Id, new.Content, new.Summary, new.OcrText, new.CustomTag, new.Note);
+         END;
+
+         CREATE TRIGGER IF NOT EXISTS trg_items_fts_ad AFTER DELETE ON ClipboardItems BEGIN
+             INSERT INTO ClipboardItemsFts(ClipboardItemsFts, rowid, Content, Summary, OcrText, CustomTag, Note)
+             VALUES ('delete', old.Id, old.Content, old.Summary, old.OcrText, old.CustomTag, old.Note);
+         END;
+
+         CREATE TRIGGER IF NOT EXISTS trg_items_fts_au AFTER UPDATE OF Content, Summary, OcrText, CustomTag, Note ON ClipboardItems BEGIN
+             INSERT INTO ClipboardItemsFts(ClipboardItemsFts, rowid, Content, Summary, OcrText, CustomTag, Note)
+             VALUES ('delete', old.Id, old.Content, old.Summary, old.OcrText, old.CustomTag, old.Note);
+             INSERT INTO ClipboardItemsFts(rowid, Content, Summary, OcrText, CustomTag, Note)
+             VALUES (new.Id, new.Content, new.Summary, new.OcrText, new.CustomTag, new.Note);
+         END;",
+    )?;
+
+    if meta_get(conn, "fts5_v1")?.as_deref() != Some("1") {
+        conn.execute(
+            "INSERT INTO ClipboardItemsFts(ClipboardItemsFts) VALUES('rebuild')",
+            [],
+        )?;
+        meta_set(conn, "fts5_v1", "1")?;
+    }
+    Ok(true)
 }
 
 fn meta_get(conn: &Connection, key: &str) -> CoreResult<Option<String>> {
@@ -1654,6 +1721,10 @@ fn escape_like(input: &str) -> String {
         }
     }
     out
+}
+
+fn fts5_escape_phrase(term: &str) -> String {
+    format!("\"{}\"", term.replace('"', "\"\""))
 }
 
 fn resolve_storage_subfile(storage_dir: &Path, folder: &str, content: &str) -> Option<PathBuf> {
