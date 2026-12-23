@@ -23,7 +23,8 @@ use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsWindow};
 
 use crate::clipboard::{
     clipboard_sequence_number, get_clipboard_text, normalize_clipboard_text,
-    set_clipboard_file_drop, set_clipboard_image_file, set_clipboard_text, ClipboardGuard,
+    set_clipboard_file_drop, set_clipboard_image_file, set_clipboard_rich_text, set_clipboard_text,
+    ClipboardGuard,
 };
 use crate::sound::play_paste_cue;
 use crate::window_fx::bring_window_to_front;
@@ -92,6 +93,33 @@ pub fn simulate_ctrl_v() -> bool {
     ];
     let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
     sent == inputs.len() as u32
+}
+
+/// Copies plain text and, unless `plain_text_only` is set, an optional rich
+/// format (`"HTML Format"` or `"Rich Text Format"`) in a single clipboard
+/// session, recording the self-write expectation on success.
+pub fn copy_text_with_rich(
+    plain: &str,
+    rich_format: &str,
+    rich_content: &str,
+    plain_text_only: bool,
+    guard: &ClipboardGuard,
+) -> bool {
+    if plain_text_only {
+        let normalized_plain = normalize_plain_text(plain);
+        let ok = set_clipboard_text(&normalized_plain);
+        if ok {
+            let normalized = normalize_clipboard_text(&normalized_plain);
+            guard.expect_self_write(&domain::models::sha256_hex(normalized.as_bytes()));
+        }
+        return ok;
+    }
+    let ok = set_clipboard_rich_text(plain, rich_format, rich_content);
+    if ok {
+        let normalized = normalize_clipboard_text(plain);
+        guard.expect_self_write(&domain::models::sha256_hex(normalized.as_bytes()));
+    }
+    ok
 }
 
 /// Puts a single item on the clipboard, expanding macros for text.

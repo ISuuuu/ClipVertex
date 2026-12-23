@@ -13,7 +13,7 @@
 use std::mem::size_of;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use domain::card_meta::detect_is_code;
@@ -61,6 +61,19 @@ pub const FORMAT_EXCLUDE_FROM_MONITORING: &str = "ExcludeClipboardContentFromMon
 pub const FORMAT_CAN_INCLUDE_IN_HISTORY: &str = "CanIncludeInClipboardHistory";
 /// Clipboard format: `0` forbids uploading the content to cloud clipboard.
 pub const FORMAT_CAN_UPLOAD_TO_CLOUD: &str = "CanUploadToCloudClipboard";
+/// Registered Windows clipboard format name for HTML fragments.
+pub const FORMAT_HTML: &str = "HTML Format";
+/// Registered Windows clipboard format name for RTF documents.
+pub const FORMAT_RTF: &str = "Rich Text Format";
+/// Registered Windows clipboard format name for raw PNG images.
+pub const FORMAT_PNG: &str = "PNG";
+
+/// Standard 8-byte PNG file signature.
+const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+static CF_HTML_FORMAT: OnceLock<u32> = OnceLock::new();
+static CF_RTF_FORMAT: OnceLock<u32> = OnceLock::new();
+static CF_PNG_FORMAT: OnceLock<u32> = OnceLock::new();
 
 /// Privacy flags read from the clipboard, `None` means the format was absent.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -445,6 +458,26 @@ fn register_format(name: &str) -> Option<u32> {
     (id != 0).then_some(id)
 }
 
+fn cached_format(slot: &OnceLock<u32>, name: &str) -> Option<u32> {
+    let id = *slot.get_or_init(|| register_format(name).unwrap_or(0));
+    (id != 0).then_some(id)
+}
+
+/// Returns the cached clipboard format ID for `"HTML Format"`.
+pub fn cf_html_format() -> Option<u32> {
+    cached_format(&CF_HTML_FORMAT, FORMAT_HTML)
+}
+
+/// Returns the cached clipboard format ID for `"Rich Text Format"`.
+pub fn cf_rtf_format() -> Option<u32> {
+    cached_format(&CF_RTF_FORMAT, FORMAT_RTF)
+}
+
+/// Returns the cached clipboard format ID for `"PNG"`.
+pub fn cf_png_format() -> Option<u32> {
+    cached_format(&CF_PNG_FORMAT, FORMAT_PNG)
+}
+
 fn read_format_presence_flag(format: u32) -> Option<bool> {
     if unsafe { IsClipboardFormatAvailable(format) }.is_ok() {
         Some(true)
@@ -515,8 +548,8 @@ pub fn is_valid_clipboard_text_byte_len(byte_len: usize) -> bool {
     (2..=MAX_CLIPBOARD_TEXT_BYTES).contains(&byte_len)
 }
 
-/// Reads `CF_UNICODETEXT`. The clipboard must already be open.
-unsafe fn read_unicode_text_locked() -> Option<String> {
+/// Reads raw `CF_UNICODETEXT` UTF-16 code units. The clipboard must already be open.
+unsafe fn read_raw_unicode_text_locked() -> Option<Vec<u16>> {
     let handle = GetClipboardData(CF_UNICODETEXT.0 as u32).ok()?;
     let hmem = HGLOBAL(handle.0);
     let size = windows::Win32::System::Memory::GlobalSize(hmem);
@@ -527,38 +560,43 @@ unsafe fn read_unicode_text_locked() -> Option<String> {
     if ptr.is_null() {
         return None;
     }
-    let slice = std::slice::from_raw_parts(ptr, size / 2);
-    let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-    let text = String::from_utf16_lossy(&slice[..len]);
+    let data = std::slice::from_raw_parts(ptr, size / 2).to_vec();
     let _ = windows::Win32::System::Memory::GlobalUnlock(hmem);
-    Some(text)
+    Some(data)
+}
+
+fn decode_unicode_text(units: &[u16]) -> String {
+    let len = units.iter().position(|&c| c == 0).unwrap_or(units.len());
+    String::from_utf16_lossy(&units[..len])
 }
 
 pub fn get_clipboard_text() -> Option<String> {
-    let _session = ClipboardSession::open()?;
-    if !unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32) }.is_ok() {
-        return None;
-    }
-    unsafe { read_unicode_text_locked() }
+    let raw = {
+        let _session = ClipboardSession::open()?;
+        if !unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32) }.is_ok() {
+            return None;
+        }
+        unsafe { read_raw_unicode_text_locked()? }
+    };
+    Some(decode_unicode_text(&raw))
 }
 
-pub fn set_clipboard_text(text: &str) -> bool {
+fn alloc_unicode_text_hglobal(text: &str) -> Option<HGlobalGuard> {
     let utf16: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-    let bytes = match utf16.len().checked_mul(2) {
-        Some(n) => n,
-        None => return false,
-    };
-    let Some(mut buffer) = HGlobalGuard::alloc(bytes) else {
-        return false;
-    };
+    let bytes = utf16.len().checked_mul(2)?;
+    let mut buffer = HGlobalGuard::alloc(bytes)?;
     let copied = buffer.with_locked_bytes(|dst| {
         for (index, unit) in utf16.iter().enumerate() {
             dst[index * 2..index * 2 + 2].copy_from_slice(&unit.to_le_bytes());
         }
     });
-    if copied.is_none() {
+    copied.map(|()| buffer)
+}
+
+pub fn set_clipboard_text(text: &str) -> bool {
+    let Some(buffer) = alloc_unicode_text_hglobal(text) else {
         return false;
-    }
+    };
     let Some(_session) = ClipboardSession::open() else {
         return false;
     };
@@ -569,6 +607,163 @@ pub fn set_clipboard_text(text: &str) -> bool {
     } else {
         false
     }
+}
+
+// ---------------------------------------------------------------------------
+// Rich text (CF_HTML / RTF)
+// ---------------------------------------------------------------------------
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn parse_cf_html_header_offsets(bytes: &[u8]) -> (Option<usize>, Option<usize>) {
+    let mut start_fragment = None;
+    let mut end_fragment = None;
+    for raw_line in bytes.split(|&b| b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if line.is_empty() || line.starts_with(b"<") {
+            break;
+        }
+        let Ok(text) = std::str::from_utf8(line) else {
+            break;
+        };
+        let Some((key, value)) = text.split_once(':') else {
+            break;
+        };
+        let key = key.trim();
+        let value = value.trim();
+        if key.eq_ignore_ascii_case("StartFragment") {
+            start_fragment = value.parse::<usize>().ok();
+        } else if key.eq_ignore_ascii_case("EndFragment") {
+            end_fragment = value.parse::<usize>().ok();
+        }
+    }
+    (start_fragment, end_fragment)
+}
+
+/// Parses the HTML fragment from Windows `CF_HTML` bytes.
+///
+/// Uses `StartFragment:` / `EndFragment:` byte offsets from the header with
+/// strict bounds and UTF-8 checks, falling back to `<!--StartFragment-->` /
+/// `<!--EndFragment-->` markers when offsets are absent or invalid.
+pub fn extract_html_fragment(cf_html_bytes: &[u8]) -> Option<String> {
+    let mut bytes = cf_html_bytes;
+    while let Some(0) = bytes.last() {
+        bytes = &bytes[..bytes.len() - 1];
+    }
+    if bytes.is_empty() {
+        return None;
+    }
+
+    let (start_opt, end_opt) = parse_cf_html_header_offsets(bytes);
+    if let (Some(start), Some(end)) = (start_opt, end_opt) {
+        if start < end && end <= bytes.len() {
+            if let Ok(fragment) = std::str::from_utf8(&bytes[start..end]) {
+                return Some(fragment.to_string());
+            }
+        }
+    }
+
+    const START_MARKER: &[u8] = b"<!--StartFragment-->";
+    const END_MARKER: &[u8] = b"<!--EndFragment-->";
+    let start_pos = find_subslice(bytes, START_MARKER)?;
+    let content_start = start_pos.checked_add(START_MARKER.len())?;
+    let rel_end = find_subslice(&bytes[content_start..], END_MARKER)?;
+    let content_end = content_start.checked_add(rel_end)?;
+    if content_start >= content_end {
+        return None;
+    }
+    std::str::from_utf8(&bytes[content_start..content_end])
+        .ok()
+        .map(str::to_string)
+}
+
+/// Wraps an HTML fragment in a standard Windows `CF_HTML` (`Version:0.9`)
+/// UTF-8 payload with fixed 10-digit decimal byte offsets and a trailing NUL.
+pub fn build_cf_html_bytes(fragment: &str) -> Vec<u8> {
+    const PREFIX: &str = "<html><body><!--StartFragment-->";
+    const SUFFIX: &str = "<!--EndFragment--></body></html>";
+    const HEADER_TEMPLATE: &str = "Version:0.9\r\n\
+StartHTML:0000000000\r\n\
+EndHTML:0000000000\r\n\
+StartFragment:0000000000\r\n\
+EndFragment:0000000000\r\n";
+
+    let start_html = HEADER_TEMPLATE.len();
+    let start_fragment = start_html + PREFIX.len();
+    let end_fragment = start_fragment + fragment.len();
+    let end_html = end_fragment + SUFFIX.len();
+
+    let header = format!(
+        "Version:0.9\r\n\
+StartHTML:{start_html:010}\r\n\
+EndHTML:{end_html:010}\r\n\
+StartFragment:{start_fragment:010}\r\n\
+EndFragment:{end_fragment:010}\r\n"
+    );
+
+    let mut out = Vec::with_capacity(end_html + 1);
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(PREFIX.as_bytes());
+    out.extend_from_slice(fragment.as_bytes());
+    out.extend_from_slice(SUFFIX.as_bytes());
+    out.push(0);
+    out
+}
+
+/// Writes `CF_UNICODETEXT` together with an optional rich format
+/// (`"HTML Format"` or `"Rich Text Format"`) in a single clipboard session.
+///
+/// When `rich_content` is empty or `rich_format` is unrecognized, only
+/// `CF_UNICODETEXT` is written.
+pub fn set_clipboard_rich_text(plain: &str, rich_format: &str, rich_content: &str) -> bool {
+    let Some(plain_buffer) = alloc_unicode_text_hglobal(plain) else {
+        return false;
+    };
+
+    let rich_entry = if !rich_content.is_empty() {
+        match rich_format.trim().to_ascii_lowercase().as_str() {
+            "html" | "html format" => cf_html_format().and_then(|fmt| {
+                let bytes = build_cf_html_bytes(rich_content);
+                HGlobalGuard::from_bytes(&bytes).map(|buf| (fmt, buf))
+            }),
+            "rtf" | "rich text format" => cf_rtf_format().and_then(|fmt| {
+                let mut bytes = rich_content.as_bytes().to_vec();
+                if !bytes.ends_with(&[0]) {
+                    bytes.push(0);
+                }
+                HGlobalGuard::from_bytes(&bytes).map(|buf| (fmt, buf))
+            }),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let Some(_session) = ClipboardSession::open() else {
+        return false;
+    };
+    let _ = unsafe { EmptyClipboard() };
+    let plain_ok =
+        unsafe { SetClipboardData(CF_UNICODETEXT.0 as u32, HANDLE(plain_buffer.as_raw().0)) }
+            .is_ok();
+    if plain_ok {
+        let _ = plain_buffer.into_raw();
+    }
+
+    if let Some((fmt, rich_buffer)) = rich_entry {
+        if unsafe { SetClipboardData(fmt, HANDLE(rich_buffer.as_raw().0)) }.is_ok() {
+            let _ = rich_buffer.into_raw();
+        }
+    }
+
+    plain_ok
 }
 
 // ---------------------------------------------------------------------------
@@ -920,6 +1115,88 @@ pub fn fix_dib_zero_alpha(bgra: &mut [u8]) {
     }
 }
 
+/// Copies raw bytes for a registered clipboard format from the open clipboard.
+unsafe fn extract_raw_format_bytes_locked(format: u32, min_len: usize) -> Option<Vec<u8>> {
+    let handle = GetClipboardData(format).ok()?;
+    let hmem = HGLOBAL(handle.0);
+    let size = windows::Win32::System::Memory::GlobalSize(hmem);
+    if size < min_len {
+        return None;
+    }
+    let ptr = windows::Win32::System::Memory::GlobalLock(hmem) as *const u8;
+    if ptr.is_null() {
+        return None;
+    }
+    let data = std::slice::from_raw_parts(ptr, size).to_vec();
+    let _ = windows::Win32::System::Memory::GlobalUnlock(hmem);
+    Some(data)
+}
+
+/// Walks PNG chunk framing and returns the logical byte length ending at
+/// `IEND`, tolerating trailing heap padding added by `GlobalSize`.
+fn png_logical_len(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < PNG_MAGIC.len() || bytes[..PNG_MAGIC.len()] != PNG_MAGIC {
+        return None;
+    }
+    let mut offset = PNG_MAGIC.len();
+    let mut saw_ihdr = false;
+    while let Some(header_end) = offset.checked_add(8) {
+        if header_end > bytes.len() {
+            return None;
+        }
+        let chunk_len = u32::from_be_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ]) as usize;
+        let chunk_type = &bytes[offset + 4..offset + 8];
+        if !saw_ihdr {
+            if chunk_type != b"IHDR" || chunk_len != 13 {
+                return None;
+            }
+            saw_ihdr = true;
+        }
+        let chunk_end = header_end.checked_add(chunk_len)?.checked_add(4)?;
+        if chunk_end > bytes.len() {
+            return None;
+        }
+        if chunk_type == b"IEND" {
+            return (chunk_len == 0).then_some(chunk_end);
+        }
+        offset = chunk_end;
+    }
+    None
+}
+
+/// Validates PNG magic, chunk framing and WIC dimensions without re-encoding
+/// pixels (preserving the original alpha channel and metadata).
+pub fn validate_png_dimensions(png_bytes: &[u8]) -> Option<(u32, u32)> {
+    let logical_len = png_logical_len(png_bytes)?;
+    let _com = ComGuard::mta();
+    unsafe {
+        let hglobal = HGlobalGuard::from_bytes(&png_bytes[..logical_len])?;
+        let stream = CreateStreamOnHGlobal(hglobal.as_raw(), BOOL(1)).ok()?;
+        let _ = hglobal.into_raw();
+        let wic: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_ALL).ok()?;
+        let decoder = wic
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let (mut width, mut height) = (0u32, 0u32);
+        frame.GetSize(&mut width, &mut height).ok()?;
+        if width == 0
+            || height == 0
+            || width > MAX_DIB_DIMENSION as u32
+            || height > MAX_DIB_DIMENSION as u32
+        {
+            return None;
+        }
+        Some((width, height))
+    }
+}
+
 /// Copies the raw `CF_DIBV5`/`CF_DIB` bytes out of the open clipboard.
 unsafe fn extract_raw_dib_bytes_locked() -> Result<Vec<u8>, DibError> {
     let handle = GetClipboardData(CF_DIBV5.0 as u32)
@@ -1248,14 +1525,27 @@ fn filter_text_candidate(raw: &str, source_process: &str, has_bitmap: bool) -> O
 }
 
 enum RawClipboardData {
-    FilteredText(String),
-    RawText(String),
-    Dib(Vec<u8>),
+    Text {
+        raw_utf16: Vec<u16>,
+    },
+    TextOrImage {
+        raw_utf16: Vec<u16>,
+        png: Option<Vec<u8>>,
+        dib: Option<Vec<u8>>,
+    },
+    Image {
+        png: Option<Vec<u8>>,
+        dib: Option<Vec<u8>>,
+    },
     Files(Vec<String>),
 }
 
 /// Captures the current clipboard honouring privacy formats, the pause state,
 /// the process blacklist and the self-write guard.
+///
+/// The `OpenClipboard` lock is held only long enough to copy raw buffers;
+/// text decoding, PNG validation, DIB-to-PNG encoding, SHA-256 and code
+/// detection all run after the clipboard is closed.
 pub fn capture_clipboard(
     settings: &AppSettings,
     guard: &ClipboardGuard,
@@ -1291,19 +1581,31 @@ pub fn capture_clipboard(
             return None;
         }
 
-        let raw_data = unsafe { read_raw_payload_locked(&source.process_name) }?;
+        let raw_data = unsafe { read_raw_payload_locked() }?;
         let sequence = clipboard_sequence_number();
         drop(session);
         (raw_data, sequence)
     };
 
     let payload = match raw_data {
-        RawClipboardData::FilteredText(text) => text_payload(text),
-        RawClipboardData::RawText(raw) => {
+        RawClipboardData::Text { raw_utf16 } => {
+            let raw = decode_unicode_text(&raw_utf16);
             let text = filter_text_candidate(&raw, &source.process_name, false)?;
             text_payload(text)
         }
-        RawClipboardData::Dib(dib_bytes) => image_payload_from_dib(&dib_bytes).ok()?,
+        RawClipboardData::TextOrImage {
+            raw_utf16,
+            png,
+            dib,
+        } => {
+            let raw = decode_unicode_text(&raw_utf16);
+            if let Some(text) = filter_text_candidate(&raw, &source.process_name, true) {
+                text_payload(text)
+            } else {
+                image_payload_from_raw(png, dib)?
+            }
+        }
+        RawClipboardData::Image { png, dib } => image_payload_from_raw(png, dib)?,
         RawClipboardData::Files(paths) => {
             let content = paths.join("\r\n");
             ClipboardPayload::Files {
@@ -1331,33 +1633,50 @@ pub fn capture_clipboard(
     })
 }
 
-unsafe fn read_raw_payload_locked(source_process: &str) -> Option<RawClipboardData> {
+unsafe fn extract_raw_image_bytes_locked(
+    png_format: Option<u32>,
+    has_dib: bool,
+) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    let png = png_format.and_then(|fmt| extract_raw_format_bytes_locked(fmt, 24));
+    let dib = if has_dib {
+        extract_raw_dib_bytes_locked().ok()
+    } else {
+        None
+    };
+    (png, dib)
+}
+
+unsafe fn read_raw_payload_locked() -> Option<RawClipboardData> {
     let has_text = IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_ok();
-    let has_bitmap = IsClipboardFormatAvailable(CF_DIBV5.0 as u32).is_ok()
+    let png_format = cf_png_format().filter(|&fmt| IsClipboardFormatAvailable(fmt).is_ok());
+    let has_dib = IsClipboardFormatAvailable(CF_DIBV5.0 as u32).is_ok()
         || IsClipboardFormatAvailable(CF_DIB.0 as u32).is_ok();
+    let has_image = png_format.is_some() || has_dib;
     let has_files = IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok();
 
     if has_text && !has_files {
-        if let Some(raw) = read_unicode_text_locked() {
-            if !has_bitmap {
-                return Some(RawClipboardData::RawText(raw));
+        if let Some(raw_utf16) = read_raw_unicode_text_locked() {
+            if !has_image {
+                return Some(RawClipboardData::Text { raw_utf16 });
             }
-            if let Some(text) = filter_text_candidate(&raw, source_process, true) {
-                return Some(RawClipboardData::FilteredText(text));
-            }
+            let (png, dib) = extract_raw_image_bytes_locked(png_format, has_dib);
+            return Some(RawClipboardData::TextOrImage {
+                raw_utf16,
+                png,
+                dib,
+            });
         }
-        if has_bitmap {
-            return extract_raw_dib_bytes_locked()
-                .ok()
-                .map(RawClipboardData::Dib);
+        if has_image {
+            let (png, dib) = extract_raw_image_bytes_locked(png_format, has_dib);
+            return (png.is_some() || dib.is_some())
+                .then_some(RawClipboardData::Image { png, dib });
         }
         return None;
     }
 
-    if has_bitmap {
-        return extract_raw_dib_bytes_locked()
-            .ok()
-            .map(RawClipboardData::Dib);
+    if has_image {
+        let (png, dib) = extract_raw_image_bytes_locked(png_format, has_dib);
+        return (png.is_some() || dib.is_some()).then_some(RawClipboardData::Image { png, dib });
     }
 
     if has_files {
@@ -1369,8 +1688,8 @@ unsafe fn read_raw_payload_locked(source_process: &str) -> Option<RawClipboardDa
     }
 
     if has_text {
-        let raw = read_unicode_text_locked()?;
-        return Some(RawClipboardData::RawText(raw));
+        let raw_utf16 = read_raw_unicode_text_locked()?;
+        return Some(RawClipboardData::Text { raw_utf16 });
     }
 
     None
@@ -1383,6 +1702,28 @@ fn text_payload(text: String) -> ClipboardPayload {
         text,
         is_code,
     }
+}
+
+fn image_payload_from_png(mut png_bytes: Vec<u8>) -> Option<ClipboardPayload> {
+    let logical_len = png_logical_len(&png_bytes)?;
+    let (width, height) = validate_png_dimensions(&png_bytes[..logical_len])?;
+    png_bytes.truncate(logical_len);
+    Some(ClipboardPayload::Image {
+        width: i32::try_from(width).ok()?,
+        height: i32::try_from(height).ok()?,
+        sha256: sha256_hex(&png_bytes),
+        png: png_bytes,
+    })
+}
+
+fn image_payload_from_raw(png: Option<Vec<u8>>, dib: Option<Vec<u8>>) -> Option<ClipboardPayload> {
+    if let Some(png_bytes) = png {
+        if let Some(payload) = image_payload_from_png(png_bytes) {
+            return Some(payload);
+        }
+    }
+    let dib_bytes = dib?;
+    image_payload_from_dib(&dib_bytes).ok()
 }
 
 fn image_payload_from_dib(dib_bytes: &[u8]) -> Result<ClipboardPayload, DibError> {
