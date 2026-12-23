@@ -49,6 +49,9 @@ const CMD_NEW_TAG: u32 = 1011;
 const CMD_DELETE: u32 = 1012;
 const CMD_TOGGLE_FAVORITE: u32 = 1013;
 const CMD_EDIT_NOTE: u32 = 1014;
+const CMD_REVEAL_EXPLORER: u32 = 1015;
+const CMD_SAVE_IMAGE_PNG: u32 = 1016;
+const CMD_SEND_EMAIL: u32 = 1017;
 const CMD_TAG_BASE: u32 = 2000;
 
 const DELETE_TAG_CMD: u32 = 4001;
@@ -137,12 +140,19 @@ pub fn show_card_context_menu(
     if meta.extracted_url.is_some() {
         menu.append_item(CMD_OPEN_URL, tr(lang, "MenuOpenUrl"), None);
     }
+    if card.is_file() || meta.extracted_local_path.is_some() {
+        menu.append_item(CMD_REVEAL_EXPLORER, tr(lang, "MenuRevealInExplorer"), None);
+    }
+    if !card.is_image() && !card.is_file() && meta.extracted_email.is_some() {
+        menu.append_item(CMD_SEND_EMAIL, tr(lang, "MenuSendEmail"), None);
+    }
     if meta.is_json {
         menu.append_item(CMD_FORMAT_JSON, tr(lang, "MenuFormatJson"), None);
     }
     if card.is_image() {
         menu.append_item(CMD_PIN_SCREEN, tr(lang, "MenuPinScreen"), None);
         menu.append_item(CMD_OCR, tr(lang, "OcrExtractBtn"), None);
+        menu.append_item(CMD_SAVE_IMAGE_PNG, tr(lang, "MenuSaveImageAsPng"), None);
     }
     if is_sensitive {
         let key = if is_revealed {
@@ -191,6 +201,9 @@ pub fn show_card_context_menu(
         CMD_COPY => Some(CardMenuChoice::Copy),
         CMD_PASTE_PLAIN => Some(CardMenuChoice::PastePlain),
         CMD_OPEN_URL => Some(CardMenuChoice::OpenUrl),
+        CMD_REVEAL_EXPLORER => Some(CardMenuChoice::RevealInExplorer),
+        CMD_SAVE_IMAGE_PNG => Some(CardMenuChoice::SaveImageAsPng),
+        CMD_SEND_EMAIL => Some(CardMenuChoice::SendEmail),
         CMD_FORMAT_JSON => Some(CardMenuChoice::FormatJson),
         CMD_PIN_SCREEN => Some(CardMenuChoice::PinScreen),
         CMD_OCR => Some(CardMenuChoice::ExtractOcr),

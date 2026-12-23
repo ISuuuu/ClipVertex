@@ -115,6 +115,9 @@ pub struct ClipboardCapturePayload {
     pub char_count: i64,
     pub captured_at: String,
     pub from_private_source: bool,
+    pub rich_format: String,
+    pub rich_content: String,
+    pub skip_sensitive: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -129,7 +132,7 @@ pub struct MediaSnapshot {
 #[derive(Debug, Clone)]
 pub enum WorkerRequest {
     PersistClipboard {
-        payload: ClipboardCapturePayload,
+        payload: Box<ClipboardCapturePayload>,
     },
     Ocr {
         item_id: i64,
@@ -294,6 +297,9 @@ pub enum CardMenuChoice {
     Copy,
     PastePlain,
     OpenUrl,
+    RevealInExplorer,
+    SaveImageAsPng,
+    SendEmail,
     FormatJson,
     PinScreen,
     ExtractOcr,

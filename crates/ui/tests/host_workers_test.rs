@@ -146,6 +146,9 @@ fn text_payload(request_id: u64, text: &str, sha256: &str) -> ClipboardCapturePa
         char_count: text.chars().count() as i64,
         captured_at: domain::models::now_iso_string(),
         from_private_source: false,
+        rich_format: String::new(),
+        rich_content: String::new(),
+        skip_sensitive: false,
     }
 }
 
@@ -244,7 +247,7 @@ fn clipboard_persist_inserts_then_deduplicates() {
     let sha = "sha-persist-0001";
 
     assert!(harness.pool().submit(WorkerRequest::PersistClipboard {
-        payload: text_payload(1, "persist me", sha),
+        payload: Box::new(text_payload(1, "persist me", sha)),
     }));
     let responses = harness.drain_until(Duration::from_secs(15), |collected| {
         !stored(collected).is_empty()
@@ -257,7 +260,7 @@ fn clipboard_persist_inserts_then_deduplicates() {
     assert!(!deduplicated, "the first insert cannot be a duplicate");
 
     assert!(harness.pool().submit(WorkerRequest::PersistClipboard {
-        payload: text_payload(2, "persist me", sha),
+        payload: Box::new(text_payload(2, "persist me", sha)),
     }));
     let responses = harness.drain_until(Duration::from_secs(15), |collected| {
         stored(collected).iter().any(|(id, _, _)| *id == 2)
@@ -288,10 +291,13 @@ fn clipboard_persist_rejects_unsafe_image_paths() {
         char_count: 5,
         captured_at: domain::models::now_iso_string(),
         from_private_source: false,
+        rich_format: String::new(),
+        rich_content: String::new(),
+        skip_sensitive: false,
     };
-    harness
-        .pool()
-        .submit(WorkerRequest::PersistClipboard { payload });
+    harness.pool().submit(WorkerRequest::PersistClipboard {
+        payload: Box::new(payload),
+    });
     let responses = harness.drain_until(Duration::from_secs(15), |collected| {
         collected
             .iter()
@@ -673,6 +679,9 @@ fn summarize_payload_reports_image_byte_size_from_char_count() {
         char_count: 15_360,
         captured_at: domain::models::now_iso_string(),
         from_private_source: false,
+        rich_format: String::new(),
+        rich_content: String::new(),
+        skip_sensitive: false,
     };
     assert_eq!(summarize_payload(&image_payload), "[截图/图片] 15.0 KB");
 
@@ -693,11 +702,11 @@ fn persist_clipboard_skips_private_source_without_storing_or_failing() {
     let sentinel = text_payload(102, "normal public entry", "sha-public-002");
 
     assert!(harness.pool().submit(WorkerRequest::PersistClipboard {
-        payload: private_payload,
+        payload: Box::new(private_payload),
     }));
-    assert!(harness
-        .pool()
-        .submit(WorkerRequest::PersistClipboard { payload: sentinel }));
+    assert!(harness.pool().submit(WorkerRequest::PersistClipboard {
+        payload: Box::new(sentinel),
+    }));
 
     let responses = harness.drain_until(Duration::from_secs(15), |collected| {
         stored(collected).iter().any(|(id, _, _)| *id == 102)
@@ -723,11 +732,11 @@ fn persist_clipboard_skips_private_source_without_storing_or_failing() {
     let sentinel2 = text_payload(104, "second public entry", "sha-public-003");
 
     assert!(harness.pool().submit(WorkerRequest::PersistClipboard {
-        payload: private_dup,
+        payload: Box::new(private_dup),
     }));
-    assert!(harness
-        .pool()
-        .submit(WorkerRequest::PersistClipboard { payload: sentinel2 }));
+    assert!(harness.pool().submit(WorkerRequest::PersistClipboard {
+        payload: Box::new(sentinel2),
+    }));
 
     let responses2 = harness.drain_until(Duration::from_secs(15), |collected| {
         stored(collected).iter().any(|(id, _, _)| *id == 104)
@@ -807,9 +816,9 @@ fn persist_clipboard_prunes_old_unprotected_items_and_triggers_gc() {
 
     let mut first_new = text_payload(201, "newer one", "sha-new-1");
     first_new.captured_at = "2026-01-01T00:00:01Z".to_string();
-    assert!(harness
-        .pool()
-        .submit(WorkerRequest::PersistClipboard { payload: first_new }));
+    assert!(harness.pool().submit(WorkerRequest::PersistClipboard {
+        payload: Box::new(first_new),
+    }));
     let _ = harness.drain_until(Duration::from_secs(15), |collected| {
         stored(collected).iter().any(|(id, _, _)| *id == 201)
     });
@@ -817,7 +826,7 @@ fn persist_clipboard_prunes_old_unprotected_items_and_triggers_gc() {
     let mut second_new = text_payload(202, "newer two", "sha-new-2");
     second_new.captured_at = "2026-01-01T00:00:02Z".to_string();
     assert!(harness.pool().submit(WorkerRequest::PersistClipboard {
-        payload: second_new,
+        payload: Box::new(second_new),
     }));
     let responses = harness.drain_until(Duration::from_secs(15), |collected| {
         let has_stored = stored(collected).iter().any(|(id, _, _)| *id == 202);
@@ -1033,12 +1042,12 @@ fn persist_clipboard_extracts_and_deduplicates_source_app_icon() {
     let mut p2 = text_payload(202, "second from notepad", "sha-src-icon-2");
     p2.source_exe_path = exe_path;
 
-    assert!(harness
-        .pool()
-        .submit(WorkerRequest::PersistClipboard { payload: p1 }));
-    assert!(harness
-        .pool()
-        .submit(WorkerRequest::PersistClipboard { payload: p2 }));
+    assert!(harness.pool().submit(WorkerRequest::PersistClipboard {
+        payload: Box::new(p1),
+    }));
+    assert!(harness.pool().submit(WorkerRequest::PersistClipboard {
+        payload: Box::new(p2),
+    }));
 
     let responses = harness.drain_until(Duration::from_secs(10), |collected| {
         stored(collected).len() >= 2

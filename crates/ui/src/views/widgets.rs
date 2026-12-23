@@ -1,7 +1,31 @@
+use std::cell::RefCell;
+use std::collections::HashSet;
+
 use chrono::Local;
-use domain::card_meta::{analyze_card_meta, tokenize_code_preview, CodeTokenKind};
+use domain::card_meta::{
+    analyze_card_meta, middle_truncate_filename, tokenize_code_preview, CodeTokenKind,
+};
 use domain::i18n::{tr, tr_fmt1};
 use domain::theme::{compute_alphas, get_spec, PaletteSpec, Rgba};
+
+thread_local! {
+    static MISSING_FILE_IDS: RefCell<HashSet<i64>> = RefCell::new(HashSet::new());
+}
+
+/// Updates the pre-probed set of file card IDs whose paths no longer exist on disk.
+/// Called by the host before painting so `draw_card` never touches the filesystem.
+pub fn set_missing_file_ids(ids: &HashSet<i64>) {
+    MISSING_FILE_IDS.with(|cell| {
+        let mut set = cell.borrow_mut();
+        set.clear();
+        set.extend(ids.iter().copied());
+    });
+}
+
+/// Returns `true` when `id` was marked missing during the last host refresh.
+pub fn is_file_missing(id: i64) -> bool {
+    MISSING_FILE_IDS.with(|cell| cell.borrow().contains(&id))
+}
 
 use crate::contracts::{CardViewItem, FocusedField, TextBufferView, UiCommand};
 use crate::gfx::{Canvas, FontRole, RectF, TextAlign};
@@ -1334,7 +1358,11 @@ pub fn draw_card(
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or(first);
-        let sub_text = if files.len() > 1 {
+        let display_name = middle_truncate_filename(file_name, 34);
+        let is_missing = is_file_missing(item.id);
+        let sub_text = if is_missing {
+            tr(&lang, "FileMissingLabel").to_string()
+        } else if files.len() > 1 {
             tr_fmt1(&lang, "PreviewFilesCount", files.len())
         } else {
             first_path
@@ -1345,20 +1373,46 @@ pub fn draw_card(
         };
         let row_h = if sub_text.is_empty() { 20.0 } else { 36.0 };
         let fy = body.y + ((body.h - row_h) * 0.5).max(0.0);
+        let icon_color = if is_missing {
+            th.text_secondary.with_alpha_override(170)
+        } else {
+            th.accent
+        };
+        let name_color = if is_missing {
+            th.text_secondary
+        } else {
+            th.text_primary
+        };
+        let name_rect = RectF::new(body.x + 20.0, fy, (body.w - 20.0).max(20.0), 19.0);
         draw_icon(
             c,
             IconKind::File,
             RectF::new(body.x, fy + 3.0, 14.0, 14.0),
-            th.accent,
+            icon_color,
         );
         c.draw_text(
-            file_name,
-            RectF::new(body.x + 20.0, fy, (body.w - 20.0).max(20.0), 19.0),
+            &display_name,
+            name_rect,
             FontRole::Ui12Med,
-            th.text_primary,
+            name_color,
             TextAlign::Left,
             true,
         );
+        if is_missing {
+            let text_w = c
+                .gfx
+                .measure_text_width(&display_name, FontRole::Ui12Med)
+                .min(name_rect.w);
+            let strike_y = name_rect.y + name_rect.h * 0.52;
+            c.draw_line(
+                name_rect.x,
+                strike_y,
+                name_rect.x + text_w,
+                strike_y,
+                1.0,
+                th.text_secondary.with_alpha_override(200),
+            );
+        }
         if !sub_text.is_empty() {
             c.draw_text(
                 &sub_text,
@@ -1938,5 +1992,133 @@ mod tests {
     fn c_has_non_uniform_pixels(rgba: &[u8]) -> bool {
         let first = &rgba[0..4];
         rgba.as_chunks::<4>().0.iter().any(|px| px != first)
+    }
+
+    #[test]
+    fn missing_file_ids_roundtrip_and_render_without_panic() {
+        let _com = ComGuard::sta();
+        let gfx = GfxContext::new().expect("gfx");
+        let settings = AppSettings::default();
+        let stats = DbStats::default();
+        let cards = vec![CardViewItem {
+            id: 42,
+            item_type: ItemType::File,
+            content: r"C:\nonexistent\very_long_filename_for_middle_truncation_check_2026_final_report.pdf".to_string(),
+            summary: "[文件] report.pdf".to_string(),
+            source_app: "Explorer".to_string(),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            is_pinned: false,
+            is_favorite: false,
+            char_count: 80,
+            custom_tag: String::new(),
+            ocr_text: String::new(),
+            note: String::new(),
+            full_image_path: String::new(),
+            full_source_icon_path: String::new(),
+            is_ocr_keyword_matched: false,
+            sensitive: None,
+            sha256: "file-h1".to_string(),
+            ocr_status: OcrStatus::Done,
+        }];
+        let model = UiRenderModel {
+            settings: &settings,
+            lang: "zh-CN",
+            cards: &cards,
+            custom_tags: &[],
+            stats: &stats,
+            paste_queue: &[],
+            external_batch_items: &[],
+            revealed_masks: &[],
+            active_category: "all",
+            selected_index: 0,
+            hovered_card_idx: None,
+            hovered_card_rect: None,
+            multi_select_mode: false,
+            selected_card_ids: &[],
+            external_batch_active: false,
+            sidebar_view: SidebarView::Clipboard,
+            settings_tab: crate::contracts::SettingsTab::General,
+            overlay: ActiveOverlay::None,
+            focused: FocusedField::None,
+            is_pinned: false,
+            search_input: TextBufferView::default(),
+            scratchpad_input: TextBufferView::default(),
+            scratchpad_expanded: false,
+            blacklist_input: TextBufferView::default(),
+            add_tag_name: TextBufferView::default(),
+            add_tag_icon: TextBufferView::default(),
+            add_tag_template: TextBufferView::default(),
+            list_scroll_y: 0.0,
+            list_max_scroll: 0.0,
+            settings_scroll_y: 0.0,
+            settings_max_scroll: 0.0,
+            actions_scroll_y: 0.0,
+            actions_max_scroll: 0.0,
+            pills_scroll_x: 0.0,
+            pills_max_scroll_x: 0.0,
+            dragging_slider: None,
+            slider_track_rect: RectF::default(),
+            brightness: 50,
+            volume: 50,
+            vol_muted: false,
+            media: MediaView::default(),
+            memory_text: "",
+            toast: None,
+            lan: None,
+            ocr_backfill_progress: None,
+            update: UpdateView::default(),
+            switch_anims: &[],
+            caret_anchor_dip: (0.0, 0.0),
+        };
+
+        let empty = HashSet::new();
+        set_missing_file_ids(&empty);
+        assert!(!is_file_missing(42));
+        let mut out_normal = FrameLayoutOutput::default();
+        let (_, _, normal_rgba) = gfx
+            .render_offscreen_rgba(290, 90, 1.0, |c| {
+                let mut st = ViewCtx::new(&model, &mut out_normal);
+                st.begin_frame();
+                let th = ThemeRuntime::from_state(&st);
+                draw_card(
+                    c,
+                    &mut st,
+                    &th,
+                    RectF::new(4.0, 4.0, 282.0, 80.0),
+                    0,
+                    None,
+                    false,
+                );
+                st.finish();
+            })
+            .expect("render normal file card");
+
+        let mut missing = HashSet::new();
+        missing.insert(42);
+        set_missing_file_ids(&missing);
+        assert!(is_file_missing(42));
+        let mut out_missing = FrameLayoutOutput::default();
+        let (_, _, missing_rgba) = gfx
+            .render_offscreen_rgba(290, 90, 1.0, |c| {
+                let mut st = ViewCtx::new(&model, &mut out_missing);
+                st.begin_frame();
+                let th = ThemeRuntime::from_state(&st);
+                draw_card(
+                    c,
+                    &mut st,
+                    &th,
+                    RectF::new(4.0, 4.0, 282.0, 80.0),
+                    0,
+                    None,
+                    false,
+                );
+                st.finish();
+            })
+            .expect("render missing file card");
+        set_missing_file_ids(&empty);
+        assert_ne!(
+            normal_rgba, missing_rgba,
+            "missing file card must render secondary style and strikethrough"
+        );
     }
 }

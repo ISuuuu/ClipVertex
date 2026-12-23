@@ -1,8 +1,13 @@
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::path::Path;
 
+use domain::app_policy::normalize_process_name;
 use domain::i18n::{tr, tr_fmt1, tr_fmt2, tr_fmt3};
-use domain::models::{BackdropMode, MonitorStrategy, ThemeKind, WindowMode};
+use domain::models::{
+    AppPolicyFlags, AppPolicyOrigin, AppPolicyRule, BackdropMode, MonitorStrategy, ThemeKind,
+    WindowMode,
+};
 use domain::theme::{get_spec, Rgba};
 
 use crate::contracts::{
@@ -89,6 +94,21 @@ pub fn render_settings_window(
     dip_w: f32,
     dip_h: f32,
     hover_pt: Option<(f32, f32)>,
+) {
+    render_settings_window_with_policies(c, model, out, dip_w, dip_h, hover_pt, &[], &[]);
+}
+
+/// Full-window renderer that explicitly supplies per-app policy rules and
+/// discovered source applications without widening `UiRenderModel`.
+pub fn render_settings_window_with_policies(
+    c: &mut Canvas<'_>,
+    model: &UiRenderModel<'_>,
+    out: &mut FrameLayoutOutput,
+    dip_w: f32,
+    dip_h: f32,
+    hover_pt: Option<(f32, f32)>,
+    policy_rules: &[AppPolicyRule],
+    known_source_apps: &[(String, String)],
 ) {
     let mut st = ViewCtx::new(model, out);
     st.begin_frame();
@@ -191,7 +211,16 @@ pub fn render_settings_window(
     );
 
     let body_r = RectF::new(0.0, header_h, dip_w, (dip_h - header_h).max(40.0));
-    draw_settings_view_inner(c, &mut st, &th, body_r, hover_pt, true);
+    draw_settings_view_inner(
+        c,
+        &mut st,
+        &th,
+        body_r,
+        hover_pt,
+        true,
+        policy_rules,
+        known_source_apps,
+    );
 
     draw_toast(c, &mut st, &th, bounds);
 
@@ -210,7 +239,7 @@ pub fn draw_settings_view(
     area: RectF,
     hover_pt: Option<(f32, f32)>,
 ) {
-    draw_settings_view_inner(c, st, th, area, hover_pt, false);
+    draw_settings_view_inner(c, st, th, area, hover_pt, false, &[], &[]);
 }
 
 fn draw_settings_view_inner(
@@ -220,6 +249,8 @@ fn draw_settings_view_inner(
     area: RectF,
     hover_pt: Option<(f32, f32)>,
     standalone: bool,
+    policy_rules: &[AppPolicyRule],
+    known_source_apps: &[(String, String)],
 ) {
     let lang = st.lang().to_string();
     let active_tab = st.settings_tab;
@@ -262,7 +293,17 @@ fn draw_settings_view_inner(
     let col_x = scroll_area.x + pad_x;
     let inner_w = (col_w - CARD_INNER_PAD_X * 2.0).max(80.0);
 
-    let cards = build_tab_cards(c, st, &lang, active_tab, inner_w, wide, standalone);
+    let cards = build_tab_cards(
+        c,
+        st,
+        &lang,
+        active_tab,
+        inner_w,
+        wide,
+        standalone,
+        policy_rules,
+        known_source_apps,
+    );
     let start_y = scroll_area.y + 12.0 - st.settings_scroll_y;
     let mut y = start_y;
 
@@ -580,6 +621,16 @@ enum CardRow<'a> {
         height: f32,
         blocks: Vec<MeasuredMdBlock>,
     },
+    PolicyHint {
+        text: &'a str,
+    },
+    PolicyHeader {
+        lang: &'a str,
+    },
+    PolicyAppRow {
+        rule: AppPolicyRule,
+        lang: &'a str,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -682,7 +733,69 @@ fn row_height(row: &CardRow<'_>) -> f32 {
         }
         CardRow::AboutSummary { .. } => 42.0,
         CardRow::InlineUpdate { height, .. } | CardRow::MarkdownNotes { height, .. } => *height,
+        CardRow::PolicyHint { .. } => 34.0,
+        CardRow::PolicyHeader { .. } => 26.0,
+        CardRow::PolicyAppRow { .. } => 40.0,
     }
+}
+
+const POLICY_FLAG_COLUMNS: [(AppPolicyFlags, &str); 5] = [
+    (AppPolicyFlags::BLOCK_CAPTURE, "AppPolicyBlockCapture"),
+    (AppPolicyFlags::BLOCK_WAKE, "AppPolicyBlockWake"),
+    (AppPolicyFlags::COPY_PLAIN, "AppPolicyCopyPlain"),
+    (AppPolicyFlags::PASTE_PLAIN, "AppPolicyPastePlain"),
+    (AppPolicyFlags::SKIP_SENSITIVE, "AppPolicySkipSensitive"),
+];
+
+fn merged_app_policy_rules(
+    policy_rules: &[AppPolicyRule],
+    known_source_apps: &[(String, String)],
+) -> Vec<AppPolicyRule> {
+    let mut map: BTreeMap<String, AppPolicyRule> = BTreeMap::new();
+    for rule in policy_rules {
+        let key = normalize_process_name(&rule.process_name);
+        if key.is_empty() {
+            continue;
+        }
+        map.insert(
+            key.clone(),
+            AppPolicyRule {
+                process_name: key,
+                display_name: rule.display_name.trim().to_string(),
+                flags: AppPolicyFlags::from_bits_truncate(rule.flags.bits()),
+                origin: rule.origin,
+                updated_at: rule.updated_at.clone(),
+            },
+        );
+    }
+    for (raw_proc, raw_display) in known_source_apps {
+        let key = normalize_process_name(raw_proc);
+        if key.is_empty() {
+            continue;
+        }
+        map.entry(key.clone())
+            .and_modify(|existing| {
+                if existing.display_name.is_empty() && !raw_display.trim().is_empty() {
+                    existing.display_name = raw_display.trim().to_string();
+                }
+            })
+            .or_insert_with(|| AppPolicyRule {
+                process_name: key,
+                display_name: raw_display.trim().to_string(),
+                flags: AppPolicyFlags::NONE,
+                origin: AppPolicyOrigin::User,
+                updated_at: String::new(),
+            });
+    }
+    let mut out: Vec<AppPolicyRule> = map.into_values().collect();
+    out.sort_by(|a, b| {
+        let a_active = !a.flags.is_empty();
+        let b_active = !b.flags.is_empty();
+        b_active
+            .cmp(&a_active)
+            .then_with(|| a.process_name.cmp(&b.process_name))
+    });
+    out
 }
 
 fn build_tab_cards<'a>(
@@ -693,6 +806,8 @@ fn build_tab_cards<'a>(
     inner_w: f32,
     wide: bool,
     standalone: bool,
+    policy_rules: &[AppPolicyRule],
+    known_source_apps: &[(String, String)],
 ) -> Vec<CardGroup<'a>> {
     let s = st.settings;
     match tab {
@@ -1077,78 +1192,99 @@ fn build_tab_cards<'a>(
             ]
         }
 
-        SettingsTab::Privacy => vec![
-            CardGroup {
-                title: tr(lang, "SettingsCardDnd"),
-                danger: false,
-                rows: vec![
-                    CardRow::Toggle {
-                        label: tr(lang, "ChkFullscreenDnd"),
-                        hint: None,
-                        checked: s.enable_fullscreen_dnd,
-                        setting: BoolSetting::FullscreenDnd,
-                    },
-                    CardRow::Toggle {
-                        label: tr(lang, "ChkManualDnd"),
-                        hint: None,
-                        checked: s.is_manual_dnd_mode,
-                        setting: BoolSetting::ManualDnd,
-                    },
-                ],
-            },
-            CardGroup {
-                title: tr(lang, "SettingsCardSensitive"),
-                danger: false,
-                rows: vec![
-                    seg_row(
-                        c,
-                        tr(lang, "SensitiveModeLabel"),
-                        inner_w,
-                        vec![
-                            (
-                                tr(lang, "SensitiveModeSkip"),
-                                s.effective_sensitive_handling()
-                                    == domain::models::SensitiveHandling::Skip,
-                                UiCommand::UpdateSetting(SettingPatch::SensitiveHandling(
-                                    domain::models::SensitiveHandling::Skip,
-                                )),
-                            ),
-                            (
-                                tr(lang, "SensitiveModeMask"),
-                                s.effective_sensitive_handling()
-                                    == domain::models::SensitiveHandling::Mask,
-                                UiCommand::UpdateSetting(SettingPatch::SensitiveHandling(
-                                    domain::models::SensitiveHandling::Mask,
-                                )),
-                            ),
-                            (
-                                tr(lang, "SensitiveModeShow"),
-                                s.effective_sensitive_handling()
-                                    == domain::models::SensitiveHandling::Show,
-                                UiCommand::UpdateSetting(SettingPatch::SensitiveHandling(
-                                    domain::models::SensitiveHandling::Show,
-                                )),
-                            ),
-                        ],
-                    ),
-                    CardRow::Toggle {
-                        label: tr(lang, "ChkIgnorePasswordManagers"),
-                        hint: None,
-                        checked: s.ignore_password_managers,
-                        setting: BoolSetting::IgnorePasswordManagers,
-                    },
-                    CardRow::TextInput {
-                        label: tr(lang, "PrivacyBlacklistLabel"),
-                        field: FocusedField::Blacklist,
-                        state: st.blacklist_input,
-                        placeholder: format!(
-                            "{} (e.g. keepass, 1password)",
-                            tr(lang, "PrivacyBlacklistLabel")
+        SettingsTab::Privacy => {
+            let merged_policies = merged_app_policy_rules(policy_rules, known_source_apps);
+            let mut policy_rows = vec![CardRow::PolicyHint {
+                text: tr(lang, "AppPolicyHint"),
+            }];
+            if merged_policies.is_empty() {
+                policy_rows.push(CardRow::PolicyHint {
+                    text: tr(lang, "AppPolicyEmpty"),
+                });
+            } else {
+                policy_rows.push(CardRow::PolicyHeader { lang });
+                for rule in merged_policies {
+                    policy_rows.push(CardRow::PolicyAppRow { rule, lang });
+                }
+            }
+            vec![
+                CardGroup {
+                    title: tr(lang, "SettingsCardDnd"),
+                    danger: false,
+                    rows: vec![
+                        CardRow::Toggle {
+                            label: tr(lang, "ChkFullscreenDnd"),
+                            hint: None,
+                            checked: s.enable_fullscreen_dnd,
+                            setting: BoolSetting::FullscreenDnd,
+                        },
+                        CardRow::Toggle {
+                            label: tr(lang, "ChkManualDnd"),
+                            hint: None,
+                            checked: s.is_manual_dnd_mode,
+                            setting: BoolSetting::ManualDnd,
+                        },
+                    ],
+                },
+                CardGroup {
+                    title: tr(lang, "SettingsCardSensitive"),
+                    danger: false,
+                    rows: vec![
+                        seg_row(
+                            c,
+                            tr(lang, "SensitiveModeLabel"),
+                            inner_w,
+                            vec![
+                                (
+                                    tr(lang, "SensitiveModeSkip"),
+                                    s.effective_sensitive_handling()
+                                        == domain::models::SensitiveHandling::Skip,
+                                    UiCommand::UpdateSetting(SettingPatch::SensitiveHandling(
+                                        domain::models::SensitiveHandling::Skip,
+                                    )),
+                                ),
+                                (
+                                    tr(lang, "SensitiveModeMask"),
+                                    s.effective_sensitive_handling()
+                                        == domain::models::SensitiveHandling::Mask,
+                                    UiCommand::UpdateSetting(SettingPatch::SensitiveHandling(
+                                        domain::models::SensitiveHandling::Mask,
+                                    )),
+                                ),
+                                (
+                                    tr(lang, "SensitiveModeShow"),
+                                    s.effective_sensitive_handling()
+                                        == domain::models::SensitiveHandling::Show,
+                                    UiCommand::UpdateSetting(SettingPatch::SensitiveHandling(
+                                        domain::models::SensitiveHandling::Show,
+                                    )),
+                                ),
+                            ],
                         ),
-                    },
-                ],
-            },
-        ],
+                        CardRow::Toggle {
+                            label: tr(lang, "ChkIgnorePasswordManagers"),
+                            hint: None,
+                            checked: s.ignore_password_managers,
+                            setting: BoolSetting::IgnorePasswordManagers,
+                        },
+                        CardRow::TextInput {
+                            label: tr(lang, "PrivacyBlacklistLabel"),
+                            field: FocusedField::Blacklist,
+                            state: st.blacklist_input,
+                            placeholder: format!(
+                                "{} (e.g. keepass, 1password)",
+                                tr(lang, "PrivacyBlacklistLabel")
+                            ),
+                        },
+                    ],
+                },
+                CardGroup {
+                    title: tr(lang, "SettingsCardAppPolicies"),
+                    danger: false,
+                    rows: policy_rows,
+                },
+            ]
+        }
 
         SettingsTab::Data => {
             let ret = s.history_retention_days;
@@ -1225,6 +1361,87 @@ fn build_tab_cards<'a>(
                                     tr(lang, "RetentionNever"),
                                     ret <= 0,
                                     UiCommand::UpdateSetting(SettingPatch::HistoryRetentionDays(0)),
+                                ),
+                            ],
+                        ),
+                        seg_row(
+                            c,
+                            tr(lang, "MaxStorageLabel"),
+                            inner_w,
+                            vec![
+                                (
+                                    tr(lang, "MaxStorageUnlimited"),
+                                    s.max_storage_mb == 0,
+                                    UiCommand::UpdateSetting(SettingPatch::MaxStorageMb(0)),
+                                ),
+                                (
+                                    "512M",
+                                    s.max_storage_mb == 512,
+                                    UiCommand::UpdateSetting(SettingPatch::MaxStorageMb(512)),
+                                ),
+                                (
+                                    "1G",
+                                    s.max_storage_mb == 1024,
+                                    UiCommand::UpdateSetting(SettingPatch::MaxStorageMb(1024)),
+                                ),
+                                (
+                                    "2G",
+                                    s.max_storage_mb == 2048,
+                                    UiCommand::UpdateSetting(SettingPatch::MaxStorageMb(2048)),
+                                ),
+                                (
+                                    "4G",
+                                    s.max_storage_mb == 4096,
+                                    UiCommand::UpdateSetting(SettingPatch::MaxStorageMb(4096)),
+                                ),
+                            ],
+                        ),
+                        seg_row(
+                            c,
+                            tr(lang, "MaxTextLabel"),
+                            inner_w,
+                            vec![
+                                (
+                                    "2 MB",
+                                    s.max_text_mb == 2,
+                                    UiCommand::UpdateSetting(SettingPatch::MaxTextMb(2)),
+                                ),
+                                (
+                                    "8 MB",
+                                    s.max_text_mb == 8,
+                                    UiCommand::UpdateSetting(SettingPatch::MaxTextMb(8)),
+                                ),
+                                (
+                                    "16 MB",
+                                    s.max_text_mb == 16,
+                                    UiCommand::UpdateSetting(SettingPatch::MaxTextMb(16)),
+                                ),
+                            ],
+                        ),
+                        seg_row(
+                            c,
+                            tr(lang, "MaxImageLabel"),
+                            inner_w,
+                            vec![
+                                (
+                                    tr(lang, "MaxImageUnlimited"),
+                                    s.max_image_mb == 0,
+                                    UiCommand::UpdateSetting(SettingPatch::MaxImageMb(0)),
+                                ),
+                                (
+                                    "4 MB",
+                                    s.max_image_mb == 4,
+                                    UiCommand::UpdateSetting(SettingPatch::MaxImageMb(4)),
+                                ),
+                                (
+                                    "8 MB",
+                                    s.max_image_mb == 8,
+                                    UiCommand::UpdateSetting(SettingPatch::MaxImageMb(8)),
+                                ),
+                                (
+                                    "16 MB",
+                                    s.max_image_mb == 16,
+                                    UiCommand::UpdateSetting(SettingPatch::MaxImageMb(16)),
                                 ),
                             ],
                         ),
@@ -1843,6 +2060,189 @@ fn draw_card_row(
 
         CardRow::MarkdownNotes { blocks, .. } => {
             draw_markdown_blocks(c, th, row_r, blocks);
+        }
+
+        CardRow::PolicyHint { text } => {
+            c.draw_text(
+                text,
+                row_r,
+                FontRole::Ui10,
+                th.text_secondary,
+                TextAlign::Left,
+                true,
+            );
+        }
+
+        CardRow::PolicyHeader { lang } => {
+            let col_w = if row_r.w >= 460.0 { 48.0 } else { 36.0 };
+            let matrix_w = col_w * POLICY_FLAG_COLUMNS.len() as f32;
+            let name_w = (row_r.w - matrix_w - 6.0).max(40.0);
+            c.draw_text(
+                tr(lang, "AppPolicyAppCol"),
+                RectF::new(row_r.x, row_r.y, name_w, row_r.h),
+                FontRole::Ui10,
+                th.text_secondary,
+                TextAlign::Left,
+                true,
+            );
+            let mut cx = row_r.right() - matrix_w;
+            for &(_, key) in &POLICY_FLAG_COLUMNS {
+                c.draw_text(
+                    tr(lang, key),
+                    RectF::new(cx, row_r.y, col_w, row_r.h),
+                    FontRole::Ui10,
+                    th.text_secondary,
+                    TextAlign::Center,
+                    true,
+                );
+                cx += col_w;
+            }
+        }
+
+        CardRow::PolicyAppRow { rule, lang } => {
+            let col_w = if row_r.w >= 460.0 { 48.0 } else { 36.0 };
+            let matrix_w = col_w * POLICY_FLAG_COLUMNS.len() as f32;
+            let name_w = (row_r.w - matrix_w - 8.0).max(40.0);
+            let display = if rule.display_name.trim().is_empty() {
+                rule.process_name.as_str()
+            } else {
+                rule.display_name.as_str()
+            };
+            let show_sub = !rule.display_name.trim().is_empty()
+                && !rule
+                    .display_name
+                    .trim()
+                    .eq_ignore_ascii_case(&rule.process_name);
+            let is_system = rule.origin == AppPolicyOrigin::System;
+            let label_w = if is_system {
+                (name_w - 34.0).max(24.0)
+            } else {
+                name_w
+            };
+            if show_sub {
+                c.draw_text(
+                    display,
+                    RectF::new(row_r.x, row_r.y + 4.0, label_w, 17.0),
+                    FontRole::Ui115,
+                    th.text_primary,
+                    TextAlign::Left,
+                    true,
+                );
+                c.draw_text(
+                    &rule.process_name,
+                    RectF::new(row_r.x, row_r.y + 21.0, name_w, 15.0),
+                    FontRole::Mono10,
+                    th.text_secondary,
+                    TextAlign::Left,
+                    true,
+                );
+            } else {
+                c.draw_text(
+                    display,
+                    RectF::new(row_r.x, row_r.y, label_w, row_r.h),
+                    FontRole::Ui115,
+                    th.text_primary,
+                    TextAlign::Left,
+                    true,
+                );
+            }
+            if is_system && name_w >= 64.0 {
+                let badge_r = RectF::new(
+                    row_r.x + name_w - 30.0,
+                    row_r.y
+                        + if show_sub {
+                            5.0
+                        } else {
+                            (row_r.h - 15.0) * 0.5
+                        },
+                    28.0,
+                    15.0,
+                );
+                c.fill_rounded(badge_r, 4.0, th.accent_soft);
+                c.draw_text(
+                    tr(lang, "AppPolicySystemBadge"),
+                    badge_r,
+                    FontRole::Ui10,
+                    th.accent,
+                    TextAlign::Center,
+                    true,
+                );
+            }
+
+            let disabled_flags = rule.flags.disabled_rules();
+            let mut cx = row_r.right() - matrix_w;
+            for &(flag, _) in &POLICY_FLAG_COLUMNS {
+                let cell_r = RectF::new(cx, row_r.y, col_w, row_r.h);
+                let box_s = 16.0;
+                let cb_r = RectF::new(
+                    cx + (col_w - box_s) * 0.5,
+                    row_r.y + (row_r.h - box_s) * 0.5,
+                    box_s,
+                    box_s,
+                );
+                let checked = rule.flags.contains(flag);
+                let disabled = disabled_flags.contains(flag);
+                let hov = !disabled
+                    && hover_pt
+                        .map(|(px, py)| cell_r.contains(px, py))
+                        .unwrap_or(false);
+
+                let (bg, border) = if disabled {
+                    (
+                        th.input_bg.with_alpha_override(70),
+                        th.border.with_alpha_override(80),
+                    )
+                } else if checked {
+                    (th.accent, th.accent)
+                } else if hov {
+                    (th.card_hover, th.accent.with_alpha_override(150))
+                } else {
+                    (th.input_bg, th.border)
+                };
+                c.fill_rounded(cb_r, 4.0, bg);
+                c.stroke_rounded(cb_r.inset(0.5), 4.0, 1.0, border);
+                if checked {
+                    let fg = if disabled {
+                        th.text_secondary.with_alpha_override(95)
+                    } else {
+                        Rgba::new(255, 255, 255, 255)
+                    };
+                    c.draw_line(
+                        cb_r.x + 3.8,
+                        cb_r.y + 8.3,
+                        cb_r.x + 6.8,
+                        cb_r.y + 11.4,
+                        1.6,
+                        fg,
+                    );
+                    c.draw_line(
+                        cb_r.x + 6.8,
+                        cb_r.y + 11.4,
+                        cb_r.x + 12.2,
+                        cb_r.y + 4.9,
+                        1.6,
+                        fg,
+                    );
+                }
+
+                if !disabled {
+                    let mut next_flags = rule.flags;
+                    next_flags.toggle(flag);
+                    let cmd = if next_flags.is_empty() {
+                        UiCommand::DeleteAppPolicy(rule.process_name.clone())
+                    } else {
+                        UiCommand::UpsertAppPolicy(AppPolicyRule {
+                            process_name: rule.process_name.clone(),
+                            display_name: rule.display_name.clone(),
+                            flags: next_flags,
+                            origin: AppPolicyOrigin::User,
+                            updated_at: String::new(),
+                        })
+                    };
+                    st.push_hit(cell_r, cmd, true);
+                }
+                cx += col_w;
+            }
         }
     }
 }
@@ -3406,7 +3806,17 @@ let ok = true;
         let inner_w = 240.0_f32;
         gfx.render_offscreen_rgba(320, 600, 1.0, |c| {
             let st = ViewCtx::new(&model, &mut out);
-            let cards = build_tab_cards(c, &st, "zh-CN", SettingsTab::About, inner_w, false, true);
+            let cards = build_tab_cards(
+                c,
+                &st,
+                "zh-CN",
+                SettingsTab::About,
+                inner_w,
+                false,
+                true,
+                &[],
+                &[],
+            );
             let inline_status_h = cards[0]
                 .rows
                 .iter()
@@ -3546,5 +3956,103 @@ let ok = true;
             diff_below > 100,
             "expected wrapped markdown rendering below single-line height, diff_below={diff_below}"
         );
+    }
+
+    #[test]
+    fn privacy_app_policy_matrix_disables_copy_plain_and_skip_sensitive_when_block_capture_set() {
+        let _com = ComGuard::sta();
+        let gfx = GfxContext::new().expect("gfx");
+        let settings = AppSettings::default();
+        let stats = DbStats::default();
+        let model = settings_model(&settings, &stats, "zh-CN", SettingsTab::Privacy);
+        let rules = vec![AppPolicyRule {
+            process_name: "keepass".to_string(),
+            display_name: "KeePass".to_string(),
+            flags: AppPolicyFlags::BLOCK_CAPTURE | AppPolicyFlags::COPY_PLAIN,
+            origin: AppPolicyOrigin::System,
+            updated_at: String::new(),
+        }];
+        let known_apps = vec![
+            ("keepass.exe".to_string(), "KeePass".to_string()),
+            ("code.exe".to_string(), "VS Code".to_string()),
+        ];
+
+        let mut out = FrameLayoutOutput::default();
+        gfx.render_offscreen_rgba(SETTINGS_WIN_DIP_W as u32, 900, 1.0, |c| {
+            render_settings_window_with_policies(
+                c,
+                &model,
+                &mut out,
+                SETTINGS_WIN_DIP_W,
+                900.0,
+                None,
+                &rules,
+                &known_apps,
+            );
+        })
+        .expect("render privacy policy matrix");
+
+        // KeePass has BLOCK_CAPTURE enabled -> COPY_PLAIN & SKIP_SENSITIVE are disabled (only 3 hit zones).
+        let keepass_cmds: Vec<_> = out
+            .hit_zones
+            .iter()
+            .filter_map(|z| match &z.command {
+                UiCommand::UpsertAppPolicy(r) if r.process_name == "keepass" => Some(r.flags),
+                UiCommand::DeleteAppPolicy(p) if p == "keepass" => Some(AppPolicyFlags::NONE),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            keepass_cmds.len(),
+            3,
+            "BLOCK_CAPTURE must disable COPY_PLAIN and SKIP_SENSITIVE hit zones"
+        );
+
+        // VS Code is unconfigured -> all 5 checkboxes are interactive.
+        let code_cmds: Vec<_> = out
+            .hit_zones
+            .iter()
+            .filter_map(|z| match &z.command {
+                UiCommand::UpsertAppPolicy(r) if r.process_name == "code" => Some(r.flags),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(code_cmds.len(), 5);
+    }
+
+    #[test]
+    fn data_tab_emits_storage_and_size_limit_patches() {
+        let _com = ComGuard::sta();
+        let gfx = GfxContext::new().expect("gfx");
+        let settings = AppSettings::default();
+        let stats = DbStats::default();
+        let model = settings_model(&settings, &stats, "zh-CN", SettingsTab::Data);
+        let mut out = FrameLayoutOutput::default();
+        gfx.render_offscreen_rgba(SETTINGS_WIN_DIP_W as u32, 900, 1.0, |c| {
+            render_settings_window(c, &model, &mut out, SETTINGS_WIN_DIP_W, 900.0, None);
+        })
+        .expect("render data tab");
+
+        for expected in [
+            SettingPatch::MaxStorageMb(0),
+            SettingPatch::MaxStorageMb(512),
+            SettingPatch::MaxStorageMb(1024),
+            SettingPatch::MaxStorageMb(2048),
+            SettingPatch::MaxStorageMb(4096),
+            SettingPatch::MaxTextMb(2),
+            SettingPatch::MaxTextMb(8),
+            SettingPatch::MaxTextMb(16),
+            SettingPatch::MaxImageMb(0),
+            SettingPatch::MaxImageMb(4),
+            SettingPatch::MaxImageMb(8),
+            SettingPatch::MaxImageMb(16),
+        ] {
+            assert!(
+                out.hit_zones
+                    .iter()
+                    .any(|z| z.command == UiCommand::UpdateSetting(expected.clone())),
+                "missing setting patch {expected:?}"
+            );
+        }
     }
 }
