@@ -25,6 +25,7 @@ rand = "0.8"
 subtle = "2"
 pbkdf2 = "0.12"
 hmac = "0.12"
+tar = { version = "0.4", default-features = false }
 windows-core = "0.58"
 windows = { version = "0.58", features = [
     "implement",

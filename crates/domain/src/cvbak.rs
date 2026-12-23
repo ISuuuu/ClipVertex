@@ -13,12 +13,11 @@
 //!   header JSON bytes stored in the file, so tampering with the manifest,
 //!   encryption mode, salt, nonce, or round count fails authentication.
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
 
 use aes_gcm::aead::{AeadInPlace, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce, Tag};
@@ -57,7 +56,6 @@ const ENCRYPTION_NONE: &str = "none";
 const ENCRYPTION_PASSWORD: &str = "password";
 const MAX_SAFE_NAME_BYTES: usize = 255;
 const MAX_ENTRY_PATH_BYTES: usize = 300;
-const WINDOWS_TAR_EXE: &str = r"C:\Windows\System32\tar.exe";
 
 const WHITELIST_TOP_FILES: &[&str] = &["manifest.json", "clipboard.db", "settings.json"];
 const WHITELIST_TOP_DIRS: &[&str] = &["images", "app-icons", "file-icons", "sounds"];
@@ -71,8 +69,6 @@ const WHITELIST_TOP_ALL: &[&str] = &[
     "sounds",
 ];
 
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
@@ -110,31 +106,6 @@ pub struct CvbakHeader {
 pub struct FullBackupInfo {
     pub encrypted: bool,
     pub header: CvbakHeader,
-}
-
-fn resolve_windows_tar_exe() -> Option<PathBuf> {
-    for var in ["SystemRoot", "WINDIR"] {
-        if let Some(root) = std::env::var_os(var) {
-            let candidate = PathBuf::from(root).join("System32").join("tar.exe");
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    let fallback = PathBuf::from(WINDOWS_TAR_EXE);
-    if fallback.is_file() {
-        return Some(fallback);
-    }
-    None
-}
-
-/// Returns the resolved Windows built-in `tar.exe` path (`%SystemRoot%\System32\tar.exe`).
-pub fn tar_exe_path() -> &'static Path {
-    static TAR_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
-    TAR_PATH
-        .get_or_init(resolve_windows_tar_exe)
-        .as_deref()
-        .unwrap_or_else(|| Path::new(WINDOWS_TAR_EXE))
 }
 
 /// Validates a tar entry name against the strict `.cvbak` whitelist.
@@ -290,26 +261,6 @@ fn absolutize_path(path: &Path) -> CoreResult<PathBuf> {
     }
 }
 
-fn tar_command() -> CoreResult<Command> {
-    let exe = tar_exe_path();
-    if !exe.is_file() {
-        return Err(CoreError::InvalidInput(format!(
-            "Windows built-in tar.exe not found at {}",
-            exe.display()
-        )));
-    }
-    let mut cmd = Command::new(exe);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    // Windows 内置 tar.exe 默认按系统 ANSI 代码页转换文件名，非中文/非 UTF-8
-    // 区域设置下打包或读取中文条目会失败；固定使用 UTF-8 头字符集。
-    cmd.arg("--options").arg("hdrcharset=UTF-8");
-    Ok(cmd)
-}
-
 fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
@@ -324,16 +275,6 @@ fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
     false
 }
 
-fn format_cmd_error(context: &str, stderr: &[u8]) -> CoreError {
-    let msg = String::from_utf8_lossy(stderr).trim().to_string();
-    let truncated: String = msg.chars().take(500).collect();
-    if truncated.is_empty() {
-        CoreError::Other(format!("{context} failed"))
-    } else {
-        CoreError::Other(format!("{context} failed: {truncated}"))
-    }
-}
-
 fn ensure_parent_dir(path: &Path) -> CoreResult<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -343,10 +284,18 @@ fn ensure_parent_dir(path: &Path) -> CoreResult<()> {
     Ok(())
 }
 
-fn validate_stage_dir_entry(dir_path: &Path, dir_name: &str, count: &mut usize) -> CoreResult<()> {
+type StageDirChildren = Vec<(String, PathBuf)>;
+
+fn validate_stage_dir_entry(
+    dir_path: &Path,
+    dir_name: &str,
+    count: &mut usize,
+) -> CoreResult<StageDirChildren> {
+    let mut children = Vec::new();
     for entry in fs::read_dir(dir_path)? {
         let entry = entry?;
-        let meta = fs::symlink_metadata(entry.path())?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
         if is_symlink_or_reparse(&meta) {
             return Err(CoreError::InvalidInput(format!(
                 "refusing to archive symlink/reparse point under {dir_name}"
@@ -368,12 +317,14 @@ fn validate_stage_dir_entry(dir_path: &Path, dir_name: &str, count: &mut usize) 
                 "archive entry count exceeds maximum limit".to_string(),
             ));
         }
+        children.push((file_name, path));
     }
-    Ok(())
+    children.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(children)
 }
 
 /// Packs whitelisted entries from `stage_dir` into a tar archive at `out_tar`
-/// using Windows built-in `tar.exe` with fixed, safe arguments.
+/// using pure-Rust UTF-8 tar headers (independent of system tar/locale).
 pub fn pack_directory_to_tar(stage_dir: &Path, out_tar: &Path) -> CoreResult<()> {
     let abs_stage = absolutize_path(stage_dir)?;
     let abs_out = absolutize_path(out_tar)?;
@@ -385,7 +336,7 @@ pub fn pack_directory_to_tar(stage_dir: &Path, out_tar: &Path) -> CoreResult<()>
     }
     ensure_parent_dir(&abs_out)?;
 
-    let mut present: Vec<&str> = Vec::new();
+    let mut present: Vec<(&str, Option<StageDirChildren>)> = Vec::new();
     let mut total_entries = 0usize;
     for &item in WHITELIST_TOP_ALL {
         let candidate = abs_stage.join(item);
@@ -396,13 +347,14 @@ pub fn pack_directory_to_tar(stage_dir: &Path, out_tar: &Path) -> CoreResult<()>
                         "refusing to archive symlink/reparse point: {item}"
                     )));
                 }
-                if WHITELIST_TOP_FILES.contains(&item) {
+                let children = if WHITELIST_TOP_FILES.contains(&item) {
                     if !meta.is_file() {
                         return Err(CoreError::InvalidInput(format!(
                             "expected regular file for {item}"
                         )));
                     }
                     total_entries += 1;
+                    None
                 } else {
                     if !meta.is_dir() {
                         return Err(CoreError::InvalidInput(format!(
@@ -410,14 +362,18 @@ pub fn pack_directory_to_tar(stage_dir: &Path, out_tar: &Path) -> CoreResult<()>
                         )));
                     }
                     total_entries += 1;
-                    validate_stage_dir_entry(&candidate, item, &mut total_entries)?;
-                }
+                    Some(validate_stage_dir_entry(
+                        &candidate,
+                        item,
+                        &mut total_entries,
+                    )?)
+                };
                 if total_entries > MAX_ARCHIVE_ENTRIES {
                     return Err(CoreError::InvalidInput(
                         "archive entry count exceeds maximum limit".to_string(),
                     ));
                 }
-                present.push(item);
+                present.push((item, children));
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(CoreError::Io(e)),
@@ -430,17 +386,35 @@ pub fn pack_directory_to_tar(stage_dir: &Path, out_tar: &Path) -> CoreResult<()>
         ));
     }
 
-    let mut cmd = tar_command()?;
-    cmd.arg("-cf")
-        .arg(&abs_out)
-        .arg("-C")
-        .arg(&abs_stage)
-        .args(&present);
-
-    let output = cmd.output()?;
-    if !output.status.success() {
+    let pack_result = (|| -> CoreResult<()> {
+        let file = File::create(&abs_out)?;
+        let mut builder = tar::Builder::new(file);
+        builder.follow_symlinks(false);
+        builder.sparse(false);
+        for (item, children) in &present {
+            let src = abs_stage.join(item);
+            match children {
+                None => {
+                    builder
+                        .append_path_with_name(&src, item)
+                        .map_err(CoreError::Io)?;
+                }
+                Some(children) => {
+                    builder.append_dir(item, &src).map_err(CoreError::Io)?;
+                    for (name, path) in children {
+                        builder
+                            .append_path_with_name(path, format!("{item}/{name}"))
+                            .map_err(CoreError::Io)?;
+                    }
+                }
+            }
+        }
+        builder.finish()?;
+        Ok(())
+    })();
+    if let Err(err) = pack_result {
         let _ = fs::remove_file(&abs_out);
-        return Err(format_cmd_error("tar pack", &output.stderr));
+        return Err(err);
     }
     Ok(())
 }
@@ -454,8 +428,7 @@ fn validate_uncompressed_tar_header(tar_path: &Path) -> CoreResult<()> {
             "tar archive is shorter than a valid 512-byte header".to_string(),
         ));
     }
-    // Reject common compressed/non-tar container magics so libarchive cannot
-    // transparently decompress a small bomb payload.
+    // Defense in depth: reject common compressed/non-tar container magics up front.
     const COMPRESSED_MAGICS: &[&[u8]] = &[
         b"\x1f\x8b",           // gzip
         b"\x28\xb5\x2f\xfd",   // zstd
@@ -502,71 +475,6 @@ fn validate_uncompressed_tar_header(tar_path: &Path) -> CoreResult<()> {
     Ok(())
 }
 
-fn validate_tar_verbose_listing(stdout: &[u8], max_total_bytes: u64) -> CoreResult<usize> {
-    let mut count = 0usize;
-    let mut total_bytes = 0u64;
-    let per_file_cap = MAX_ARCHIVE_SINGLE_FILE_BYTES.min(max_total_bytes);
-
-    for raw_line in stdout.split(|&b| b == b'\n') {
-        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
-        if line.is_empty() {
-            continue;
-        }
-        count += 1;
-        if count > MAX_ARCHIVE_ENTRIES {
-            return Err(CoreError::InvalidInput(
-                "archive exceeds maximum entry count".to_string(),
-            ));
-        }
-        match line[0] {
-            b'-' | b'd' => {}
-            b'l' => {
-                return Err(CoreError::InvalidInput(
-                    "archive contains forbidden symlink entry".to_string(),
-                ));
-            }
-            b'h' => {
-                return Err(CoreError::InvalidInput(
-                    "archive contains forbidden hardlink entry".to_string(),
-                ));
-            }
-            other => {
-                return Err(CoreError::InvalidInput(format!(
-                    "archive contains unsupported entry type '{}'",
-                    other as char
-                )));
-            }
-        }
-
-        if line[0] == b'-' {
-            // bsdtar -tvf format: perms nlinks uid gid size month day time name
-            let line_str = String::from_utf8_lossy(line);
-            let size_token = line_str.split_ascii_whitespace().nth(4).ok_or_else(|| {
-                CoreError::InvalidInput("cannot parse file size from tar listing".to_string())
-            })?;
-            let entry_size = size_token.parse::<u64>().map_err(|_| {
-                CoreError::InvalidInput(format!(
-                    "invalid entry size token in tar listing: {size_token}"
-                ))
-            })?;
-            if entry_size > per_file_cap {
-                return Err(CoreError::InvalidInput(format!(
-                    "archive entry exceeds maximum single-file size ({per_file_cap} bytes)"
-                )));
-            }
-            total_bytes = total_bytes.checked_add(entry_size).ok_or_else(|| {
-                CoreError::InvalidInput("archive total size overflow".to_string())
-            })?;
-            if total_bytes > max_total_bytes {
-                return Err(CoreError::InvalidInput(format!(
-                    "archive uncompressed total exceeds maximum allowed size ({max_total_bytes} bytes)"
-                )));
-            }
-        }
-    }
-    Ok(count)
-}
-
 /// Inspects a tar archive's entries using default [`MAX_CVBAK_BYTES`] limit.
 pub fn inspect_tar_entries(tar_path: &Path) -> CoreResult<Vec<String>> {
     inspect_tar_entries_with_limit(tar_path, MAX_CVBAK_BYTES)
@@ -593,39 +501,97 @@ pub fn inspect_tar_entries_with_limit(
 
     validate_uncompressed_tar_header(&abs_tar)?;
 
-    let verbose = tar_command()?.arg("-tvf").arg(&abs_tar).output()?;
-    if !verbose.status.success() {
-        return Err(format_cmd_error("tar inspect (-tvf)", &verbose.stderr));
-    }
-    let verbose_count = validate_tar_verbose_listing(&verbose.stdout, max_total_bytes)?;
-
-    let listing = tar_command()?.arg("-tf").arg(&abs_tar).output()?;
-    if !listing.status.success() {
-        return Err(format_cmd_error("tar inspect (-tf)", &listing.stderr));
-    }
-    let listing_text = String::from_utf8(listing.stdout)
-        .map_err(|_| CoreError::InvalidInput("tar entry listing is not valid UTF-8".to_string()))?;
-
-    let mut entries = Vec::with_capacity(verbose_count);
-    for line in listing_text.lines() {
-        if line.is_empty() {
-            continue;
-        }
+    let file = File::open(&abs_tar)?;
+    let mut archive = tar::Archive::new(file);
+    let per_file_cap = MAX_ARCHIVE_SINGLE_FILE_BYTES.min(max_total_bytes);
+    let mut entries = Vec::new();
+    let mut seen = HashSet::new();
+    let mut total_bytes = 0u64;
+    let raw_entries = archive
+        .entries()
+        .map_err(|e| CoreError::InvalidInput(format!("invalid tar archive: {e}")))?;
+    for raw_entry in raw_entries {
+        let entry =
+            raw_entry.map_err(|e| CoreError::InvalidInput(format!("invalid tar archive: {e}")))?;
+        let entry_type = entry.header().entry_type();
+        validate_tar_entry_type(entry_type)?;
+        let normalized = tar_entry_name(&entry)?;
+        validate_tar_entry_kind_matches_name(entry_type, &normalized)?;
+        record_unique_entry_name(&mut seen, &normalized)?;
         if entries.len() >= MAX_ARCHIVE_ENTRIES {
             return Err(CoreError::InvalidInput(
                 "archive exceeds maximum entry count".to_string(),
             ));
         }
-        entries.push(validate_archive_entry_name(line)?);
+        if entry_type == tar::EntryType::Regular {
+            let entry_size = entry.size();
+            if entry_size > per_file_cap {
+                return Err(CoreError::InvalidInput(format!(
+                    "archive entry exceeds maximum single-file size ({per_file_cap} bytes)"
+                )));
+            }
+            total_bytes = total_bytes.checked_add(entry_size).ok_or_else(|| {
+                CoreError::InvalidInput("archive total size overflow".to_string())
+            })?;
+            if total_bytes > max_total_bytes {
+                return Err(CoreError::InvalidInput(format!(
+                    "archive uncompressed total exceeds maximum allowed size ({max_total_bytes} bytes)"
+                )));
+            }
+        }
+        entries.push(normalized);
     }
-
-    if entries.len() != verbose_count {
-        return Err(CoreError::InvalidInput(
-            "tar listing mismatch between -tf and -tvf output".to_string(),
-        ));
-    }
-
     Ok(entries)
+}
+
+fn validate_tar_entry_type(entry_type: tar::EntryType) -> CoreResult<()> {
+    match entry_type {
+        tar::EntryType::Regular | tar::EntryType::Directory => Ok(()),
+        tar::EntryType::Symlink => Err(CoreError::InvalidInput(
+            "archive contains forbidden symlink entry".to_string(),
+        )),
+        tar::EntryType::Link => Err(CoreError::InvalidInput(
+            "archive contains forbidden hardlink entry".to_string(),
+        )),
+        other => Err(CoreError::InvalidInput(format!(
+            "archive contains unsupported entry type: {other:?}"
+        ))),
+    }
+}
+
+fn validate_tar_entry_kind_matches_name(
+    entry_type: tar::EntryType,
+    normalized: &str,
+) -> CoreResult<()> {
+    let is_whitelist_dir = WHITELIST_TOP_DIRS.contains(&normalized);
+    match entry_type {
+        tar::EntryType::Directory if !is_whitelist_dir => Err(CoreError::InvalidInput(format!(
+            "expected regular file for {normalized}, found directory"
+        ))),
+        tar::EntryType::Regular if is_whitelist_dir => Err(CoreError::InvalidInput(format!(
+            "expected directory for {normalized}, found file"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+fn record_unique_entry_name(seen: &mut HashSet<String>, normalized: &str) -> CoreResult<()> {
+    if !seen.insert(normalized.to_lowercase()) {
+        return Err(CoreError::InvalidInput(format!(
+            "archive contains duplicate entry: {normalized}"
+        )));
+    }
+    Ok(())
+}
+
+fn tar_entry_name<R: Read>(entry: &tar::Entry<'_, R>) -> CoreResult<String> {
+    let path = entry
+        .path()
+        .map_err(|e| CoreError::InvalidInput(format!("invalid tar entry path: {e}")))?;
+    let name = path
+        .to_str()
+        .ok_or_else(|| CoreError::InvalidInput("tar entry path is not valid UTF-8".to_string()))?;
+    validate_archive_entry_name(name)
 }
 
 fn verify_extracted_dir(
@@ -718,22 +684,68 @@ pub fn extract_tar_safely(
         fs::create_dir_all(&abs_dest)?;
     }
 
-    let output = tar_command()?
-        .arg("-xf")
-        .arg(&abs_tar)
-        .arg("-C")
-        .arg(&abs_dest)
-        .output();
-    let output = match output {
-        Ok(out) => out,
-        Err(err) => {
-            let _ = fs::remove_dir_all(&abs_dest);
-            return Err(CoreError::Io(err));
+    let extract_result = (|| -> CoreResult<()> {
+        let file = File::open(&abs_tar)?;
+        let mut archive = tar::Archive::new(file);
+        let per_file_cap = MAX_ARCHIVE_SINGLE_FILE_BYTES.min(max_total_bytes);
+        let mut seen = HashSet::new();
+        let mut entry_count = 0usize;
+        let mut total_bytes = 0u64;
+        let raw_entries = archive
+            .entries()
+            .map_err(|e| CoreError::InvalidInput(format!("invalid tar archive: {e}")))?;
+        for raw_entry in raw_entries {
+            let mut entry = raw_entry
+                .map_err(|e| CoreError::InvalidInput(format!("invalid tar archive: {e}")))?;
+            let entry_type = entry.header().entry_type();
+            validate_tar_entry_type(entry_type)?;
+            let normalized = tar_entry_name(&entry)?;
+            validate_tar_entry_kind_matches_name(entry_type, &normalized)?;
+            record_unique_entry_name(&mut seen, &normalized)?;
+            entry_count += 1;
+            if entry_count > MAX_ARCHIVE_ENTRIES {
+                return Err(CoreError::InvalidInput(
+                    "archive exceeds maximum entry count".to_string(),
+                ));
+            }
+            let out_path = abs_dest.join(Path::new(&normalized));
+            if entry_type == tar::EntryType::Directory {
+                fs::create_dir_all(&out_path)?;
+            } else {
+                let declared_size = entry.size();
+                if declared_size > per_file_cap {
+                    return Err(CoreError::InvalidInput(format!(
+                        "archive entry exceeds maximum single-file size ({per_file_cap} bytes)"
+                    )));
+                }
+                total_bytes = total_bytes.checked_add(declared_size).ok_or_else(|| {
+                    CoreError::InvalidInput("archive total size overflow".to_string())
+                })?;
+                if total_bytes > max_total_bytes {
+                    return Err(CoreError::InvalidInput(format!(
+                        "archive uncompressed total exceeds maximum allowed size ({max_total_bytes} bytes)"
+                    )));
+                }
+                if let Some(parent) = out_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let mut out = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&out_path)?;
+                let written = std::io::copy(&mut entry, &mut out)?;
+                if written != declared_size {
+                    return Err(CoreError::InvalidInput(
+                        "tar entry size does not match extracted bytes".to_string(),
+                    ));
+                }
+            }
         }
-    };
-    if !output.status.success() {
+        Ok(())
+    })();
+    if let Err(err) = extract_result {
         let _ = fs::remove_dir_all(&abs_dest);
-        return Err(format_cmd_error("tar extract", &output.stderr));
+        return Err(err);
     }
 
     let mut total_bytes = 0u64;

@@ -17,3 +17,4 @@ rand.workspace = true
 subtle.workspace = true
 pbkdf2.workspace = true
 hmac.workspace = true
+tar.workspace = true

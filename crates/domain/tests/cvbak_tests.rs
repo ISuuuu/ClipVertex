@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use domain::cvbak::{
     extract_tar_safely, inspect_cvbak_file, inspect_tar_entries, pack_directory_to_tar,
-    read_cvbak_payload, tar_exe_path, validate_archive_entry_name, write_cvbak_file, CvbakHeader,
+    read_cvbak_payload, validate_archive_entry_name, write_cvbak_file, CvbakHeader,
     FullBackupManifest, CVBAK_FORMAT_VERSION, CVBAK_MAGIC, DEFAULT_PBKDF2_ROUNDS,
     MAX_CVBAK_HEADER_BYTES, MAX_PBKDF2_ROUNDS, MIN_PBKDF2_ROUNDS,
 };
@@ -300,12 +300,6 @@ fn validates_archive_entry_whitelist_and_rejects_traversal() {
 
 #[test]
 fn real_tar_pack_inspect_and_safe_extract_roundtrip() {
-    assert!(
-        tar_exe_path().exists(),
-        "expected Windows tar.exe at {}",
-        tar_exe_path().display()
-    );
-
     let tmp = TempDir::new("tar");
     let stage = tmp.path().join("stage");
     fs::create_dir_all(stage.join("images")).unwrap();
@@ -396,4 +390,92 @@ fn rejects_disallowed_extensions_and_compressed_or_corrupt_tar_headers() {
     bytes.resize(1536, 0);
     fs::write(&bad_chksum, bytes).expect("write bad chksum");
     assert!(inspect_tar_entries(&bad_chksum).is_err());
+}
+
+fn write_tar_with_entries(path: &PathBuf, entries: &[(&str, &[u8], u8)]) {
+    let mut buf = Vec::new();
+    for &(name, data, typeflag) in entries {
+        let hdr = build_ustar_header(name, data.len() as u64, typeflag, "");
+        buf.extend_from_slice(&hdr);
+        if !data.is_empty() {
+            buf.extend_from_slice(data);
+            let pad = (512 - (data.len() % 512)) % 512;
+            buf.resize(buf.len() + pad, 0);
+        }
+    }
+    buf.resize(buf.len() + 1024, 0);
+    fs::write(path, buf).expect("write multi-entry synthetic tar");
+}
+
+#[test]
+fn long_utf8_filename_tar_roundtrip() {
+    let tmp = TempDir::new("tar_long_utf8");
+    let stage = tmp.path().join("stage");
+    fs::create_dir_all(stage.join("images")).unwrap();
+    fs::write(stage.join("manifest.json"), b"{\"ok\":true}").unwrap();
+
+    // >100 UTF-8 bytes to exercise GNU LongName ('L') extension header, while <=255 bytes.
+    let long_file_name = format!("{}.png", "中文图片名称".repeat(8));
+    assert!(long_file_name.len() > 100 && long_file_name.len() <= 255);
+    let expected_entry = format!("images/{long_file_name}");
+    let content = b"LONG-UTF8-PNG-PAYLOAD";
+    fs::write(stage.join(&expected_entry), content).unwrap();
+
+    let tar_file = tmp.path().join("long.tar");
+    pack_directory_to_tar(&stage, &tar_file).expect("pack long utf8 tar");
+
+    let entries = inspect_tar_entries(&tar_file).expect("inspect long utf8 tar");
+    assert!(entries.contains(&expected_entry));
+
+    let dest = tmp.path().join("dest");
+    extract_tar_safely(&tar_file, &dest, 1024 * 1024).expect("extract long utf8 tar");
+    assert_eq!(fs::read(dest.join(&expected_entry)).unwrap(), content);
+}
+
+#[test]
+fn rejects_mismatched_entry_types_and_duplicate_entries() {
+    let tmp = TempDir::new("tar_mismatch_dup");
+
+    let file_as_dir = tmp.path().join("manifest_dir.tar");
+    write_tar_with_single_entry(&file_as_dir, "manifest.json", b"", b'5', "");
+    assert!(matches!(
+        inspect_tar_entries(&file_as_dir),
+        Err(CoreError::InvalidInput(_))
+    ));
+    let dest = tmp.path().join("dest_manifest_dir");
+    assert!(extract_tar_safely(&file_as_dir, &dest, 1024 * 1024).is_err());
+    assert!(!dest.exists());
+
+    let dir_as_file = tmp.path().join("images_file.tar");
+    write_tar_with_single_entry(&dir_as_file, "images", b"not-a-dir", b'0', "");
+    assert!(matches!(
+        inspect_tar_entries(&dir_as_file),
+        Err(CoreError::InvalidInput(_))
+    ));
+
+    let dup_exact = tmp.path().join("dup_exact.tar");
+    write_tar_with_entries(
+        &dup_exact,
+        &[
+            ("manifest.json", b"{}", b'0'),
+            ("manifest.json", b"{}", b'0'),
+        ],
+    );
+    assert!(matches!(
+        inspect_tar_entries(&dup_exact),
+        Err(CoreError::InvalidInput(_))
+    ));
+
+    let dup_case = tmp.path().join("dup_case.tar");
+    write_tar_with_entries(
+        &dup_case,
+        &[
+            ("images/Dup.png", b"A", b'0'),
+            ("images/dup.png", b"B", b'0'),
+        ],
+    );
+    assert!(matches!(
+        inspect_tar_entries(&dup_case),
+        Err(CoreError::InvalidInput(_))
+    ));
 }
