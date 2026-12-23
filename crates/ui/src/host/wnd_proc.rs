@@ -19,13 +19,13 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
 use windows::Win32::Graphics::Direct2D::ID2D1RenderTarget;
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, ScreenToClient, ValidateRect, PAINTSTRUCT,
+    BeginPaint, ClientToScreen, EndPaint, ScreenToClient, ValidateRect, PAINTSTRUCT,
 };
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_A,
     VK_C, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F, VK_HOME, VK_LEFT, VK_MENU,
-    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP, VK_V, VK_X,
+    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VK_V, VK_X,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyWindow, GetClassNameW, GetClientRect, GetCursorPos, GetWindowLongPtrW,
@@ -39,12 +39,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WS_THICKFRAME,
 };
 
-use crate::contracts::{ActiveOverlay, DraggingSlider, FocusedField, SidebarView, UiCommand};
+use crate::contracts::{
+    ActiveOverlay, DraggingSlider, FocusedField, RectF, SidebarView, UiCommand,
+};
 use crate::gfx::{Canvas, GfxContext};
 use crate::host::commands;
 use crate::host::state::{HostState, TIMER_SETTINGS_FLUSH, TIMER_TOAST_EXPIRE};
 use crate::host::types::{
-    LanInboundEvent, WorkerRequest, TIMER_AUTOSTART_SYNC, TIMER_AUTO_UPDATE_CHECK,
+    LanInboundEvent, PreviewRequest, WorkerRequest, TIMER_AUTOSTART_SYNC, TIMER_AUTO_UPDATE_CHECK,
     TIMER_CLICK_OUTSIDE, TIMER_EDGE_POLL, TIMER_EXPIRY_CLEANUP, TIMER_HOVER_PREVIEW, TIMER_HW_SYNC,
     TIMER_IDLE_TRIM, TIMER_MEM_REFRESH, TIMER_TRAY_TASKBAR_SYNC, TIMER_UPDATE_BLINK,
     WM_APP_ANIM_TICK, WM_APP_AUTOSTART_RESULT, WM_APP_BACKFILL_DONE, WM_APP_BACKFILL_PROGRESS,
@@ -190,7 +192,11 @@ pub(crate) fn paint(state: &mut HostState) {
     if device_lost {
         state.invalidate();
     }
-    state.sync_hover_preview();
+    if state.preview.is_kbd_preview() {
+        refresh_kbd_preview(state);
+    } else {
+        state.sync_hover_preview();
+    }
 }
 
 /// Reads a signed 16-bit coordinate out of an `lParam`.
@@ -386,7 +392,9 @@ fn on_mouse_move(host: &Rc<RefCell<HostState>>, wparam: WPARAM, lparam: LPARAM) 
             }
             if visual_change {
                 state.invalidate();
-                state.sync_hover_preview();
+                if !state.preview.is_kbd_preview() {
+                    state.sync_hover_preview();
+                }
             }
         }
     }
@@ -697,6 +705,94 @@ fn ensure_selected_card_in_view(state: &mut HostState) {
     }
 }
 
+fn selected_card_rect_dip(state: &HostState, index: usize, owner: RECT) -> RectF {
+    let dpi = state.dpi_scale.max(0.5);
+    if let Some(zone) = state
+        .layout
+        .hit_zones
+        .iter()
+        .rev()
+        .find(|z| z.card_idx == Some(index))
+    {
+        let mut tl = POINT {
+            x: (zone.rect.x * dpi).round() as i32,
+            y: (zone.rect.y * dpi).round() as i32,
+        };
+        let mut br = POINT {
+            x: (zone.rect.right() * dpi).round() as i32,
+            y: (zone.rect.bottom() * dpi).round() as i32,
+        };
+        if !state.hwnd.0.is_null()
+            && unsafe { ClientToScreen(state.hwnd, &mut tl) }.as_bool()
+            && unsafe { ClientToScreen(state.hwnd, &mut br) }.as_bool()
+        {
+            return RectF::new(
+                (tl.x - owner.left) as f32 / dpi,
+                (tl.y - owner.top) as f32 / dpi,
+                (br.x - tl.x).max(1) as f32 / dpi,
+                (br.y - tl.y).max(1) as f32 / dpi,
+            );
+        }
+        return zone.rect;
+    }
+    // Fallback: vertically centered beside the owner window.
+    let owner_w_dip = (owner.right - owner.left).max(1) as f32 / dpi;
+    let owner_h_dip = (owner.bottom - owner.top).max(1) as f32 / dpi;
+    RectF::new(0.0, (owner_h_dip * 0.5 - 40.0).max(0.0), owner_w_dip, 80.0)
+}
+
+fn build_selected_preview_request(state: &HostState) -> Option<PreviewRequest> {
+    if !state.visible
+        || state.overlay != ActiveOverlay::None
+        || (state.is_sidebar() && state.sidebar_view != SidebarView::Clipboard)
+    {
+        return None;
+    }
+    let index = state.selected_index;
+    let card = state.cards.get(index)?.clone();
+    let owner = win::window_fx::get_window_rect(state.hwnd)?;
+    let revealed = state.revealed_masks.contains(&card.id);
+    let card_rect_dip = selected_card_rect_dip(state, index, owner);
+    Some(PreviewRequest {
+        card,
+        theme: state.settings_mgr.settings.theme_mode,
+        backdrop: state.settings_mgr.settings.backdrop_material,
+        window_opacity: state.settings_mgr.settings.window_opacity,
+        lang: state.lang.clone(),
+        auto_mask: state.settings_mgr.settings.masks_sensitive(),
+        revealed,
+        owner_rect_px: (
+            owner.left,
+            owner.top,
+            owner.right - owner.left,
+            owner.bottom - owner.top,
+        ),
+        card_rect_dip,
+        dock_left: state.dock_left,
+        is_centered: !state.is_sidebar(),
+        dpi_scale: state.dpi_scale,
+    })
+}
+
+fn refresh_kbd_preview(state: &mut HostState) {
+    // M-01: extract the owned snapshot before touching the popup window.
+    if let Some(request) = build_selected_preview_request(state) {
+        state.preview.show_kbd(request);
+    } else {
+        state.preview.hide();
+    }
+}
+
+fn show_selected_kbd_preview(state: &mut HostState) {
+    if !state.hwnd.0.is_null() {
+        unsafe {
+            let _ = KillTimer(state.hwnd, TIMER_HOVER_PREVIEW);
+        }
+    }
+    state.pending_preview = None;
+    refresh_kbd_preview(state);
+}
+
 enum KeyPostAction {
     None,
     Dispatch(UiCommand),
@@ -704,22 +800,25 @@ enum KeyPostAction {
     PasteCard(i64, bool),
 }
 
-fn on_key_down(host: &Rc<RefCell<HostState>>, wparam: WPARAM) {
-    let key = wparam.0 as u16;
-    let control = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
-    let shift = unsafe { (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 };
-    let alt = unsafe { (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 };
+fn handle_key_down(
+    state: &mut HostState,
+    key: u16,
+    control: bool,
+    shift: bool,
+    alt: bool,
+) -> KeyPostAction {
+    if state.focused == FocusedField::Blacklist && state.settings_win.is_open() {
+        return KeyPostAction::None;
+    }
 
-    let post_action = {
-        let Ok(mut guard) = host.try_borrow_mut() else {
-            return;
-        };
-        let state = &mut *guard;
-        if state.focused == FocusedField::Blacklist && state.settings_win.is_open() {
-            return;
-        }
-
-        if key == VK_ESCAPE.0 {
+    if key == VK_ESCAPE.0 {
+        if state.preview.is_kbd_preview()
+            && state.overlay == ActiveOverlay::None
+            && state.focused == FocusedField::None
+        {
+            state.cancel_hover_preview();
+            KeyPostAction::None
+        } else {
             state.cancel_hover_preview();
             if state.overlay != ActiveOverlay::None {
                 state.overlay = ActiveOverlay::None;
@@ -740,245 +839,287 @@ fn on_key_down(host: &Rc<RefCell<HostState>>, wparam: WPARAM) {
                 state.hide_window();
                 KeyPostAction::None
             }
-        } else if control && !alt && key == VK_F.0 {
-            if state.overlay == ActiveOverlay::CenteredSettings {
-                state.overlay = ActiveOverlay::None;
+        }
+    } else if control && !alt && !shift && key == b'K' as u16 {
+        if state.overlay == ActiveOverlay::None {
+            state.cancel_hover_preview();
+            state.overlay = ActiveOverlay::ShortcutHelp;
+            state.focused = FocusedField::None;
+            state.invalidate();
+        } else if state.overlay == ActiveOverlay::ShortcutHelp {
+            state.overlay = ActiveOverlay::None;
+            state.invalidate();
+        }
+        KeyPostAction::None
+    } else if control && !alt && key == VK_F.0 {
+        if state.overlay == ActiveOverlay::CenteredSettings {
+            state.overlay = ActiveOverlay::None;
+        }
+        if state.overlay == ActiveOverlay::None {
+            if state.is_sidebar() && state.sidebar_view != SidebarView::Clipboard {
+                state.sidebar_view = SidebarView::Clipboard;
+                state.sync_hw_timer();
             }
-            if state.overlay == ActiveOverlay::None {
-                if state.is_sidebar() && state.sidebar_view != SidebarView::Clipboard {
-                    state.sidebar_view = SidebarView::Clipboard;
-                    state.sync_hw_timer();
+            state.focused = FocusedField::Search;
+            state.invalidate();
+        }
+        KeyPostAction::None
+    } else if state.focused != FocusedField::None {
+        if control && !alt && key == VK_A.0 {
+            if let Some(buf) = state.focused_buffer_mut() {
+                if buf.select_all() {
+                    state.invalidate();
                 }
-                state.focused = FocusedField::Search;
+            }
+            KeyPostAction::None
+        } else if control && !alt && key == VK_C.0 {
+            let selected = state
+                .focused_buffer_mut()
+                .and_then(|buf| buf.selected_text().map(str::to_string));
+            if let Some(text) = selected {
+                let _ = win::clipboard::set_clipboard_text(&text);
+            }
+            KeyPostAction::None
+        } else if control && !alt && key == VK_X.0 {
+            let cut = state.focused_buffer_mut().and_then(|buf| {
+                let text = buf.selected_text().map(str::to_string)?;
+                buf.delete_selection();
+                Some(text)
+            });
+            if let Some(text) = cut {
+                let _ = win::clipboard::set_clipboard_text(&text);
+                sync_focused_text_change(state);
                 state.invalidate();
             }
             KeyPostAction::None
-        } else if state.focused != FocusedField::None {
-            if control && !alt && key == VK_A.0 {
-                if let Some(buf) = state.focused_buffer_mut() {
-                    if buf.select_all() {
-                        state.invalidate();
-                    }
-                }
-                KeyPostAction::None
-            } else if control && !alt && key == VK_C.0 {
-                let selected = state
-                    .focused_buffer_mut()
-                    .and_then(|buf| buf.selected_text().map(str::to_string));
-                if let Some(text) = selected {
-                    let _ = win::clipboard::set_clipboard_text(&text);
-                }
-                KeyPostAction::None
-            } else if control && !alt && key == VK_X.0 {
-                let cut = state.focused_buffer_mut().and_then(|buf| {
-                    let text = buf.selected_text().map(str::to_string)?;
-                    buf.delete_selection();
-                    Some(text)
-                });
-                if let Some(text) = cut {
-                    let _ = win::clipboard::set_clipboard_text(&text);
-                    sync_focused_text_change(state);
-                    state.invalidate();
-                }
-                KeyPostAction::None
-            } else if control && !alt && key == VK_V.0 {
-                if let Some(clip) = win::clipboard::get_clipboard_text() {
-                    let multiline = matches!(
-                        state.focused,
-                        FocusedField::Scratchpad | FocusedField::AddTagTemplate
-                    );
-                    let text = if multiline {
-                        clip
-                    } else {
-                        clip.replace(['\r', '\n'], " ")
-                    };
-                    if let Some(buf) = state.focused_buffer_mut() {
-                        buf.insert_str(&text);
-                    }
-                    sync_focused_text_change(state);
-                    state.invalidate();
-                }
-                KeyPostAction::None
-            } else if key == VK_TAB.0 {
-                state.focused = match (state.overlay, state.focused, shift) {
-                    (ActiveOverlay::AddTag, FocusedField::AddTagName, false) => {
-                        FocusedField::AddTagIcon
-                    }
-                    (ActiveOverlay::AddTag, FocusedField::AddTagIcon, false) => {
-                        FocusedField::AddTagTemplate
-                    }
-                    (ActiveOverlay::AddTag, FocusedField::AddTagTemplate, false) => {
-                        FocusedField::AddTagName
-                    }
-                    (ActiveOverlay::AddTag, FocusedField::AddTagName, true) => {
-                        FocusedField::AddTagTemplate
-                    }
-                    (ActiveOverlay::AddTag, FocusedField::AddTagIcon, true) => {
-                        FocusedField::AddTagName
-                    }
-                    (ActiveOverlay::AddTag, FocusedField::AddTagTemplate, true) => {
-                        FocusedField::AddTagIcon
-                    }
-                    (_, other, _) => other,
-                };
-                state.invalidate();
-                KeyPostAction::None
-            } else if key == VK_RETURN.0 {
-                match state.focused {
-                    FocusedField::Search => state
-                        .cards
-                        .get(state.selected_index)
-                        .map(|card| KeyPostAction::PasteCard(card.id, shift))
-                        .unwrap_or(KeyPostAction::None),
-                    FocusedField::Scratchpad | FocusedField::AddTagTemplate => {
-                        if let Some(buf) = state.focused_buffer_mut() {
-                            buf.insert_char('\n');
-                        }
-                        sync_focused_text_change(state);
-                        state.invalidate();
-                        KeyPostAction::None
-                    }
-                    FocusedField::AddTagName | FocusedField::AddTagIcon => {
-                        KeyPostAction::Dispatch(UiCommand::AddTagSave)
-                    }
-                    _ => {
-                        state.focused = FocusedField::None;
-                        state.invalidate();
-                        KeyPostAction::None
-                    }
-                }
-            } else {
-                let mut edited = false;
-                let mut moved = false;
-                if let Some(buf) = state.focused_buffer_mut() {
-                    if key == VK_LEFT.0 {
-                        moved = buf.move_left_ext(shift);
-                    } else if key == VK_RIGHT.0 {
-                        moved = buf.move_right_ext(shift);
-                    } else if key == VK_HOME.0 {
-                        moved = buf.move_home_ext(shift);
-                    } else if key == VK_END.0 {
-                        moved = buf.move_end_ext(shift);
-                    } else if key == VK_DELETE.0 {
-                        edited = buf.delete_forward();
-                    }
-                }
-                if edited {
-                    sync_focused_text_change(state);
-                }
-                if edited || moved {
-                    state.invalidate();
-                }
-                KeyPostAction::None
-            }
-        } else if key == VK_RETURN.0 && state.overlay == ActiveOverlay::AddTag {
-            KeyPostAction::Dispatch(UiCommand::AddTagSave)
-        } else {
-            let on_clipboard_view = state.overlay == ActiveOverlay::None
-                && (!state.is_sidebar() || state.sidebar_view == SidebarView::Clipboard);
-            if !on_clipboard_view {
-                return;
-            }
-            if control && !alt && key == b'Z' as u16 {
-                let _ = commands::undo_last_delete(state);
-                return;
-            }
-            let n = state.cards.len();
-            if n == 0 {
-                return;
-            }
-            let cols = if state.is_sidebar() {
-                1
-            } else {
-                centered_grid_cols(centered_dip_width(state))
-            };
-            if control && !alt && key == VK_A.0 {
-                state.select_all_visible_cards();
-                state.invalidate();
-                KeyPostAction::None
-            } else if control && !alt && key == VK_C.0 {
-                if state.multi_select_mode && !state.selected_card_ids.is_empty() {
-                    KeyPostAction::Dispatch(UiCommand::MultiCopyMerged)
+        } else if control && !alt && key == VK_V.0 {
+            if let Some(clip) = win::clipboard::get_clipboard_text() {
+                let multiline = matches!(
+                    state.focused,
+                    FocusedField::Scratchpad | FocusedField::AddTagTemplate
+                );
+                let text = if multiline {
+                    clip
                 } else {
-                    state
-                        .cards
-                        .get(state.selected_index)
-                        .map(|card| KeyPostAction::CopyCard(card.id, false))
-                        .unwrap_or(KeyPostAction::None)
+                    clip.replace(['\r', '\n'], " ")
+                };
+                if let Some(buf) = state.focused_buffer_mut() {
+                    buf.insert_str(&text);
                 }
-            } else if control && !alt && !shift && key == b'M' as u16 {
+                sync_focused_text_change(state);
+                state.invalidate();
+            }
+            KeyPostAction::None
+        } else if key == VK_TAB.0 {
+            state.focused = match (state.overlay, state.focused, shift) {
+                (ActiveOverlay::AddTag, FocusedField::AddTagName, false) => {
+                    FocusedField::AddTagIcon
+                }
+                (ActiveOverlay::AddTag, FocusedField::AddTagIcon, false) => {
+                    FocusedField::AddTagTemplate
+                }
+                (ActiveOverlay::AddTag, FocusedField::AddTagTemplate, false) => {
+                    FocusedField::AddTagName
+                }
+                (ActiveOverlay::AddTag, FocusedField::AddTagName, true) => {
+                    FocusedField::AddTagTemplate
+                }
+                (ActiveOverlay::AddTag, FocusedField::AddTagIcon, true) => FocusedField::AddTagName,
+                (ActiveOverlay::AddTag, FocusedField::AddTagTemplate, true) => {
+                    FocusedField::AddTagIcon
+                }
+                (_, other, _) => other,
+            };
+            state.invalidate();
+            KeyPostAction::None
+        } else if key == VK_RETURN.0 {
+            match state.focused {
+                FocusedField::Search => state
+                    .cards
+                    .get(state.selected_index)
+                    .map(|card| KeyPostAction::PasteCard(card.id, shift))
+                    .unwrap_or(KeyPostAction::None),
+                FocusedField::Scratchpad | FocusedField::AddTagTemplate => {
+                    if let Some(buf) = state.focused_buffer_mut() {
+                        buf.insert_char('\n');
+                    }
+                    sync_focused_text_change(state);
+                    state.invalidate();
+                    KeyPostAction::None
+                }
+                FocusedField::AddTagName | FocusedField::AddTagIcon => {
+                    KeyPostAction::Dispatch(UiCommand::AddTagSave)
+                }
+                _ => {
+                    state.focused = FocusedField::None;
+                    state.invalidate();
+                    KeyPostAction::None
+                }
+            }
+        } else {
+            let mut edited = false;
+            let mut moved = false;
+            if let Some(buf) = state.focused_buffer_mut() {
+                if key == VK_LEFT.0 {
+                    moved = buf.move_left_ext(shift);
+                } else if key == VK_RIGHT.0 {
+                    moved = buf.move_right_ext(shift);
+                } else if key == VK_HOME.0 {
+                    moved = buf.move_home_ext(shift);
+                } else if key == VK_END.0 {
+                    moved = buf.move_end_ext(shift);
+                } else if key == VK_DELETE.0 {
+                    edited = buf.delete_forward();
+                }
+            }
+            if edited {
+                sync_focused_text_change(state);
+            }
+            if edited || moved {
+                state.invalidate();
+            }
+            KeyPostAction::None
+        }
+    } else if key == VK_RETURN.0 && state.overlay == ActiveOverlay::AddTag {
+        KeyPostAction::Dispatch(UiCommand::AddTagSave)
+    } else {
+        let on_clipboard_view = state.overlay == ActiveOverlay::None
+            && (!state.is_sidebar() || state.sidebar_view == SidebarView::Clipboard);
+        if !on_clipboard_view {
+            return KeyPostAction::None;
+        }
+        if control && !alt && key == b'Z' as u16 {
+            let _ = commands::undo_last_delete(state);
+            return KeyPostAction::None;
+        }
+        let n = state.cards.len();
+        if n == 0 {
+            return KeyPostAction::None;
+        }
+        let cols = if state.is_sidebar() {
+            1
+        } else {
+            centered_grid_cols(centered_dip_width(state))
+        };
+        if control && !alt && key == VK_A.0 {
+            state.select_all_visible_cards();
+            state.invalidate();
+            KeyPostAction::None
+        } else if control && !alt && key == VK_C.0 {
+            if state.multi_select_mode && !state.selected_card_ids.is_empty() {
+                KeyPostAction::Dispatch(UiCommand::MultiCopyMerged)
+            } else {
                 state
                     .cards
                     .get(state.selected_index)
-                    .map(|card| KeyPostAction::Dispatch(UiCommand::CardEditNote(card.id)))
+                    .map(|card| KeyPostAction::CopyCard(card.id, false))
                     .unwrap_or(KeyPostAction::None)
-            } else if !control && !alt && key == b'P' as u16 {
+            }
+        } else if control && !alt && !shift && key == b'M' as u16 {
+            state
+                .cards
+                .get(state.selected_index)
+                .map(|card| KeyPostAction::Dispatch(UiCommand::CardEditNote(card.id)))
+                .unwrap_or(KeyPostAction::None)
+        } else if !control && !alt && !shift && key == VK_SPACE.0 {
+            if state.preview.is_visible() {
+                state.cancel_hover_preview();
+            } else {
+                show_selected_kbd_preview(state);
+            }
+            KeyPostAction::None
+        } else if !control && !alt && key == b'P' as u16 {
+            state
+                .cards
+                .get(state.selected_index)
+                .map(|card| KeyPostAction::Dispatch(UiCommand::CardTogglePin(card.id)))
+                .unwrap_or(KeyPostAction::None)
+        } else if !control && !alt && (b'1' as u16..=b'9' as u16).contains(&key) {
+            let idx = (key - b'1' as u16) as usize;
+            state
+                .cards
+                .get(idx)
+                .map(|card| KeyPostAction::PasteCard(card.id, shift))
+                .unwrap_or(KeyPostAction::None)
+        } else if !control && !alt && key == VK_RETURN.0 {
+            if state.multi_select_mode && !state.selected_card_ids.is_empty() {
+                KeyPostAction::Dispatch(UiCommand::MultiPasteMerged)
+            } else {
                 state
                     .cards
                     .get(state.selected_index)
-                    .map(|card| KeyPostAction::Dispatch(UiCommand::CardTogglePin(card.id)))
-                    .unwrap_or(KeyPostAction::None)
-            } else if !control && !alt && (b'1' as u16..=b'9' as u16).contains(&key) {
-                let idx = (key - b'1' as u16) as usize;
-                state
-                    .cards
-                    .get(idx)
                     .map(|card| KeyPostAction::PasteCard(card.id, shift))
                     .unwrap_or(KeyPostAction::None)
-            } else if !control && !alt && key == VK_RETURN.0 {
-                if state.multi_select_mode && !state.selected_card_ids.is_empty() {
-                    KeyPostAction::Dispatch(UiCommand::MultiPasteMerged)
-                } else {
-                    state
-                        .cards
-                        .get(state.selected_index)
-                        .map(|card| KeyPostAction::PasteCard(card.id, shift))
-                        .unwrap_or(KeyPostAction::None)
-                }
-            } else if !control && !alt && key == VK_DELETE.0 {
-                if state.multi_select_mode && !state.selected_card_ids.is_empty() {
-                    KeyPostAction::Dispatch(UiCommand::MultiDeleteSelected)
-                } else {
-                    state
-                        .cards
-                        .get(state.selected_index)
-                        .map(|card| KeyPostAction::Dispatch(UiCommand::CardDelete(card.id)))
-                        .unwrap_or(KeyPostAction::None)
-                }
-            } else if key == VK_DOWN.0 {
-                state.selected_index = (state.selected_index + cols).min(n - 1);
-                ensure_selected_card_in_view(state);
-                state.invalidate();
-                KeyPostAction::None
-            } else if key == VK_UP.0 {
-                state.selected_index = state.selected_index.saturating_sub(cols);
-                ensure_selected_card_in_view(state);
-                state.invalidate();
-                KeyPostAction::None
-            } else if key == VK_RIGHT.0 && cols > 1 {
-                state.selected_index = (state.selected_index + 1).min(n - 1);
-                ensure_selected_card_in_view(state);
-                state.invalidate();
-                KeyPostAction::None
-            } else if key == VK_LEFT.0 && cols > 1 {
-                state.selected_index = state.selected_index.saturating_sub(1);
-                ensure_selected_card_in_view(state);
-                state.invalidate();
-                KeyPostAction::None
-            } else if key == VK_HOME.0 {
-                state.selected_index = 0;
-                state.list_scroll_y = 0.0;
-                state.invalidate();
-                KeyPostAction::None
-            } else if key == VK_END.0 {
-                state.selected_index = n - 1;
-                state.list_scroll_y = state.list_max_scroll;
-                state.invalidate();
-                KeyPostAction::None
-            } else {
-                KeyPostAction::None
             }
+        } else if !control && !alt && key == VK_DELETE.0 {
+            if state.multi_select_mode && !state.selected_card_ids.is_empty() {
+                KeyPostAction::Dispatch(UiCommand::MultiDeleteSelected)
+            } else {
+                state
+                    .cards
+                    .get(state.selected_index)
+                    .map(|card| KeyPostAction::Dispatch(UiCommand::CardDelete(card.id)))
+                    .unwrap_or(KeyPostAction::None)
+            }
+        } else if key == VK_DOWN.0 {
+            state.selected_index = (state.selected_index + cols).min(n - 1);
+            ensure_selected_card_in_view(state);
+            state.invalidate();
+            if state.preview.is_visible() {
+                show_selected_kbd_preview(state);
+            }
+            KeyPostAction::None
+        } else if key == VK_UP.0 {
+            state.selected_index = state.selected_index.saturating_sub(cols);
+            ensure_selected_card_in_view(state);
+            state.invalidate();
+            if state.preview.is_visible() {
+                show_selected_kbd_preview(state);
+            }
+            KeyPostAction::None
+        } else if key == VK_RIGHT.0 && cols > 1 {
+            state.selected_index = (state.selected_index + 1).min(n - 1);
+            ensure_selected_card_in_view(state);
+            state.invalidate();
+            if state.preview.is_visible() {
+                show_selected_kbd_preview(state);
+            }
+            KeyPostAction::None
+        } else if key == VK_LEFT.0 && cols > 1 {
+            state.selected_index = state.selected_index.saturating_sub(1);
+            ensure_selected_card_in_view(state);
+            state.invalidate();
+            if state.preview.is_visible() {
+                show_selected_kbd_preview(state);
+            }
+            KeyPostAction::None
+        } else if key == VK_HOME.0 {
+            state.selected_index = 0;
+            state.list_scroll_y = 0.0;
+            state.invalidate();
+            KeyPostAction::None
+        } else if key == VK_END.0 {
+            state.selected_index = n - 1;
+            state.list_scroll_y = state.list_max_scroll;
+            state.invalidate();
+            KeyPostAction::None
+        } else {
+            KeyPostAction::None
         }
+    }
+}
+
+fn on_key_down(host: &Rc<RefCell<HostState>>, wparam: WPARAM) {
+    let key = wparam.0 as u16;
+    let control = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
+    let shift = unsafe { (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 };
+    let alt = unsafe { (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 };
+
+    let post_action = {
+        let Ok(mut guard) = host.try_borrow_mut() else {
+            return;
+        };
+        handle_key_down(&mut guard, key, control, shift, alt)
     };
 
     match post_action {
@@ -1932,6 +2073,101 @@ mod tests {
 
         crate::host::settings_window::close_settings_window(&host);
         drop(host);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ctrl_k_toggles_shortcut_help_without_overriding_other_overlays_and_esc_closes() {
+        let _com = win::com::ComGuard::sta();
+        let dir = std::env::temp_dir().join(format!(
+            "clipvertex_wnd_proc_shortcut_help_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut config = crate::host::types::HostRuntimeConfig::new(dir.clone(), dir.clone());
+        config.self_test = true;
+        let mut state = HostState::try_new(config, HWND::default()).expect("HostState");
+
+        assert_eq!(state.overlay, ActiveOverlay::None);
+        handle_key_down(&mut state, b'K' as u16, true, false, false);
+        assert_eq!(state.overlay, ActiveOverlay::ShortcutHelp);
+
+        handle_key_down(&mut state, b'K' as u16, true, false, false);
+        assert_eq!(state.overlay, ActiveOverlay::None);
+
+        handle_key_down(&mut state, b'K' as u16, true, false, false);
+        assert_eq!(state.overlay, ActiveOverlay::ShortcutHelp);
+        handle_key_down(&mut state, VK_ESCAPE.0, false, false, false);
+        assert_eq!(state.overlay, ActiveOverlay::None);
+
+        for other in [
+            ActiveOverlay::LanSync,
+            ActiveOverlay::AddTag,
+            ActiveOverlay::CenteredSettings,
+            ActiveOverlay::Update,
+        ] {
+            state.overlay = other;
+            handle_key_down(&mut state, b'K' as u16, true, false, false);
+            assert_eq!(state.overlay, other, "Ctrl+K must not override {other:?}");
+        }
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn space_does_not_hijack_focused_input_fields() {
+        let _com = win::com::ComGuard::sta();
+        let dir = std::env::temp_dir().join(format!(
+            "clipvertex_wnd_proc_space_focus_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut config = crate::host::types::HostRuntimeConfig::new(dir.clone(), dir.clone());
+        config.self_test = true;
+        let mut state = HostState::try_new(config, HWND::default()).expect("HostState");
+        state.visible = true;
+        state.cards.push(crate::contracts::CardViewItem {
+            id: 1,
+            item_type: domain::models::ItemType::Text,
+            content: "hello".to_string(),
+            summary: "hello".to_string(),
+            source_app: "Test".to_string(),
+            created_at: "2026-01-01T00:00:00".to_string(),
+            is_pinned: false,
+            is_favorite: false,
+            char_count: 5,
+            custom_tag: String::new(),
+            ocr_text: String::new(),
+            note: String::new(),
+            full_image_path: String::new(),
+            full_source_icon_path: String::new(),
+            is_ocr_keyword_matched: false,
+            sensitive: None,
+            sha256: String::new(),
+            ocr_status: domain::models::OcrStatus::Done,
+        });
+
+        for field in [FocusedField::Search, FocusedField::Scratchpad] {
+            state.focused = field;
+            let action = handle_key_down(&mut state, VK_SPACE.0, false, false, false);
+            assert!(matches!(action, KeyPostAction::None));
+            assert!(!state.preview.is_visible());
+            assert_eq!(state.focused, field);
+        }
+
+        // Also ensure selected_card_rect_dip falls back cleanly when hit_zones has no card rect.
+        let owner = RECT {
+            left: 100,
+            top: 200,
+            right: 460,
+            bottom: 820,
+        };
+        let fallback = selected_card_rect_dip(&state, 0, owner);
+        assert!(fallback.w > 0.0 && fallback.h > 0.0);
+        assert!(fallback.y > 0.0);
+
+        drop(state);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

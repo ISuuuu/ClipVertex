@@ -978,8 +978,182 @@ pub fn draw_active_overlay(
         ActiveOverlay::Update => {
             draw_update_overlay(c, st, th, bounds, hover_pt, &lang);
         }
+        ActiveOverlay::ShortcutHelp => {
+            draw_shortcut_help_overlay(c, st, th, bounds, hover_pt, &lang);
+        }
         ActiveOverlay::None | ActiveOverlay::CenteredSettings => {}
     }
+}
+
+pub fn draw_shortcut_help_overlay(
+    c: &Canvas<'_>,
+    st: &mut ViewCtx<'_, '_>,
+    th: &ThemeRuntime,
+    bounds: RectF,
+    hover_pt: Option<(f32, f32)>,
+    lang: &str,
+) {
+    let wide = bounds.w >= 540.0;
+    let pad_x = 16.0;
+    let header_h = 44.0;
+    let footer_h = 34.0;
+    let cols = 2usize;
+    let rows = 6usize;
+    let row_gap = 6.0;
+    let col_gap = if wide { 20.0 } else { 10.0 };
+    let row_h = if wide { 30.0 } else { 44.0 };
+    let body_pad_y = 12.0;
+    let body_h = rows as f32 * row_h + (rows.saturating_sub(1)) as f32 * row_gap;
+    let mw = if wide {
+        (bounds.w - 80.0).clamp(480.0, 620.0)
+    } else {
+        (bounds.w - 24.0).clamp(260.0, 336.0)
+    };
+    let mh = header_h + body_pad_y * 2.0 + body_h + footer_h;
+    let mr = RectF::new(
+        bounds.x + (bounds.w - mw) * 0.5,
+        bounds.y + (bounds.h - mh) * 0.5,
+        mw,
+        mh,
+    );
+
+    c.fill_rounded(mr, 12.0, th.spec.surface.with_alpha(252));
+    c.stroke_rounded(mr.inset(0.5), 12.0, 1.0, th.border);
+    // Swallow clicks inside the modal so only the backdrop/close button cancels.
+    st.push_hit(mr, UiCommand::FocusField(FocusedField::None), false);
+
+    c.draw_text(
+        tr(lang, "ShortcutHelpTitle"),
+        RectF::new(mr.x + pad_x, mr.y, mw - pad_x * 2.0 - 30.0, header_h),
+        FontRole::Title13Semi,
+        th.text_primary,
+        TextAlign::Left,
+        true,
+    );
+    let close_s = 24.0;
+    let close_r = RectF::new(
+        mr.right() - pad_x + 2.0 - close_s,
+        mr.y + (header_h - close_s) * 0.5,
+        close_s,
+        close_s,
+    );
+    draw_icon_btn(
+        c,
+        st,
+        th,
+        close_r,
+        IconKind::Close,
+        false,
+        false,
+        hover_pt
+            .map(|(x, y)| close_r.contains(x, y))
+            .unwrap_or(false),
+        UiCommand::OverlayCancel,
+    );
+    c.draw_line(
+        mr.x + pad_x,
+        mr.y + header_h - 0.5,
+        mr.right() - pad_x,
+        mr.y + header_h - 0.5,
+        1.0,
+        th.border,
+    );
+
+    let wake_hotkey = format_toggle_hotkey_label(st.settings, lang);
+    let items: [(String, &'static str); 12] = [
+        (wake_hotkey, "ShortcutWakePanel"),
+        ("Enter".to_string(), "ShortcutPaste"),
+        ("Shift+Enter".to_string(), "ShortcutPastePlain"),
+        ("Ctrl+C".to_string(), "ShortcutCopy"),
+        ("Ctrl+F".to_string(), "ShortcutSearch"),
+        ("Space".to_string(), "ShortcutPreview"),
+        ("Ctrl+M".to_string(), "ShortcutEditNote"),
+        ("P".to_string(), "ShortcutPinCard"),
+        ("Del".to_string(), "ShortcutDelete"),
+        ("Ctrl+Z".to_string(), "ShortcutUndoDelete"),
+        ("Ctrl+A".to_string(), "ShortcutMultiSelect"),
+        ("Ctrl+K".to_string(), "ShortcutHelpOverlay"),
+    ];
+
+    let inner_w = mw - pad_x * 2.0;
+    let col_w = (inner_w - col_gap * (cols.saturating_sub(1)) as f32) / cols as f32;
+    let body_y = mr.y + header_h + body_pad_y;
+
+    for (idx, (hotkey, desc_key)) in items.iter().enumerate() {
+        let col = idx / rows;
+        let row = idx % rows;
+        let cx = mr.x + pad_x + col as f32 * (col_w + col_gap);
+        let cy = body_y + row as f32 * (row_h + row_gap);
+        let desc = tr(lang, desc_key);
+
+        if wide {
+            let badge_w =
+                (c.gfx.measure_text_width(hotkey, FontRole::Mono10) + 14.0).clamp(42.0, 112.0);
+            let badge_h = 22.0;
+            let badge_r = RectF::new(cx, cy + (row_h - badge_h) * 0.5, badge_w, badge_h);
+            c.fill_rounded(badge_r, 5.0, th.input_bg);
+            c.stroke_rounded(badge_r.inset(0.5), 5.0, 1.0, th.border);
+            c.draw_text(
+                hotkey,
+                badge_r,
+                FontRole::Mono10,
+                th.text_primary,
+                TextAlign::Center,
+                true,
+            );
+            let label_x = badge_r.right() + 10.0;
+            let label_w = (cx + col_w - label_x).max(40.0);
+            c.draw_text(
+                desc,
+                RectF::new(label_x, cy, label_w, row_h),
+                FontRole::Ui115,
+                th.text_secondary,
+                TextAlign::Left,
+                true,
+            );
+        } else {
+            let badge_w =
+                (c.gfx.measure_text_width(hotkey, FontRole::Mono10) + 12.0).clamp(32.0, col_w);
+            let badge_h = 20.0;
+            let badge_r = RectF::new(cx, cy + 2.0, badge_w, badge_h);
+            c.fill_rounded(badge_r, 5.0, th.input_bg);
+            c.stroke_rounded(badge_r.inset(0.5), 5.0, 1.0, th.border);
+            c.draw_text(
+                hotkey,
+                badge_r,
+                FontRole::Mono10,
+                th.text_primary,
+                TextAlign::Center,
+                true,
+            );
+            c.draw_text(
+                desc,
+                RectF::new(cx, badge_r.bottom() + 2.0, col_w, 18.0),
+                FontRole::Ui105,
+                th.text_secondary,
+                TextAlign::Left,
+                true,
+            );
+        }
+    }
+
+    let footer_y = mr.bottom() - footer_h;
+    c.draw_line(
+        mr.x + pad_x,
+        footer_y + 0.5,
+        mr.right() - pad_x,
+        footer_y + 0.5,
+        1.0,
+        th.border,
+    );
+    c.draw_text(
+        tr(lang, "ShortcutHelpCloseHint"),
+        RectF::new(mr.x + pad_x, footer_y, inner_w, footer_h),
+        FontRole::Ui10,
+        th.text_secondary,
+        TextAlign::Center,
+        true,
+    );
 }
 
 fn format_bytes_human(bytes: u64) -> String {
@@ -1869,6 +2043,86 @@ mod tests {
                     matches!(&z.command, UiCommand::LanSelectAdapter(ip) if ip == expected_ip)
                 }),
                 "missing LanSelectAdapter hit zone for {expected_ip}"
+            );
+        }
+    }
+
+    #[test]
+    fn shortcut_help_overlay_renders_in_zh_and_en_with_cancel_hit_zone() {
+        let _com = ComGuard::sta();
+        let gfx = crate::gfx::GfxContext::new().expect("GfxContext");
+        let settings = AppSettings {
+            hotkey_modifiers: "Ctrl+Shift".to_string(),
+            hotkey_key: "Y".to_string(),
+            ..AppSettings::default()
+        };
+        let stats = DbStats::default();
+
+        for lang in ["zh-CN", "en-US"] {
+            let model = UiRenderModel {
+                settings: &settings,
+                lang,
+                cards: &[],
+                custom_tags: &[],
+                stats: &stats,
+                paste_queue: &[],
+                external_batch_items: &[],
+                revealed_masks: &[],
+                active_category: "all",
+                selected_index: 0,
+                hovered_card_idx: None,
+                hovered_card_rect: None,
+                multi_select_mode: false,
+                selected_card_ids: &[],
+                external_batch_active: false,
+                sidebar_view: SidebarView::Clipboard,
+                settings_tab: crate::contracts::SettingsTab::General,
+                overlay: ActiveOverlay::ShortcutHelp,
+                focused: FocusedField::None,
+                is_pinned: false,
+                search_input: TextBufferView::default(),
+                scratchpad_input: TextBufferView::default(),
+                scratchpad_expanded: false,
+                blacklist_input: TextBufferView::default(),
+                add_tag_name: TextBufferView::default(),
+                add_tag_icon: TextBufferView::default(),
+                add_tag_template: TextBufferView::default(),
+                list_scroll_y: 0.0,
+                list_max_scroll: 0.0,
+                settings_scroll_y: 0.0,
+                settings_max_scroll: 0.0,
+                actions_scroll_y: 0.0,
+                actions_max_scroll: 0.0,
+                pills_scroll_x: 0.0,
+                pills_max_scroll_x: 0.0,
+                dragging_slider: None,
+                slider_track_rect: RectF::default(),
+                brightness: 50,
+                volume: 50,
+                vol_muted: false,
+                media: MediaView::default(),
+                memory_text: "4 MB",
+                toast: None,
+                lan: None,
+                ocr_backfill_progress: None,
+                update: crate::contracts::UpdateView::default(),
+                switch_anims: &[],
+                caret_anchor_dip: (0.0, 0.0),
+            };
+            let mut out = FrameLayoutOutput::default();
+            gfx.render_offscreen_rgba(360, 620, 1.0, |c| {
+                render_sidebar(c, &model, &mut out, 360.0, 620.0, None);
+            })
+            .expect("render sidebar shortcut help overlay");
+
+            let cancel_count = out
+                .hit_zones
+                .iter()
+                .filter(|z| z.command == UiCommand::OverlayCancel)
+                .count();
+            assert!(
+                cancel_count >= 2,
+                "expected backdrop + close button OverlayCancel hit zones for {lang}, got {cancel_count}"
             );
         }
     }

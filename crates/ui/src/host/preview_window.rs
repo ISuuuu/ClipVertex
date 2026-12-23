@@ -90,11 +90,13 @@ pub struct PreviewWindow {
     thumbs: ThumbCache,
     gfx: Option<GfxContext>,
     visible: bool,
+    kbd_mode: bool,
     shown_card_id: Option<i64>,
     cache_key: Option<PreviewCacheKey>,
     /// Computed layout for `cache_key`, reused while the same card is shown so
     /// the popup never re-probes image metadata on pointer moves.
     dip_size: Option<(f32, f32)>,
+    last_placement: Option<(i32, i32, u32, u32)>,
 }
 
 impl Default for PreviewWindow {
@@ -122,14 +124,26 @@ impl PreviewWindow {
             thumbs: ThumbCache::new(),
             gfx: None,
             visible: false,
+            kbd_mode: false,
             shown_card_id: None,
             cache_key: None,
             dip_size: None,
+            last_placement: None,
         }
     }
 
     pub fn is_visible(&self) -> bool {
         self.visible
+    }
+
+    pub fn is_kbd_preview(&self) -> bool {
+        self.visible && self.kbd_mode
+    }
+
+    /// Shows (or updates in place) the popup from keyboard navigation (`Space` + arrows).
+    pub fn show_kbd(&mut self, request: PreviewRequest) {
+        self.kbd_mode = true;
+        self.show(request);
     }
 
     pub fn shown_card_id(&self) -> Option<i64> {
@@ -169,20 +183,23 @@ impl PreviewWindow {
             return;
         };
         let (popup_x, popup_y) = compute_placement(&request, px_w as i32, px_h as i32, dpi_scale);
-        unsafe {
-            let _ = SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                popup_x,
-                popup_y,
-                px_w as i32,
-                px_h as i32,
-                SWP_NOACTIVATE,
-            );
-        }
+        let placement = (popup_x, popup_y, px_w, px_h);
 
         // Paint only when the card itself (or its presentation inputs) changed.
         let needs_render = !same_card || self.surface.is_none();
+        if !self.visible && self.last_placement != Some(placement) {
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    popup_x,
+                    popup_y,
+                    px_w as i32,
+                    px_h as i32,
+                    SWP_NOACTIVATE,
+                );
+            }
+        }
         if needs_render {
             let theme = request.theme;
             let backdrop = request.backdrop;
@@ -215,13 +232,30 @@ impl PreviewWindow {
             }
         }
 
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        if self.visible && self.last_placement != Some(placement) {
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    popup_x,
+                    popup_y,
+                    px_w as i32,
+                    px_h as i32,
+                    SWP_NOACTIVATE,
+                );
+            }
+        }
+
+        if !self.visible {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
         }
         self.visible = true;
         self.shown_card_id = Some(request.card.id);
         self.cache_key = Some(cache_key);
         self.dip_size = Some((dip_w, dip_h));
+        self.last_placement = Some(placement);
     }
 
     /// Hides the popup and immediately releases the backing layered surface.
@@ -234,9 +268,11 @@ impl PreviewWindow {
             }
         }
         self.visible = false;
+        self.kbd_mode = false;
         self.shown_card_id = None;
         self.cache_key = None;
         self.dip_size = None;
+        self.last_placement = None;
         self.surface = None;
         self.thumbs.clear();
     }
