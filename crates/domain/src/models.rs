@@ -592,6 +592,10 @@ pub struct ClipboardItem {
     pub updated_at: String,
     #[serde(default)]
     pub note: String,
+    #[serde(default)]
+    pub rich_format: String, // "" / "html" / "rtf"
+    #[serde(default)]
+    pub rich_content: String,
     #[serde(skip)]
     pub full_image_path: String,
     #[serde(skip)]
@@ -621,6 +625,8 @@ impl Default for ClipboardItem {
             use_count: 1,
             updated_at: String::new(),
             note: String::new(),
+            rich_format: String::new(),
+            rich_content: String::new(),
             full_image_path: String::new(),
             full_source_icon_path: String::new(),
             is_ocr_keyword_matched: false,
@@ -1012,5 +1018,30 @@ mod tests {
         assert_eq!(custom.max_storage_mb, 512);
         assert_eq!(custom.max_text_mb, 16);
         assert_eq!(custom.max_image_mb, 10);
+    }
+
+    #[test]
+    fn clipboard_item_rich_fields_default_empty_and_roundtrip() {
+        let def = ClipboardItem::default();
+        assert_eq!(def.rich_format, "");
+        assert_eq!(def.rich_content, "");
+
+        let legacy: ClipboardItem =
+            serde_json::from_str(r#"{"ItemType": "Text", "Content": "plain"}"#)
+                .expect("deserialize legacy item");
+        assert_eq!(legacy.rich_format, "");
+        assert_eq!(legacy.rich_content, "");
+
+        let item = ClipboardItem {
+            content: "hello".to_string(),
+            rich_format: "html".to_string(),
+            rich_content: "<b>hello</b>".to_string(),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&item).expect("serialize");
+        let back: ClipboardItem = serde_json::from_str(&json).expect("roundtrip");
+        assert_eq!(back.content, "hello");
+        assert_eq!(back.rich_format, "html");
+        assert_eq!(back.rich_content, "<b>hello</b>");
     }
 }

@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use domain::app_policy::AppPolicyCache;
 use domain::card_meta::detect_is_code;
 use domain::models::{sha256_hex, AppSettings};
 use windows::core::{w, PCWSTR};
@@ -48,6 +49,9 @@ pub const MAX_DIB_DIMENSION: i32 = 16_384;
 
 /// Maximum UTF-16 byte size accepted when reading `CF_UNICODETEXT` (8 MiB).
 pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum byte size accepted when reading `"HTML Format"` / `"Rich Text Format"` (4 MiB).
+pub const MAX_CLIPBOARD_RICH_BYTES: usize = 4 * 1024 * 1024;
 
 /// `BI_RGB` compression tag.
 const BI_RGB: u32 = 0;
@@ -206,6 +210,15 @@ pub struct ClipboardCapture {
     pub source_process_known: bool,
     /// Set when the source is unknown and password-manager protection is on.
     pub force_mask: bool,
+}
+
+/// Extended capture result carrying optional rich format bytes and policy hints.
+#[derive(Debug, Clone)]
+pub struct RichClipboardCapture {
+    pub capture: ClipboardCapture,
+    pub rich_format: String,
+    pub rich_content: String,
+    pub skip_sensitive: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -543,17 +556,43 @@ pub fn clear_system_clipboard() -> bool {
 // Text
 // ---------------------------------------------------------------------------
 
+/// Computes the effective maximum UTF-16 byte length allowed for `CF_UNICODETEXT`.
+/// `max_text_mb == 0` still enforces the hard [`MAX_CLIPBOARD_TEXT_BYTES`] ceiling.
+pub fn effective_max_text_bytes(max_text_mb: u32) -> usize {
+    if max_text_mb == 0 {
+        MAX_CLIPBOARD_TEXT_BYTES
+    } else {
+        let configured = (max_text_mb as usize).saturating_mul(1024 * 1024);
+        MAX_CLIPBOARD_TEXT_BYTES.min(configured)
+    }
+}
+
+/// Pure bounds check for `CF_UNICODETEXT` HGLOBAL byte size with an explicit limit.
+pub fn is_valid_clipboard_text_byte_len_with_limit(byte_len: usize, max_bytes: usize) -> bool {
+    let cap = max_bytes.min(MAX_CLIPBOARD_TEXT_BYTES);
+    (2..=cap).contains(&byte_len)
+}
+
 /// Pure bounds check for `CF_UNICODETEXT` HGLOBAL byte size (SEC-09).
 pub fn is_valid_clipboard_text_byte_len(byte_len: usize) -> bool {
-    (2..=MAX_CLIPBOARD_TEXT_BYTES).contains(&byte_len)
+    is_valid_clipboard_text_byte_len_with_limit(byte_len, MAX_CLIPBOARD_TEXT_BYTES)
+}
+
+/// Returns `true` when `max_image_mb > 0` and the PNG payload exceeds `max_image_mb` MiB.
+pub fn exceeds_max_image_bytes(png_len: usize, max_image_mb: u32) -> bool {
+    if max_image_mb == 0 {
+        return false;
+    }
+    let limit = (max_image_mb as usize).saturating_mul(1024 * 1024);
+    png_len > limit
 }
 
 /// Reads raw `CF_UNICODETEXT` UTF-16 code units. The clipboard must already be open.
-unsafe fn read_raw_unicode_text_locked() -> Option<Vec<u16>> {
+unsafe fn read_raw_unicode_text_locked(max_bytes: usize) -> Option<Vec<u16>> {
     let handle = GetClipboardData(CF_UNICODETEXT.0 as u32).ok()?;
     let hmem = HGLOBAL(handle.0);
     let size = windows::Win32::System::Memory::GlobalSize(hmem);
-    if !is_valid_clipboard_text_byte_len(size) {
+    if !is_valid_clipboard_text_byte_len_with_limit(size, max_bytes) {
         return None;
     }
     let ptr = windows::Win32::System::Memory::GlobalLock(hmem) as *const u16;
@@ -576,7 +615,7 @@ pub fn get_clipboard_text() -> Option<String> {
         if !unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32) }.is_ok() {
             return None;
         }
-        unsafe { read_raw_unicode_text_locked()? }
+        unsafe { read_raw_unicode_text_locked(MAX_CLIPBOARD_TEXT_BYTES)? }
     };
     Some(decode_unicode_text(&raw))
 }
@@ -1115,12 +1154,17 @@ pub fn fix_dib_zero_alpha(bgra: &mut [u8]) {
     }
 }
 
-/// Copies raw bytes for a registered clipboard format from the open clipboard.
-unsafe fn extract_raw_format_bytes_locked(format: u32, min_len: usize) -> Option<Vec<u8>> {
+/// Copies raw bytes for a registered clipboard format from the open clipboard,
+/// rejecting payloads outside `min_len..=max_len` before allocating.
+unsafe fn extract_raw_format_bytes_bounded_locked(
+    format: u32,
+    min_len: usize,
+    max_len: usize,
+) -> Option<Vec<u8>> {
     let handle = GetClipboardData(format).ok()?;
     let hmem = HGLOBAL(handle.0);
     let size = windows::Win32::System::Memory::GlobalSize(hmem);
-    if size < min_len {
+    if size < min_len || size > max_len {
         return None;
     }
     let ptr = windows::Win32::System::Memory::GlobalLock(hmem) as *const u8;
@@ -1130,6 +1174,11 @@ unsafe fn extract_raw_format_bytes_locked(format: u32, min_len: usize) -> Option
     let data = std::slice::from_raw_parts(ptr, size).to_vec();
     let _ = windows::Win32::System::Memory::GlobalUnlock(hmem);
     Some(data)
+}
+
+/// Copies raw bytes for a registered clipboard format from the open clipboard.
+unsafe fn extract_raw_format_bytes_locked(format: u32, min_len: usize) -> Option<Vec<u8>> {
+    extract_raw_format_bytes_bounded_locked(format, min_len, usize::MAX)
 }
 
 /// Walks PNG chunk framing and returns the logical byte length ending at
@@ -1524,12 +1573,19 @@ fn filter_text_candidate(raw: &str, source_process: &str, has_bitmap: bool) -> O
     Some(text)
 }
 
+enum RawRichData {
+    Html(Vec<u8>),
+    Rtf(Vec<u8>),
+}
+
 enum RawClipboardData {
     Text {
         raw_utf16: Vec<u16>,
+        rich: Option<RawRichData>,
     },
     TextOrImage {
         raw_utf16: Vec<u16>,
+        rich: Option<RawRichData>,
         png: Option<Vec<u8>>,
         dib: Option<Vec<u8>>,
     },
@@ -1538,6 +1594,31 @@ enum RawClipboardData {
         dib: Option<Vec<u8>>,
     },
     Files(Vec<String>),
+}
+
+fn parse_raw_rich_data(raw: Option<RawRichData>) -> (String, String) {
+    match raw {
+        Some(RawRichData::Html(bytes)) => {
+            if let Some(fragment) = extract_html_fragment(&bytes) {
+                if !fragment.trim().is_empty() && fragment.len() <= MAX_CLIPBOARD_RICH_BYTES {
+                    return ("html".to_string(), fragment);
+                }
+            }
+            (String::new(), String::new())
+        }
+        Some(RawRichData::Rtf(mut bytes)) => {
+            while let Some(0) = bytes.last() {
+                bytes.pop();
+            }
+            if bytes.len() <= MAX_CLIPBOARD_RICH_BYTES && bytes.starts_with(b"{\\rtf") {
+                if let Ok(rtf) = String::from_utf8(bytes) {
+                    return ("rtf".to_string(), rtf);
+                }
+            }
+            (String::new(), String::new())
+        }
+        None => (String::new(), String::new()),
+    }
 }
 
 /// Captures the current clipboard honouring privacy formats, the pause state,
@@ -1550,13 +1631,26 @@ pub fn capture_clipboard(
     settings: &AppSettings,
     guard: &ClipboardGuard,
 ) -> Option<ClipboardCapture> {
+    capture_clipboard_with_policy(settings, guard, None).map(|rich| rich.capture)
+}
+
+/// Policy-aware variant of [`capture_clipboard`] that also enforces per-app
+/// [`AppPolicyCache`] flags, captures optional `"HTML Format"` / `"Rich Text Format"`
+/// payloads (up to [`MAX_CLIPBOARD_RICH_BYTES`]), and applies `max_text_mb` /
+/// `max_image_mb` capture limits.
+pub fn capture_clipboard_with_policy(
+    settings: &AppSettings,
+    guard: &ClipboardGuard,
+    policy_cache: Option<&AppPolicyCache>,
+) -> Option<RichClipboardCapture> {
     if guard.is_paused() {
         return None;
     }
 
     let source = get_foreground_app_info();
-    let fg_blacklisted = is_process_blacklisted(&source.process_name, settings);
-    if should_block_capture_by_processes(fg_blacklisted, false) {
+    let fg_blocked = is_process_blacklisted(&source.process_name, settings)
+        || policy_cache.is_some_and(|cache| cache.blocks_capture(&source.process_name));
+    if should_block_capture_by_processes(fg_blocked, false) {
         return None;
     }
 
@@ -1566,12 +1660,27 @@ pub fn capture_clipboard(
     } else {
         None
     };
-    let owner_blacklisted = owner_info
-        .as_ref()
-        .is_some_and(|owner| is_process_blacklisted(&owner.process_name, settings));
-    if should_block_capture_by_processes(fg_blacklisted, owner_blacklisted) {
+    let owner_blocked = owner_info.as_ref().is_some_and(|owner| {
+        is_process_blacklisted(&owner.process_name, settings)
+            || policy_cache.is_some_and(|cache| cache.blocks_capture(&owner.process_name))
+    });
+    if should_block_capture_by_processes(fg_blocked, owner_blocked) {
         return None;
     }
+
+    let copy_plain = policy_cache.is_some_and(|cache| {
+        cache.copy_plain(&source.process_name)
+            || owner_info
+                .as_ref()
+                .is_some_and(|owner| cache.copy_plain(&owner.process_name))
+    });
+    let skip_sensitive = policy_cache.is_some_and(|cache| {
+        cache.skip_sensitive(&source.process_name)
+            || owner_info
+                .as_ref()
+                .is_some_and(|owner| cache.skip_sensitive(&owner.process_name))
+    });
+    let max_text_bytes = effective_max_text_bytes(settings.max_text_mb);
 
     let (raw_data, sequence) = {
         let session = ClipboardSession::open()?;
@@ -1581,56 +1690,86 @@ pub fn capture_clipboard(
             return None;
         }
 
-        let raw_data = unsafe { read_raw_payload_locked() }?;
+        let raw_data = unsafe { read_raw_payload_locked(max_text_bytes, !copy_plain) }?;
         let sequence = clipboard_sequence_number();
         drop(session);
         (raw_data, sequence)
     };
 
-    let payload = match raw_data {
-        RawClipboardData::Text { raw_utf16 } => {
+    let (payload, raw_rich) = match raw_data {
+        RawClipboardData::Text { raw_utf16, rich } => {
             let raw = decode_unicode_text(&raw_utf16);
             let text = filter_text_candidate(&raw, &source.process_name, false)?;
-            text_payload(text)
+            (text_payload(text), rich)
         }
         RawClipboardData::TextOrImage {
             raw_utf16,
+            rich,
             png,
             dib,
         } => {
             let raw = decode_unicode_text(&raw_utf16);
             if let Some(text) = filter_text_candidate(&raw, &source.process_name, true) {
-                text_payload(text)
+                (text_payload(text), rich)
             } else {
-                image_payload_from_raw(png, dib)?
+                (image_payload_from_raw(png, dib)?, None)
             }
         }
-        RawClipboardData::Image { png, dib } => image_payload_from_raw(png, dib)?,
+        RawClipboardData::Image { png, dib } => (image_payload_from_raw(png, dib)?, None),
         RawClipboardData::Files(paths) => {
             let content = paths.join("\r\n");
-            ClipboardPayload::Files {
-                sha256: sha256_hex(content.as_bytes()),
-                paths,
-            }
+            (
+                ClipboardPayload::Files {
+                    sha256: sha256_hex(content.as_bytes()),
+                    paths,
+                },
+                None,
+            )
         }
     };
+
+    if let ClipboardPayload::Image { png, .. } = &payload {
+        if exceeds_max_image_bytes(png.len(), settings.max_image_mb) {
+            return None;
+        }
+    }
 
     if guard.consume_self_write(payload.sha256(), sequence) {
         return None;
     }
 
+    let (rich_format, rich_content) = parse_raw_rich_data(raw_rich);
     let process_known = effective_process_known(
         source.process_known,
         owner_info.as_ref().map(|owner| owner.process_known),
     );
-    Some(ClipboardCapture {
-        payload,
-        source_app: source.title,
-        source_process: source.process_name,
-        source_exe_path: source.exe_path,
-        source_process_known: process_known,
-        force_mask: !process_known && settings.ignore_password_managers,
+    Some(RichClipboardCapture {
+        capture: ClipboardCapture {
+            payload,
+            source_app: source.title,
+            source_process: source.process_name,
+            source_exe_path: source.exe_path,
+            source_process_known: process_known,
+            force_mask: !process_known && settings.ignore_password_managers,
+        },
+        rich_format,
+        rich_content,
+        skip_sensitive,
     })
+}
+
+unsafe fn read_raw_rich_locked(max_bytes: usize) -> Option<RawRichData> {
+    if let Some(fmt) = cf_html_format().filter(|&fmt| IsClipboardFormatAvailable(fmt).is_ok()) {
+        if let Some(bytes) = extract_raw_format_bytes_bounded_locked(fmt, 1, max_bytes) {
+            return Some(RawRichData::Html(bytes));
+        }
+    }
+    if let Some(fmt) = cf_rtf_format().filter(|&fmt| IsClipboardFormatAvailable(fmt).is_ok()) {
+        if let Some(bytes) = extract_raw_format_bytes_bounded_locked(fmt, 5, max_bytes) {
+            return Some(RawRichData::Rtf(bytes));
+        }
+    }
+    None
 }
 
 unsafe fn extract_raw_image_bytes_locked(
@@ -1646,7 +1785,10 @@ unsafe fn extract_raw_image_bytes_locked(
     (png, dib)
 }
 
-unsafe fn read_raw_payload_locked() -> Option<RawClipboardData> {
+unsafe fn read_raw_payload_locked(
+    max_text_bytes: usize,
+    capture_rich: bool,
+) -> Option<RawClipboardData> {
     let has_text = IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_ok();
     let png_format = cf_png_format().filter(|&fmt| IsClipboardFormatAvailable(fmt).is_ok());
     let has_dib = IsClipboardFormatAvailable(CF_DIBV5.0 as u32).is_ok()
@@ -1655,13 +1797,19 @@ unsafe fn read_raw_payload_locked() -> Option<RawClipboardData> {
     let has_files = IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok();
 
     if has_text && !has_files {
-        if let Some(raw_utf16) = read_raw_unicode_text_locked() {
+        if let Some(raw_utf16) = read_raw_unicode_text_locked(max_text_bytes) {
+            let rich = if capture_rich {
+                read_raw_rich_locked(MAX_CLIPBOARD_RICH_BYTES)
+            } else {
+                None
+            };
             if !has_image {
-                return Some(RawClipboardData::Text { raw_utf16 });
+                return Some(RawClipboardData::Text { raw_utf16, rich });
             }
             let (png, dib) = extract_raw_image_bytes_locked(png_format, has_dib);
             return Some(RawClipboardData::TextOrImage {
                 raw_utf16,
+                rich,
                 png,
                 dib,
             });
@@ -1688,8 +1836,13 @@ unsafe fn read_raw_payload_locked() -> Option<RawClipboardData> {
     }
 
     if has_text {
-        let raw_utf16 = read_raw_unicode_text_locked()?;
-        return Some(RawClipboardData::Text { raw_utf16 });
+        let raw_utf16 = read_raw_unicode_text_locked(max_text_bytes)?;
+        let rich = if capture_rich {
+            read_raw_rich_locked(MAX_CLIPBOARD_RICH_BYTES)
+        } else {
+            None
+        };
+        return Some(RawClipboardData::Text { raw_utf16, rich });
     }
 
     None
@@ -2063,5 +2216,50 @@ mod tests {
     fn clipboard_owner_window_is_created() {
         let hwnd = CLIPBOARD_OWNER.with(ClipboardOwnerWindow::hwnd);
         assert!(!hwnd.0.is_null(), "message-only clipboard owner must exist");
+    }
+
+    #[test]
+    fn size_limits_enforce_text_ceiling_and_image_cap() {
+        assert_eq!(effective_max_text_bytes(0), MAX_CLIPBOARD_TEXT_BYTES);
+        assert_eq!(effective_max_text_bytes(2), 2 * 1024 * 1024);
+        assert_eq!(effective_max_text_bytes(64), MAX_CLIPBOARD_TEXT_BYTES);
+
+        assert!(is_valid_clipboard_text_byte_len_with_limit(
+            1024,
+            2 * 1024 * 1024
+        ));
+        assert!(!is_valid_clipboard_text_byte_len_with_limit(
+            3 * 1024 * 1024,
+            2 * 1024 * 1024
+        ));
+        assert!(!is_valid_clipboard_text_byte_len_with_limit(
+            MAX_CLIPBOARD_TEXT_BYTES + 2,
+            usize::MAX
+        ));
+
+        assert!(!exceeds_max_image_bytes(100 * 1024 * 1024, 0));
+        assert!(!exceeds_max_image_bytes(2 * 1024 * 1024, 2));
+        assert!(exceeds_max_image_bytes(2 * 1024 * 1024 + 1, 2));
+    }
+
+    #[test]
+    fn parse_raw_rich_data_extracts_html_and_validates_rtf_header() {
+        let html_bytes = build_cf_html_bytes("<b>Hello</b>");
+        let (fmt, content) = parse_raw_rich_data(Some(RawRichData::Html(html_bytes)));
+        assert_eq!(fmt, "html");
+        assert_eq!(content, "<b>Hello</b>");
+
+        let (fmt, content) =
+            parse_raw_rich_data(Some(RawRichData::Rtf(b"{\\rtf1\\ansi hi}\0".to_vec())));
+        assert_eq!(fmt, "rtf");
+        assert_eq!(content, r"{\rtf1\ansi hi}");
+
+        let (fmt, content) = parse_raw_rich_data(Some(RawRichData::Rtf(b"not rtf".to_vec())));
+        assert!(fmt.is_empty());
+        assert!(content.is_empty());
+
+        let (fmt, content) = parse_raw_rich_data(None);
+        assert!(fmt.is_empty());
+        assert!(content.is_empty());
     }
 }

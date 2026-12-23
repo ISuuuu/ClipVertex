@@ -1774,3 +1774,152 @@ fn fts5_migrates_legacy_db_and_rebuilds_existing_rows() {
         1
     );
 }
+
+#[test]
+fn migrates_legacy_db_without_rich_columns_idempotently() {
+    let dir = TempDir::new("migrate_rich");
+    {
+        let conn = rusqlite::Connection::open(dir.join("clipboard.db")).expect("open legacy");
+        conn.execute_batch(
+            "CREATE TABLE ClipboardItems (
+                 Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 ItemType TEXT NOT NULL,
+                 Content TEXT NOT NULL,
+                 Summary TEXT NOT NULL,
+                 SourceApp TEXT,
+                 SourceProcess TEXT,
+                 CreatedAt TEXT NOT NULL,
+                 IsPinned INTEGER DEFAULT 0,
+                 CharCount INTEGER DEFAULT 0,
+                 Sha256 TEXT,
+                 CustomTag TEXT DEFAULT '',
+                 OcrText TEXT DEFAULT '',
+                 OcrStatus TEXT DEFAULT 'Pending',
+                 SourceIcon TEXT DEFAULT '',
+                 IsFavorite INTEGER DEFAULT 0,
+                 UseCount INTEGER DEFAULT 1,
+                 UpdatedAt TEXT DEFAULT '',
+                 Note TEXT DEFAULT ''
+             );
+             CREATE TABLE AppMeta (Key TEXT PRIMARY KEY, Value TEXT NOT NULL);
+             INSERT INTO AppMeta (Key, Value) VALUES ('seeded', '1');
+             INSERT INTO ClipboardItems
+                 (ItemType, Content, Summary, CreatedAt)
+             VALUES ('Text', 'legacy plain', 'legacy plain', '2026-01-01T00:00:00Z');",
+        )
+        .expect("seed legacy schema");
+    }
+
+    let db = DatabaseService::open(&dir).expect("open migrated");
+    let rows = db.get_items("", &CategoryFilter::All, 10).expect("list");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].rich_format, "");
+    assert_eq!(rows[0].rich_content, "");
+
+    drop(db);
+    let reopened = DatabaseService::open(&dir).expect("reopen idempotent");
+    let item = reopened
+        .get_item_by_id(rows[0].id)
+        .expect("get_item_by_id")
+        .expect("exists");
+    assert_eq!(item.rich_format, "");
+    assert_eq!(item.rich_content, "");
+}
+
+#[test]
+fn rich_content_lazy_loaded_in_list_and_preserved_in_detail_batch_and_restore() {
+    let dir = TempDir::new("rich_lazy");
+    let db = DatabaseService::open(&dir).expect("open db");
+    db.clear_all().expect("clear seed");
+
+    let large_html = format!("<p>{}</p>", "x".repeat(4096));
+    let mut rich = text_item("plain summary text", "plain summary text");
+    rich.rich_format = "html".to_string();
+    rich.rich_content = large_html.clone();
+    rich.sha256 = "rich-sha-1".to_string();
+    db.insert_item(&mut rich).expect("insert rich");
+
+    let list = db.get_items("", &CategoryFilter::All, 10).expect("list");
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].content, "plain summary text");
+    assert_eq!(list[0].rich_format, "html");
+    assert!(
+        list[0].rich_content.is_empty(),
+        "list queries must not drag large RichContent into memory"
+    );
+
+    let detail = db.get_item_by_id(rich.id).expect("detail").expect("exists");
+    assert_eq!(detail.rich_format, "html");
+    assert_eq!(detail.rich_content, large_html);
+
+    let batch = db.get_items_by_ids(&[rich.id]).expect("batch");
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].rich_format, "html");
+    assert_eq!(batch[0].rich_content, large_html);
+
+    // Delete & restore keep rich format and content intact.
+    db.delete_item(rich.id).expect("delete");
+    assert!(db.get_item_by_id(rich.id).expect("after del").is_none());
+    db.restore_items(&[detail]).expect("restore");
+    let after_restore = db.get_items("", &CategoryFilter::All, 10).expect("list");
+    assert_eq!(after_restore.len(), 1);
+    assert_eq!(after_restore[0].rich_format, "html");
+    assert!(after_restore[0].rich_content.is_empty());
+    let restored_detail = db
+        .get_item_by_id(after_restore[0].id)
+        .expect("restored detail")
+        .expect("exists");
+    assert_eq!(restored_detail.rich_content, large_html);
+
+    // Backup merge also preserves rich format and content.
+    let mut backup_rtf = text_item("rtf text", "rtf text");
+    backup_rtf.rich_format = "rtf".to_string();
+    backup_rtf.rich_content = r"{\rtf1\ansi hello}".to_string();
+    backup_rtf.sha256 = "rich-sha-2".to_string();
+    let merged = db
+        .merge_backup_tags_and_items(&[], &[backup_rtf])
+        .expect("merge backup");
+    assert_eq!(merged.items_added, 1);
+    let rtf_row = db
+        .get_items("rtf text", &CategoryFilter::All, 10)
+        .expect("query rtf")
+        .pop()
+        .expect("exists");
+    let rtf_detail = db
+        .get_item_by_id(rtf_row.id)
+        .expect("rtf detail")
+        .expect("exists");
+    assert_eq!(rtf_detail.rich_format, "rtf");
+    assert_eq!(rtf_detail.rich_content, r"{\rtf1\ansi hello}");
+}
+
+#[test]
+fn prune_by_storage_limit_accounts_for_rich_content_size() {
+    let dir = TempDir::new("prune_rich");
+    let db = DatabaseService::open(&dir).expect("open db");
+    db.clear_all().expect("clear seed");
+
+    let mut old_rich = text_item("tiny", "tiny");
+    old_rich.created_at = "2025-01-01T00:00:00Z".to_string();
+    old_rich.rich_format = "html".to_string();
+    old_rich.rich_content = format!("<div>{}</div>", "A".repeat(256 * 1024));
+    db.insert_item(&mut old_rich).expect("insert old rich");
+
+    let mut new_plain = text_item("keep newest", "keep newest");
+    new_plain.created_at = "2026-01-01T00:00:00Z".to_string();
+    db.insert_item(&mut new_plain).expect("insert new plain");
+
+    let total_before = db.history_storage_bytes().expect("bytes before");
+    assert!(
+        total_before > 200 * 1024,
+        "expected RichContent to contribute to storage usage, got {total_before}"
+    );
+
+    // Setting limit to 64 KiB should prune ONLY the single 256 KiB rich row
+    // in one estimate pass instead of also deleting the newer tiny row.
+    let deleted = db.prune_by_storage_limit(64 * 1024).expect("prune");
+    assert_eq!(deleted, 1, "large RichContent row alone covers the excess");
+    let remaining = db.get_items("", &CategoryFilter::All, 10).expect("list");
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, new_plain.id);
+}

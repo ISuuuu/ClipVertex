@@ -122,6 +122,22 @@ pub fn copy_text_with_rich(
     ok
 }
 
+/// Returns `true` when the target window's process has `PASTE_PLAIN` enabled
+/// in `policy_cache`.
+pub fn should_force_plain_paste(
+    target_hwnd: HWND,
+    policy_cache: Option<&domain::app_policy::AppPolicyCache>,
+) -> bool {
+    let Some(cache) = policy_cache else {
+        return false;
+    };
+    if target_hwnd.0.is_null() {
+        return false;
+    }
+    let info = crate::window_fx::get_window_app_info(target_hwnd);
+    cache.paste_plain(&info.process_name)
+}
+
 /// Puts a single item on the clipboard, expanding macros for text.
 pub fn copy_item_to_clipboard(
     item: &ClipboardItem,
@@ -169,7 +185,11 @@ pub fn copy_item_to_clipboard(
     if plain_text_only {
         final_text = normalize_plain_text(&final_text);
     }
-    let ok = set_clipboard_text(&final_text);
+    let ok = if !plain_text_only && !item.rich_content.is_empty() {
+        set_clipboard_rich_text(&final_text, &item.rich_format, &item.rich_content)
+    } else {
+        set_clipboard_text(&final_text)
+    };
     if ok {
         let normalized = normalize_clipboard_text(&final_text);
         guard.expect_self_write(&domain::models::sha256_hex(normalized.as_bytes()));
@@ -392,5 +412,12 @@ mod tests {
         let guard = ClipboardGuard::new();
         let ok = paste_item_to_target(&item, HWND::default(), &settings, &guard, None, true, || {});
         assert!(!ok);
+    }
+
+    #[test]
+    fn should_force_plain_paste_handles_missing_cache_or_null_hwnd() {
+        let cache = domain::app_policy::AppPolicyCache::new();
+        assert!(!should_force_plain_paste(HWND::default(), None));
+        assert!(!should_force_plain_paste(HWND::default(), Some(&cache)));
     }
 }
