@@ -5,10 +5,15 @@ use std::fs;
 use common::TempDir;
 use domain::database::DatabaseService;
 use domain::error::CoreError;
-use domain::models::{sha256_hex, ClipboardItem, CustomActionItem, ItemType};
+use domain::models::{
+    sha256_hex, AppPolicyFlags, AppPolicyOrigin, AppPolicyRule, CategoryFilter, ClipboardItem,
+    CustomActionItem, ItemType, OcrStatus,
+};
 use domain::profile_backup::{
-    export_package_with_options, import_package, import_package_with_secret_protector,
-    inspect_backup_custom_actions, ProfileBackupPackage, MAX_BACKUP_FILE_BYTES,
+    apply_pending_restore_if_present, export_full_backup, export_package_with_options,
+    import_package, import_package_with_secret_protector, inspect_backup_custom_actions,
+    inspect_full_backup, is_cvbak_file, merge_full_backup, stage_overwrite_backup,
+    ProfileBackupPackage, MAX_BACKUP_FILE_BYTES,
 };
 use domain::settings::SettingsManager;
 
@@ -276,4 +281,377 @@ fn import_package_with_secret_protector_never_writes_plaintext_pin() {
     let saved = fs::read_to_string(dst_mgr.portable_config_path()).expect("read settings");
     assert!(saved.contains("\"LanPeerPin\": \"dpapi-mock:ClipVertex-Runtime-Plain-99\""));
     assert!(!saved.contains("\"LanPeerPin\": \"ClipVertex-Runtime-Plain-99\""));
+}
+
+#[test]
+fn full_backup_plain_and_encrypted_export_inspect_and_wrong_password() {
+    let src = TempDir::new("full_bak_src");
+    let mut mgr = SettingsManager::load_with_root(src.to_path_buf());
+    mgr.settings.lan_peer_pin = "TOP-SECRET-PIN-42".to_string();
+    let db = DatabaseService::open(mgr.storage_dir()).expect("src db");
+    db.clear_all().expect("clear seed");
+
+    let mut text = text_item("hello full backup", true, "work");
+    text.sha256 = sha256_hex(text.content.as_bytes());
+    text.note = "important note".to_string();
+    text.rich_format = "html".to_string();
+    text.rich_content = "<b>hello</b>".to_string();
+    db.insert_item(&mut text).expect("insert text");
+
+    let img_name = format!("{}.png", "a".repeat(64));
+    let img_bytes = b"fake-png-bytes-1234";
+    fs::write(mgr.storage_dir().join("images").join(&img_name), img_bytes).expect("write img");
+    let mut img_item = ClipboardItem {
+        item_type: ItemType::Image,
+        content: format!("images/{img_name}"),
+        summary: "[Image]".to_string(),
+        sha256: sha256_hex(img_bytes),
+        ocr_text: "invoice 99".to_string(),
+        ocr_status: OcrStatus::Done,
+        ..Default::default()
+    };
+    db.insert_item(&mut img_item).expect("insert img");
+
+    let plain_path = src.join("plain.cvbak");
+    let plain_summary = export_full_backup(&plain_path, &mgr, &db, None).expect("plain export");
+    assert!(plain_summary.output_bytes > 0);
+    assert_eq!(plain_summary.manifest.encryption, "none");
+    assert_eq!(plain_summary.manifest.total_count, 2);
+    assert_eq!(plain_summary.manifest.text_count, 1);
+    assert_eq!(plain_summary.manifest.image_count, 1);
+    assert_eq!(plain_summary.manifest.file_count, 0);
+    assert_eq!(
+        plain_summary.manifest.resource_bytes,
+        img_bytes.len() as u64
+    );
+    assert!(is_cvbak_file(&plain_path));
+
+    // Plain archive payload must never contain lan_peer_pin.
+    let plain_raw = fs::read(&plain_path).expect("read plain");
+    let plain_lossy = String::from_utf8_lossy(&plain_raw);
+    assert!(!plain_lossy.contains("TOP-SECRET-PIN-42"));
+
+    let plain_info = inspect_full_backup(&plain_path).expect("inspect plain");
+    assert!(!plain_info.encrypted);
+    assert_eq!(plain_info.header.manifest.total_count, 2);
+
+    // Rename without .cvbak extension to verify magic detection.
+    let renamed = src.join("archive.bin");
+    fs::copy(&plain_path, &renamed).expect("copy renamed");
+    assert!(is_cvbak_file(&renamed));
+
+    let not_bak = src.join("notes.txt");
+    fs::write(&not_bak, b"hello world").expect("write txt");
+    assert!(!is_cvbak_file(&not_bak));
+
+    // Empty password rejected.
+    assert!(matches!(
+        export_full_backup(&src.join("empty_pw.cvbak"), &mgr, &db, Some("")),
+        Err(CoreError::InvalidInput(_))
+    ));
+
+    // Encrypted export + passwordless inspect + wrong password rejection.
+    let enc_path = src.join("secret.cvbak");
+    let enc_summary =
+        export_full_backup(&enc_path, &mgr, &db, Some("StrongPass!9")).expect("enc export");
+    assert_eq!(enc_summary.manifest.encryption, "password");
+
+    let enc_info = inspect_full_backup(&enc_path).expect("inspect enc");
+    assert!(enc_info.encrypted);
+    assert_eq!(enc_info.header.manifest.image_count, 1);
+
+    let dst = TempDir::new("full_bak_wrong_pw_dst");
+    let mut dst_mgr = SettingsManager::load_with_root(dst.to_path_buf());
+    let dst_db = DatabaseService::open(dst_mgr.storage_dir()).expect("dst db");
+    let err = merge_full_backup(
+        &enc_path,
+        Some("WrongPass!"),
+        &mut dst_mgr,
+        &dst_db,
+        false,
+        |p| Ok(format!("enc:{p}")),
+    )
+    .unwrap_err();
+    assert!(matches!(err, CoreError::Crypto(_)), "unexpected: {err:?}");
+    let stage_err =
+        stage_overwrite_backup(&enc_path, Some("WrongPass!"), &dst_mgr.storage_dir()).unwrap_err();
+    assert!(
+        matches!(stage_err, CoreError::Crypto(_)),
+        "unexpected: {stage_err:?}"
+    );
+}
+
+#[test]
+fn full_backup_merge_restores_assets_preserves_local_metadata_and_protects_secrets() {
+    let src = TempDir::new("full_merge_src");
+    let mut src_mgr = SettingsManager::load_with_root(src.to_path_buf());
+    src_mgr.settings.lan_peer_pin = "SRC-LEAK-PIN".to_string();
+    src_mgr.settings.custom_actions.push(CustomActionItem {
+        id: "safe-tool".to_string(),
+        name: "安全工具".to_string(),
+        icon: String::new(),
+        command_or_path: "notepad.exe".to_string(),
+        activate_existing_instance: true,
+        hotkey: String::new(),
+    });
+    src_mgr.settings.custom_actions.push(CustomActionItem {
+        id: "unc-evil".to_string(),
+        name: "危险UNC".to_string(),
+        icon: String::new(),
+        command_or_path: r"\\evil-host\share\run.exe".to_string(),
+        activate_existing_instance: true,
+        hotkey: String::new(),
+    });
+
+    let src_db = DatabaseService::open(src_mgr.storage_dir()).expect("src db");
+    src_db.clear_all().expect("clear src seed");
+    src_db.add_custom_tag("共享标签", "⭐").expect("src tag 1");
+    src_db.add_custom_tag("备份独有", "🔥").expect("src tag 2");
+
+    src_db
+        .upsert_app_policy(&AppPolicyRule {
+            process_name: "keepass.exe".to_string(),
+            display_name: "KeePass Backup".to_string(),
+            flags: AppPolicyFlags::PASTE_PLAIN,
+            origin: AppPolicyOrigin::User,
+            updated_at: String::new(),
+        })
+        .expect("src policy keepass");
+    src_db
+        .upsert_app_policy(&AppPolicyRule {
+            process_name: "bitwarden.exe".to_string(),
+            display_name: "Bitwarden".to_string(),
+            flags: AppPolicyFlags::BLOCK_CAPTURE | AppPolicyFlags::BLOCK_WAKE,
+            origin: AppPolicyOrigin::User,
+            updated_at: String::new(),
+        })
+        .expect("src policy bitwarden");
+
+    let shared_content = "shared snippet content";
+    let mut shared_src = text_item(shared_content, false, "备份标签");
+    shared_src.sha256 = sha256_hex(shared_content.as_bytes());
+    shared_src.is_favorite = false;
+    shared_src.note = "backup note should NOT overwrite".to_string();
+    src_db.insert_item(&mut shared_src).expect("shared src");
+
+    let mut rich_src = text_item("rich snippet", false, "备份独有");
+    rich_src.sha256 = sha256_hex(rich_src.content.as_bytes());
+    rich_src.note = "rich note".to_string();
+    rich_src.use_count = 7;
+    rich_src.updated_at = "2026-06-01T12:00:00+08:00".to_string();
+    rich_src.rich_format = "html".to_string();
+    rich_src.rich_content = "<p>rich html</p>".to_string();
+    src_db.insert_item(&mut rich_src).expect("rich src");
+
+    let img_name = format!("{}.png", "b".repeat(64));
+    let img_bytes = b"restored-image-payload";
+    fs::write(
+        src_mgr.storage_dir().join("images").join(&img_name),
+        img_bytes,
+    )
+    .expect("write src img");
+    let icon_name = "app_demo.png";
+    fs::write(
+        src_mgr.storage_dir().join("app-icons").join(icon_name),
+        b"icon-bytes",
+    )
+    .expect("write src icon");
+    let file_icon_dir = src_mgr.storage_dir().join("file-icons");
+    fs::create_dir_all(&file_icon_dir).expect("create file-icons");
+    fs::write(file_icon_dir.join("pdf.png"), b"pdf-icon").expect("write file icon");
+
+    let mut img_src = ClipboardItem {
+        item_type: ItemType::Image,
+        content: format!("images/{img_name}"),
+        summary: "[Image]".to_string(),
+        sha256: sha256_hex(img_bytes),
+        source_icon: format!("app-icons/{icon_name}"),
+        ocr_text: "hello ocr".to_string(),
+        ocr_status: OcrStatus::Done,
+        ..Default::default()
+    };
+    src_db.insert_item(&mut img_src).expect("img src");
+
+    let backup_path = src.join("full_merge.cvbak");
+    export_full_backup(&backup_path, &src_mgr, &src_db, Some("MergePass#1")).expect("export");
+
+    // Prepare destination with pre-existing state that must NOT be overwritten.
+    let dst = TempDir::new("full_merge_dst");
+    let mut dst_mgr = SettingsManager::load_with_root(dst.to_path_buf());
+    let original_storage = dst_mgr.settings.storage_directory.clone();
+    dst_mgr.settings.lan_peer_pin = "DST-KEEP-PIN".to_string();
+    let dst_db = DatabaseService::open(dst_mgr.storage_dir()).expect("dst db");
+    dst_db.clear_all().expect("clear dst seed");
+    dst_db.add_custom_tag("共享标签", "🏷️").expect("dst tag");
+    dst_db
+        .upsert_app_policy(&AppPolicyRule {
+            process_name: "keepass".to_string(),
+            display_name: "KeePass Local".to_string(),
+            flags: AppPolicyFlags::BLOCK_CAPTURE,
+            origin: AppPolicyOrigin::User,
+            updated_at: String::new(),
+        })
+        .expect("dst policy keepass");
+
+    let mut shared_dst = text_item(shared_content, true, "本地标签");
+    shared_dst.sha256 = sha256_hex(shared_content.as_bytes());
+    shared_dst.is_favorite = true;
+    shared_dst.note = "local note preserved".to_string();
+    let shared_dst_id = dst_db.insert_item(&mut shared_dst).expect("shared dst");
+
+    let merged = merge_full_backup(
+        &backup_path,
+        Some("MergePass#1"),
+        &mut dst_mgr,
+        &dst_db,
+        true,
+        |pin| Ok(format!("dpapi:{pin}")),
+    )
+    .expect("merge full backup");
+
+    assert_eq!(merged.tags_added, 1, "only 备份独有 is new");
+    assert_eq!(merged.policies_merged, 1, "only bitwarden is new");
+    assert_eq!(merged.items_added, 2, "rich text + image are new");
+    assert_eq!(merged.images_restored, 1);
+    assert_eq!(merged.actions_merged, 1, "only safe-tool merged");
+    assert_eq!(merged.actions_skipped, 4, "3 default + 1 dangerous UNC");
+
+    // Local metadata for duplicate item must remain intact.
+    let kept = dst_db
+        .get_item_by_id(shared_dst_id)
+        .expect("get kept")
+        .expect("kept exists");
+    assert!(kept.is_pinned);
+    assert!(kept.is_favorite);
+    assert_eq!(kept.custom_tag, "本地标签");
+    assert_eq!(kept.note, "local note preserved");
+
+    // Local app policy must not be overwritten, new policy must be imported.
+    let policies = dst_db.list_app_policies().expect("list policies");
+    let kp = policies
+        .iter()
+        .find(|p| p.process_name == "keepass")
+        .expect("keepass policy");
+    assert_eq!(kp.display_name, "KeePass Local");
+    assert_eq!(kp.flags, AppPolicyFlags::BLOCK_CAPTURE);
+    let bw = policies
+        .iter()
+        .find(|p| p.process_name == "bitwarden")
+        .expect("bitwarden policy");
+    assert_eq!(
+        bw.flags,
+        AppPolicyFlags::BLOCK_CAPTURE | AppPolicyFlags::BLOCK_WAKE
+    );
+
+    // Rich text item metadata must be loaded completely via get_item_by_id.
+    let rich_matches = dst_db
+        .get_items("rich snippet", &CategoryFilter::All, 10)
+        .expect("query rich");
+    assert_eq!(rich_matches.len(), 1);
+    let rich_full = dst_db
+        .get_item_by_id(rich_matches[0].id)
+        .expect("get rich")
+        .expect("rich exists");
+    assert_eq!(rich_full.note, "rich note");
+    assert_eq!(rich_full.use_count, 7);
+    assert_eq!(rich_full.updated_at, "2026-06-01T12:00:00+08:00");
+    assert_eq!(rich_full.rich_format, "html");
+    assert_eq!(rich_full.rich_content, "<p>rich html</p>");
+
+    // Image, app-icon, and file-icon assets must be restored.
+    assert_eq!(
+        fs::read(dst_mgr.storage_dir().join("images").join(&img_name)).expect("restored img"),
+        img_bytes
+    );
+    assert_eq!(
+        fs::read(dst_mgr.storage_dir().join("app-icons").join(icon_name)).expect("restored icon"),
+        b"icon-bytes"
+    );
+    assert_eq!(
+        fs::read(dst_mgr.storage_dir().join("file-icons").join("pdf.png"))
+            .expect("restored file icon"),
+        b"pdf-icon"
+    );
+
+    // Secrets & storage_directory must never be overwritten; pin protected on disk.
+    assert_eq!(dst_mgr.settings.lan_peer_pin, "DST-KEEP-PIN");
+    assert_eq!(dst_mgr.settings.storage_directory, original_storage);
+    let saved_settings = fs::read_to_string(dst_mgr.portable_config_path()).expect("read settings");
+    assert!(saved_settings.contains("\"LanPeerPin\": \"dpapi:DST-KEEP-PIN\""));
+    assert!(!saved_settings.contains("SRC-LEAK-PIN"));
+    assert!(!saved_settings.contains("evil-host"));
+
+    // Merging the exact same backup a second time must be idempotent.
+    let merged_again = merge_full_backup(
+        &backup_path,
+        Some("MergePass#1"),
+        &mut dst_mgr,
+        &dst_db,
+        true,
+        |pin| Ok(format!("dpapi:{pin}")),
+    )
+    .expect("merge again");
+    assert_eq!(merged_again.tags_added, 0);
+    assert_eq!(merged_again.policies_merged, 0);
+    assert_eq!(merged_again.items_added, 0);
+    assert_eq!(merged_again.images_restored, 0);
+    assert_eq!(merged_again.actions_merged, 0);
+}
+
+#[test]
+fn stage_and_apply_pending_restore_replaces_db_and_assets_with_backup() {
+    let src = TempDir::new("stage_src");
+    let src_mgr = SettingsManager::load_with_root(src.to_path_buf());
+    let src_db = DatabaseService::open(src_mgr.storage_dir()).expect("src db");
+    src_db.clear_all().expect("clear src seed");
+
+    let mut item = text_item("from staged snapshot", true, "restore-tag");
+    item.sha256 = sha256_hex(item.content.as_bytes());
+    src_db.insert_item(&mut item).expect("insert src item");
+    let src_img = format!("{}.png", "c".repeat(64));
+    fs::write(
+        src_mgr.storage_dir().join("images").join(&src_img),
+        b"snapshot-img",
+    )
+    .expect("write src img");
+
+    let backup_path = src.join("overwrite.cvbak");
+    export_full_backup(&backup_path, &src_mgr, &src_db, Some("Restore#2026")).expect("export");
+
+    let dst = TempDir::new("stage_dst");
+    let dst_mgr = SettingsManager::load_with_root(dst.to_path_buf());
+    let dst_storage = dst_mgr.storage_dir().to_path_buf();
+    let dst_db = DatabaseService::open(&dst_storage).expect("dst db");
+    let mut old_item = text_item("old data to replace", false, "");
+    old_item.sha256 = sha256_hex(old_item.content.as_bytes());
+    dst_db.insert_item(&mut old_item).expect("insert old");
+    let stale_img = format!("{}.png", "d".repeat(64));
+    fs::write(dst_storage.join("images").join(&stale_img), b"old-img").expect("write old img");
+    drop(dst_db);
+
+    // No pending restore yet.
+    assert!(!apply_pending_restore_if_present(&dst_storage).expect("no pending"));
+
+    let manifest = stage_overwrite_backup(&backup_path, Some("Restore#2026"), &dst_storage)
+        .expect("stage overwrite");
+    assert_eq!(manifest.total_count, 1);
+    assert!(dst_storage.join(".pending_restore").is_dir());
+
+    let applied = apply_pending_restore_if_present(&dst_storage).expect("apply restore");
+    assert!(applied);
+    assert!(!dst_storage.join(".pending_restore").exists());
+    assert!(dst_storage.join("clipboard.db.bak").is_file());
+
+    let restored_db = DatabaseService::open(&dst_storage).expect("open restored db");
+    let items = restored_db
+        .get_items("", &CategoryFilter::All, 20)
+        .expect("list restored");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].content, "from staged snapshot");
+    assert_eq!(items[0].custom_tag, "restore-tag");
+    assert_eq!(
+        fs::read(dst_storage.join("images").join(&src_img)).expect("snapshot img"),
+        b"snapshot-img"
+    );
+    assert!(!dst_storage.join("images").join(&stale_img).exists());
 }
