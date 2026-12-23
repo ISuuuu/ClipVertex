@@ -23,8 +23,8 @@ use domain::profile_backup::{
 use win::clipboard::get_clipboard_text;
 use win::memory::trim_working_set;
 use win::paste::{
-    copy_item_to_clipboard, copy_multiple_items_to_clipboard, paste_item_to_target,
-    paste_multiple_items_to_target,
+    copy_item_to_clipboard, copy_multiple_items_to_clipboard, copy_text_with_rich,
+    paste_item_to_target, paste_multiple_items_to_target, should_force_plain_paste,
 };
 use win::sound::{play_copy_cue, play_pop_cue};
 use win::sys_ctrl::set_start_with_windows;
@@ -72,6 +72,7 @@ pub fn dispatch(host: &Rc<RefCell<HostState>>, command: UiCommand) {
         UiCommand::CardContextMenu(id) => return open_card_menu(host, id),
         UiCommand::CardEditNote(id) => return edit_card_note(host, id),
         UiCommand::CardAssignTagMenu(id) => return open_tag_menu(host, id),
+        UiCommand::CardSaveImageAsPng(id) => return save_card_image_as_png(host, id),
         UiCommand::CardCopy(id) => return copy_card(host, id, false),
         UiCommand::DeleteCustomTag(name) => return delete_custom_tag(host, &name),
         UiCommand::PasteNextQueue => return paste_next_queue(host),
@@ -165,8 +166,22 @@ pub(crate) fn copy_card(host: &Rc<RefCell<HostState>>, id: i64, plain: bool) {
         );
         if plain {
             text = normalize_plain_text(&text);
+            state.clip_flow.copy_text(&text)
+        } else if let Some((rich_fmt, rich_content)) = load_rich_payload(state, item.id) {
+            let copied = copy_text_with_rich(
+                &text,
+                &rich_fmt,
+                &rich_content,
+                false,
+                state.clip_flow.guard(),
+            );
+            if copied {
+                state.clip_flow.sync_clipboard_sequence();
+            }
+            copied
+        } else {
+            state.clip_flow.copy_text(&text)
         }
-        state.clip_flow.copy_text(&text)
     };
     if ok {
         let _ = state.db.record_item_used(item.id);
@@ -226,24 +241,35 @@ fn paste_item_direct(
             return;
         };
         let state = &*guard;
-        let item = to_item(card);
-        paste_item_to_target(
-            &item,
-            target,
-            &state.settings_mgr.settings,
-            state.clip_flow.guard(),
-            input_values,
-            plain,
-            || {},
+        let effective_plain = plain || should_force_plain_paste(target, Some(&state.app_policies));
+        let mut item = to_item(card);
+        if !effective_plain && !item.is_image() && !item.is_file() {
+            if let Some((rich_fmt, rich_content)) = load_rich_payload(state, card.id) {
+                item.rich_format = rich_fmt;
+                item.rich_content = rich_content;
+            }
+        }
+        (
+            effective_plain,
+            paste_item_to_target(
+                &item,
+                target,
+                &state.settings_mgr.settings,
+                state.clip_flow.guard(),
+                input_values,
+                effective_plain,
+                || {},
+            ),
         )
     };
+    let (effective_plain, ok) = ok;
     if ok {
         if let Ok(mut guard) = host.try_borrow_mut() {
             let _ = guard.db.record_item_used(card.id);
             guard.refresh_cards();
             guard.clip_flow.sync_clipboard_sequence();
             if keep_open {
-                let key = if plain {
+                let key = if effective_plain {
                     "ToastPlainPasted"
                 } else {
                     "ToastPasted"
@@ -325,6 +351,15 @@ fn copy_item_to_clipboard_synced(
     copied
 }
 
+fn load_rich_payload(state: &HostState, item_id: i64) -> Option<(String, String)> {
+    let db_item = state.db.get_item_by_id(item_id).ok().flatten()?;
+    if db_item.rich_content.is_empty() {
+        None
+    } else {
+        Some((db_item.rich_format, db_item.rich_content))
+    }
+}
+
 fn copy_card_snapshot(
     host: &Rc<RefCell<HostState>>,
     card: &CardViewItem,
@@ -347,8 +382,22 @@ fn copy_card_snapshot(
         let mut text = expand_macros(&item.content, prior.as_deref(), input_values, &state.lang);
         if plain {
             text = normalize_plain_text(&text);
+            state.clip_flow.copy_text(&text)
+        } else if let Some((rich_fmt, rich_content)) = load_rich_payload(state, item.id) {
+            let copied = copy_text_with_rich(
+                &text,
+                &rich_fmt,
+                &rich_content,
+                false,
+                state.clip_flow.guard(),
+            );
+            if copied {
+                state.clip_flow.sync_clipboard_sequence();
+            }
+            copied
+        } else {
+            state.clip_flow.copy_text(&text)
         }
-        state.clip_flow.copy_text(&text)
     };
     if ok {
         let _ = state.db.record_item_used(item.id);
@@ -412,12 +461,55 @@ fn open_card_menu(host: &Rc<RefCell<HostState>>, id: i64) {
         CardMenuChoice::Copy => copy_card(host, id, false),
         CardMenuChoice::PastePlain => paste_card(host, id, true),
         CardMenuChoice::EditNote => edit_card_note(host, id),
+        CardMenuChoice::SaveImageAsPng => save_card_image_as_png(host, id),
         other => {
             let Ok(mut guard) = host.try_borrow_mut() else {
                 return;
             };
             apply_card_choice(&mut guard, id, other);
         }
+    }
+}
+
+fn save_card_image_as_png(host: &Rc<RefCell<HostState>>, id: i64) {
+    let _modal = begin_modal(host);
+    let snapshot = {
+        let Ok(guard) = host.try_borrow() else {
+            return;
+        };
+        let state = &*guard;
+        let Some(card) = state.card(id).filter(|c| c.is_image()).cloned() else {
+            return;
+        };
+        let Some(src_path) = safe_card_image_path(state, &card) else {
+            return;
+        };
+        (state.hwnd, state.lang.clone(), src_path)
+    };
+    let (hwnd, lang, src_path) = snapshot;
+    if !src_path.is_file() {
+        if let Ok(mut guard) = host.try_borrow_mut() {
+            let message = tr(&lang, "ToastFileNotFound").to_string();
+            guard.set_toast(message);
+        }
+        return;
+    }
+    let default_name = src_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| format!("{s}.png"))
+        .unwrap_or_else(|| "clipvertex_image.png".to_string());
+    let Some(dest_path) = pick_save_file(hwnd, "PNG Image", "*.png", &default_name) else {
+        return;
+    };
+    let result = std::fs::copy(&src_path, &dest_path);
+    if let Ok(mut guard) = host.try_borrow_mut() {
+        let message = match result {
+            Ok(_) => tr(&lang, "ToastImageSaved").to_string(),
+            Err(_) => tr(&lang, "ToastImageSaveFailed").to_string(),
+        };
+        guard.set_toast(message);
     }
 }
 
@@ -1003,6 +1095,9 @@ fn simple_dispatch(state: &mut HostState, command: UiCommand) {
         UiCommand::CardRequestOcr(id) => request_ocr(state, id),
         UiCommand::CardPinScreen(id) => pin_card(state, id),
         UiCommand::CardOpenUrl(id) => open_card_url(state, id),
+        UiCommand::CardRevealInExplorer(id) => reveal_card_in_explorer(state, id),
+        UiCommand::CardSaveImageAsPng(_) => {}
+        UiCommand::CardSendEmail(id) => send_card_email(state, id),
         UiCommand::CardCopy(_) => {}
         UiCommand::CardTogglePin(id) => {
             let _ = state.db.toggle_pin(id);
@@ -1027,6 +1122,27 @@ fn simple_dispatch(state: &mut HostState, command: UiCommand) {
         UiCommand::UpdateSetting(patch) => {
             apply_setting_patch(state, patch);
             state.apply_settings_change();
+        }
+        UiCommand::UpsertAppPolicy(rule) => {
+            let res = if rule.flags.is_empty() {
+                state.db.delete_app_policy(&rule.process_name)
+            } else {
+                state.db.upsert_app_policy(&rule)
+            };
+            if let Err(err) = res {
+                state.set_toast(err.to_string());
+            } else {
+                state.refresh_app_policies();
+                state.invalidate();
+            }
+        }
+        UiCommand::DeleteAppPolicy(process_name) => {
+            if let Err(err) = state.db.delete_app_policy(&process_name) {
+                state.set_toast(err.to_string());
+            } else {
+                state.refresh_app_policies();
+                state.invalidate();
+            }
         }
         UiCommand::BrowseWallpaper
         | UiCommand::BrowseStorageDir
@@ -1326,6 +1442,51 @@ fn open_card_url(state: &mut HostState, id: i64) {
     }
 }
 
+fn reveal_card_in_explorer(state: &mut HostState, id: i64) {
+    let Some((content, is_image, is_file)) = state
+        .card(id)
+        .map(|card| (card.content.clone(), card.is_image(), card.is_file()))
+    else {
+        return;
+    };
+    let target = if is_file {
+        content
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty() && Path::new(line).exists())
+            .map(str::to_string)
+    } else {
+        analyze_card_meta(&content, is_image, is_file).extracted_local_path
+    };
+    let key = if let Some(path) = target {
+        if win::sys_ctrl::reveal_in_explorer(&path) {
+            "ToastRevealed"
+        } else {
+            "ToastFileNotFound"
+        }
+    } else {
+        "ToastFileNotFound"
+    };
+    let message = tr(&state.lang, key).to_string();
+    state.set_toast(message);
+}
+
+fn send_card_email(state: &mut HostState, id: i64) {
+    let Some((content, is_image, is_file)) = state
+        .card(id)
+        .map(|card| (card.content.clone(), card.is_image(), card.is_file()))
+    else {
+        return;
+    };
+    let meta = analyze_card_meta(&content, is_image, is_file);
+    if let Some(email) = meta.extracted_email {
+        if win::sys_ctrl::open_mailto(&email) {
+            let message = tr(&state.lang, "ToastEmailOpened").to_string();
+            state.set_toast(message);
+        }
+    }
+}
+
 fn enqueue_cards(state: &mut HostState, cards: &[CardViewItem], lang: &str) {
     let mut added = 0usize;
     for card in cards {
@@ -1400,8 +1561,13 @@ fn copy_multi_borrowed(state: &mut HostState, paste: bool) {
 
 fn apply_card_choice(state: &mut HostState, id: i64, choice: CardMenuChoice) {
     match choice {
-        CardMenuChoice::Copy | CardMenuChoice::PastePlain | CardMenuChoice::EditNote => {}
+        CardMenuChoice::Copy
+        | CardMenuChoice::PastePlain
+        | CardMenuChoice::EditNote
+        | CardMenuChoice::SaveImageAsPng => {}
         CardMenuChoice::OpenUrl => open_card_url(state, id),
+        CardMenuChoice::RevealInExplorer => reveal_card_in_explorer(state, id),
+        CardMenuChoice::SendEmail => send_card_email(state, id),
         CardMenuChoice::FormatJson => {
             let Some(content) = state.card(id).map(|card| card.content.clone()) else {
                 return;
@@ -1631,6 +1797,42 @@ fn apply_setting_patch(state: &mut HostState, patch: SettingPatch) {
                 state.pool.request_gc();
                 state.reload_all();
             }
+        }
+        SettingPatch::MaxStorageMb(mb) => {
+            let prev = state.settings_mgr.settings.max_storage_mb;
+            let normalized = match mb {
+                0 | 512 | 1024 | 2048 | 4096 => mb,
+                other => other.min(1_048_576),
+            };
+            state.settings_mgr.settings.max_storage_mb = normalized;
+            state.pool.set_max_storage_mb(normalized);
+            let lowered = normalized > 0 && (prev == 0 || normalized < prev);
+            if lowered {
+                let _ = state.pool.submit(WorkerRequest::PruneExpired {
+                    retention_days: state.settings_mgr.settings.history_retention_days,
+                });
+            }
+        }
+        SettingPatch::MaxTextMb(mb) => {
+            let normalized = match mb {
+                2 | 8 | 16 => mb,
+                0 => 8,
+                other => other.clamp(1, 64),
+            };
+            state.settings_mgr.settings.max_text_mb = normalized;
+            state
+                .clip_flow
+                .set_settings(state.settings_mgr.settings.clone());
+        }
+        SettingPatch::MaxImageMb(mb) => {
+            let normalized = match mb {
+                0 | 4 | 8 | 16 => mb,
+                other => other.min(1024),
+            };
+            state.settings_mgr.settings.max_image_mb = normalized;
+            state
+                .clip_flow
+                .set_settings(state.settings_mgr.settings.clone());
         }
         SettingPatch::CloseAction(value) => state.settings_mgr.settings.close_action = value,
         SettingPatch::DoubleClickAction(value) => {

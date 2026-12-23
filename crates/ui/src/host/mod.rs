@@ -992,12 +992,17 @@ impl HostState {
         self.hide_window_animated(false);
     }
 
+    pub(crate) fn should_block_wake_for_foreground(&self) -> bool {
+        let info = win::window_fx::get_foreground_app_info();
+        self.app_policies.blocks_wake(&info.process_name)
+    }
+
     pub(crate) fn toggle_window(&mut self) {
         let iconic = !self.hwnd.0.is_null() && unsafe { IsIconic(self.hwnd).as_bool() };
         let is_foreground = !self.hwnd.0.is_null() && unsafe { GetForegroundWindow() == self.hwnd };
         if should_hide_on_hotkey(self.visible, iconic, self.is_pinned, is_foreground) {
             self.hide_window();
-        } else {
+        } else if !self.should_block_wake_for_foreground() {
             self.show_window(false);
         }
     }
@@ -2005,6 +2010,7 @@ impl HostState {
             .set_deduplicate_on_copy(flow_settings.deduplicate_on_copy);
         self.pool
             .set_max_history_count(flow_settings.max_history_count);
+        self.pool.set_max_storage_mb(flow_settings.max_storage_mb);
         self.lan_flow.set_auto_mask(flow_settings.masks_sensitive());
 
         let scratchpad = self.settings_mgr.settings.scratchpad_content.clone();
@@ -2257,20 +2263,22 @@ pub(crate) fn show_window_host(host: &Rc<RefCell<HostState>>, open_settings: boo
 
 /// Toggles window visibility without holding a `RefCell` borrow across Win32 calls.
 pub(crate) fn toggle_window_host(host: &Rc<RefCell<HostState>>) {
-    let should_hide = {
+    let (should_hide, block_wake) = {
         let Ok(guard) = host.try_borrow() else {
             return;
         };
         let iconic = !guard.hwnd.0.is_null() && unsafe { IsIconic(guard.hwnd).as_bool() };
         let is_foreground =
             !guard.hwnd.0.is_null() && unsafe { GetForegroundWindow() == guard.hwnd };
-        should_hide_on_hotkey(guard.visible, iconic, guard.is_pinned, is_foreground)
+        let hide = should_hide_on_hotkey(guard.visible, iconic, guard.is_pinned, is_foreground);
+        let blocked = !hide && guard.should_block_wake_for_foreground();
+        (hide, blocked)
     };
     if should_hide {
         if let Ok(mut guard) = host.try_borrow_mut() {
             guard.hide_window();
         }
-    } else {
+    } else if !block_wake {
         show_window_host(host, false);
     }
 }

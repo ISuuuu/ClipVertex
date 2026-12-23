@@ -205,11 +205,14 @@ fn worker_pool_persists_and_updates_the_list() {
         char_count: content.chars().count() as i64,
         captured_at: now_iso_string(),
         from_private_source: false,
+        rich_format: String::new(),
+        rich_content: String::new(),
+        skip_sensitive: false,
     };
     assert!(
-        state
-            .pool
-            .submit(WorkerRequest::PersistClipboard { payload }),
+        state.pool.submit(WorkerRequest::PersistClipboard {
+            payload: Box::new(payload),
+        }),
         "persist request accepted"
     );
 

@@ -438,7 +438,7 @@ fn clipboard_loop(
                     ocr_sender.as_ref(),
                     gc_sender.as_ref(),
                     &mut icon_cache,
-                    payload,
+                    *payload,
                 );
             }
             WorkerRequest::PruneExpired { retention_days } => {
@@ -597,6 +597,8 @@ fn persist_clipboard(
         full_image_path: String::new(),
         full_source_icon_path: String::new(),
         is_ocr_keyword_matched: false,
+        rich_format: payload.rich_format.clone(),
+        rich_content: payload.rich_content.clone(),
         ..Default::default()
     };
 

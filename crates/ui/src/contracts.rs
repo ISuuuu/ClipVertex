@@ -11,7 +11,7 @@
 //! `SettingsManager`, `LanSyncServer`, `HWND` or any I/O handle.
 
 use chrono::{DateTime, Local};
-use domain::models::{AppSettings, CustomTagItem, DbStats, ItemType, QrMatrix};
+use domain::models::{AppPolicyRule, AppSettings, CustomTagItem, DbStats, ItemType, QrMatrix};
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct RectF {
@@ -472,6 +472,9 @@ pub enum SettingPatch {
     IgnorePasswordManagers(bool),
     Deduplicate(bool),
     MaxHistory(i32),
+    MaxStorageMb(u32),
+    MaxTextMb(u32),
+    MaxImageMb(u32),
     CloseAction(String),
     DoubleClickAction(String),
     HideOnDeactivate(bool),
@@ -532,6 +535,9 @@ pub enum UiCommand {
     CardRequestOcr(i64),
     CardPinScreen(i64),
     CardOpenUrl(i64),
+    CardRevealInExplorer(i64),
+    CardSaveImageAsPng(i64),
+    CardSendEmail(i64),
     CardCopy(i64),
     CardTogglePin(i64),
     CardToggleFavorite(i64),
@@ -547,6 +553,8 @@ pub enum UiCommand {
     // Settings
     UpdateSetting(SettingPatch),
     ToggleSetting(BoolSetting),
+    UpsertAppPolicy(AppPolicyRule),
+    DeleteAppPolicy(String),
     BrowseWallpaper,
     BrowseStorageDir,
     StartBackfillOcr,

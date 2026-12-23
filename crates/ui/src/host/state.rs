@@ -10,13 +10,15 @@
 //! The type deliberately does **not** implement `Debug`: it owns Win32 handles
 //! and live services, and printing it would be meaningless.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use domain::app_policy::AppPolicyCache;
 use domain::database::DatabaseService;
-use domain::models::{AppSettings, CustomTagItem, DbStats, ThemeKind, WindowMode};
+use domain::models::{AppPolicyRule, AppSettings, CustomTagItem, DbStats, ThemeKind, WindowMode};
 use domain::settings::SettingsManager;
 use domain::theme::normalize_window_opacity;
 use win::tray::TrayIcon;
@@ -580,6 +582,10 @@ pub struct HostState {
 
     pub settings_mgr: SettingsManager,
     pub db: Arc<DatabaseService>,
+    pub app_policies: Arc<AppPolicyCache>,
+    pub policy_rules: Vec<AppPolicyRule>,
+    pub known_source_apps: Vec<(String, String)>,
+    pub missing_file_ids: HashSet<i64>,
 
     // Derived clipboard data.
     pub cards: Vec<CardViewItem>,
@@ -757,9 +763,14 @@ impl HostState {
         let scratchpad = settings_mgr.settings.scratchpad_content.clone();
         let blacklist = settings_mgr.settings.custom_privacy_blacklist.clone();
 
+        let policy_rules = db.list_app_policies().unwrap_or_default();
+        let app_policies = Arc::new(AppPolicyCache::from_rules(&policy_rules));
+        let known_source_apps = db.list_known_source_apps().unwrap_or_default();
+
         let mut clip_flow = ClipboardFlow::new();
         clip_flow.set_settings(settings_mgr.settings.clone());
         clip_flow.set_image_root(config.image_root.clone());
+        clip_flow.set_policy_cache(Some(Arc::clone(&app_policies)));
         let install_kind = std::env::current_exe()
             .ok()
             .and_then(|exe| exe.parent().map(detect_install_kind))
@@ -770,6 +781,10 @@ impl HostState {
             hwnd,
             settings_mgr,
             db: db.clone(),
+            app_policies,
+            policy_rules,
+            known_source_apps,
+            missing_file_ids: HashSet::new(),
             cards: Vec::new(),
             custom_tags: Vec::new(),
             stats: DbStats::default(),
@@ -872,6 +887,9 @@ impl HostState {
         state
             .pool
             .set_max_history_count(state.settings_mgr.settings.max_history_count);
+        state
+            .pool
+            .set_max_storage_mb(state.settings_mgr.settings.max_storage_mb);
         if settings_dirty_for_dpapi {
             if let Err(err) = state.save_settings_protected() {
                 state.pending_startup_toast = Some(format!(
@@ -961,7 +979,31 @@ impl HostState {
             return;
         };
         self.cards = items.iter().map(card_view_item).collect();
+        self.missing_file_ids.clear();
+        for card in &self.cards {
+            if card.is_file() {
+                let any_exists = card
+                    .content
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .any(|p| std::path::Path::new(p).exists());
+                if !any_exists {
+                    self.missing_file_ids.insert(card.id);
+                }
+            }
+        }
         self.clamp_selection();
+    }
+
+    pub fn refresh_app_policies(&mut self) {
+        if let Ok(rules) = self.db.list_app_policies() {
+            self.app_policies.replace_all(&rules);
+            self.policy_rules = rules;
+        }
+        if let Ok(apps) = self.db.list_known_source_apps() {
+            self.known_source_apps = apps;
+        }
     }
 
     pub fn refresh_tags(&mut self) {
@@ -1107,6 +1149,7 @@ impl HostState {
             self.drag_start = None;
         }
         self.revealed_masks.retain(|id| !removed.contains(id));
+        self.missing_file_ids.retain(|id| !removed.contains(id));
         self.paste_queue.retain(|card| !removed.contains(&card.id));
         self.external_batch_items
             .retain(|card| !removed.contains(&card.id));
@@ -1134,6 +1177,7 @@ impl HostState {
         self.multi_select_mode = false;
         self.drag_start = None;
         self.revealed_masks.clear();
+        self.missing_file_ids.clear();
         self.paste_queue.clear();
         self.external_batch_items.clear();
         self.external_batch_active = false;
@@ -1314,6 +1358,9 @@ impl HostState {
                 deduplicated,
             } => {
                 self.reload_all();
+                if let Ok(apps) = self.db.list_known_source_apps() {
+                    self.known_source_apps = apps;
+                }
                 if let Ok(Some(item)) = self.db.get_item_by_id(item_id) {
                     let card = card_view_item(&item);
                     let mut played_cue = false;
@@ -1472,6 +1519,7 @@ impl HostState {
 
     /// Builds the immutable render model for the frozen view layer.
     pub fn render_model(&self, caret_anchor_dip: (f32, f32)) -> UiRenderModel<'_> {
+        crate::views::widgets::set_missing_file_ids(&self.missing_file_ids);
         let settings: &AppSettings = &self.settings_mgr.settings;
         let lan = if self.lan.running || !self.lan.url.is_empty() || self.lan.qr.is_some() {
             Some(LanView {

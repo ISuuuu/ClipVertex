@@ -42,7 +42,9 @@ use crate::gfx::{GfxContext, LayeredSurface};
 use crate::host::commands;
 use crate::host::state::HostState;
 use crate::host::types::{SWITCH_ANIM_INTERVAL_MS, TIMER_SWITCH_ANIM};
-use crate::views::settings_view::{render_settings_window, SETTINGS_WIN_DIP_H, SETTINGS_WIN_DIP_W};
+use crate::views::settings_view::{
+    render_settings_window_with_policies, SETTINGS_WIN_DIP_H, SETTINGS_WIN_DIP_W,
+};
 
 static SETTINGS_CLASS: Once = Once::new();
 const SETTINGS_CLASS_NAME: PCWSTR = w!("ClipVertexSettingsWindow");
@@ -328,7 +330,16 @@ fn paint_settings_window_inner(state: &mut HostState, allow_scroll_clamp_repaint
         if surf.ensure_size(px_w, px_h).is_ok() {
             let model = state.render_model(caret);
             let res = surf.render_and_present(hwnd, &gfx, &mut thumbs, dpi, |canvas| {
-                render_settings_window(canvas, &model, &mut layout, dip_w, dip_h, hover);
+                render_settings_window_with_policies(
+                    canvas,
+                    &model,
+                    &mut layout,
+                    dip_w,
+                    dip_h,
+                    hover,
+                    &state.policy_rules,
+                    &state.known_source_apps,
+                );
             });
             if res.is_err() {
                 thumbs.clear();
