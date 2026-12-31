@@ -300,6 +300,7 @@ impl TemplateDialogResult {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CardMenuChoice {
     Copy,
+    CopySingleLine,
     PastePlain,
     OpenUrl,
     RevealInExplorer,

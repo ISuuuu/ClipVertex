@@ -52,6 +52,7 @@ const CMD_EDIT_NOTE: u32 = 1014;
 const CMD_REVEAL_EXPLORER: u32 = 1015;
 const CMD_SAVE_IMAGE_PNG: u32 = 1016;
 const CMD_SEND_EMAIL: u32 = 1017;
+const CMD_COPY_SINGLE_LINE: u32 = 1018;
 const CMD_TAG_BASE: u32 = 2000;
 
 const DELETE_TAG_CMD: u32 = 4001;
@@ -117,17 +118,15 @@ fn decode_tag_command(command: u32, tags: &[CustomTagItem]) -> Option<CardMenuCh
     }
 }
 
-/// Shows the main card context menu. `None` means the user dismissed it.
-pub fn show_card_context_menu(
-    hwnd: HWND,
+fn populate_card_context_menu(
+    menu: &OwnedMenu,
     lang: &str,
     card: &CardViewItem,
     tags: &[CustomTagItem],
     in_queue: bool,
     auto_mask: bool,
     is_revealed: bool,
-) -> MenuOutcome {
-    let menu = OwnedMenu::new()?;
+) {
     let meta = analyze_card_meta(&card.content, card.is_image(), card.is_file());
     // The mask toggle stays available while revealed so the user can hide it
     // again; only the label depends on the current state.
@@ -135,6 +134,7 @@ pub fn show_card_context_menu(
 
     menu.append_item(CMD_COPY, tr(lang, "MenuCopy"), None);
     if !card.is_image() && !card.is_file() {
+        menu.append_item(CMD_COPY_SINGLE_LINE, tr(lang, "MenuCopySingleLine"), None);
         menu.append_item(CMD_PASTE_PLAIN, tr(lang, "MenuPastePlainText"), None);
     }
     if meta.extracted_url.is_some() {
@@ -195,10 +195,13 @@ pub fn show_card_context_menu(
 
     menu.append_separator();
     menu.append_item(CMD_DELETE, tr(lang, "MenuDelete"), None);
+}
 
-    match track_at_cursor(&menu, hwnd) {
+fn decode_card_command(command: u32, tags: &[CustomTagItem]) -> MenuOutcome {
+    match command {
         0 => None,
         CMD_COPY => Some(CardMenuChoice::Copy),
+        CMD_COPY_SINGLE_LINE => Some(CardMenuChoice::CopySingleLine),
         CMD_PASTE_PLAIN => Some(CardMenuChoice::PastePlain),
         CMD_OPEN_URL => Some(CardMenuChoice::OpenUrl),
         CMD_REVEAL_EXPLORER => Some(CardMenuChoice::RevealInExplorer),
@@ -215,6 +218,21 @@ pub fn show_card_context_menu(
         CMD_DELETE => Some(CardMenuChoice::Delete),
         other => decode_tag_command(other, tags),
     }
+}
+
+/// Shows the main card context menu. `None` means the user dismissed it.
+pub fn show_card_context_menu(
+    hwnd: HWND,
+    lang: &str,
+    card: &CardViewItem,
+    tags: &[CustomTagItem],
+    in_queue: bool,
+    auto_mask: bool,
+    is_revealed: bool,
+) -> MenuOutcome {
+    let menu = OwnedMenu::new()?;
+    populate_card_context_menu(&menu, lang, card, tags, in_queue, auto_mask, is_revealed);
+    decode_card_command(track_at_cursor(&menu, hwnd), tags)
 }
 
 /// Shows the standalone "assign tag" menu for a card (with current checkmark,
@@ -437,5 +455,46 @@ mod tests {
             CMD_CLEAR_TAG
         );
         assert_eq!(unsafe { GetMenuItemID(full_menu.as_raw(), 5) }, CMD_NEW_TAG);
+    }
+
+    fn menu_ids(menu: &OwnedMenu) -> Vec<u32> {
+        let count = unsafe { GetMenuItemCount(menu.as_raw()) }.max(0);
+        (0..count)
+            .map(|idx| unsafe { GetMenuItemID(menu.as_raw(), idx) })
+            .collect()
+    }
+
+    #[test]
+    fn card_context_menu_includes_copy_single_line_for_text_and_code_only() {
+        for (item_type, lang) in [
+            (ItemType::Text, "zh-CN"),
+            (ItemType::Text, "en-US"),
+            (ItemType::Code, "zh-CN"),
+            (ItemType::Code, "en-US"),
+        ] {
+            let mut card = test_card("");
+            card.item_type = item_type;
+            let menu = OwnedMenu::new().expect("popup menu");
+            populate_card_context_menu(&menu, lang, &card, &[], false, false, false);
+            assert_eq!(
+                unsafe { GetMenuItemID(menu.as_raw(), 1) },
+                CMD_COPY_SINGLE_LINE
+            );
+            assert_eq!(menu_label(&menu, 1), tr(lang, "MenuCopySingleLine"));
+            assert_eq!(unsafe { GetMenuItemID(menu.as_raw(), 2) }, CMD_PASTE_PLAIN);
+        }
+
+        for item_type in [ItemType::Image, ItemType::File] {
+            let mut card = test_card("");
+            card.item_type = item_type;
+            let menu = OwnedMenu::new().expect("popup menu");
+            populate_card_context_menu(&menu, "zh-CN", &card, &[], false, false, false);
+            assert!(!menu_ids(&menu).contains(&CMD_COPY_SINGLE_LINE));
+        }
+
+        assert_eq!(
+            decode_card_command(CMD_COPY_SINGLE_LINE, &[]),
+            Some(CardMenuChoice::CopySingleLine)
+        );
     }
 }

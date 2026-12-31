@@ -327,6 +327,38 @@ pub fn normalize_plain_text(raw: &str) -> String {
     s.trim().to_string()
 }
 
+pub fn normalize_single_line_text(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let normalized = raw
+        .replace("\r\n", "\n")
+        .replace(['\r', '\u{2028}', '\u{2029}'], "\n");
+    let raw_lines: Vec<&str> = normalized.split('\n').collect();
+    let Some(last_non_empty_idx) = raw_lines.iter().rposition(|line| !line.trim().is_empty())
+    else {
+        return String::new();
+    };
+
+    let mut parts: Vec<&str> = Vec::with_capacity(raw_lines.len());
+    for (idx, line) in raw_lines.into_iter().enumerate() {
+        let mut segment = line.trim_end_matches([' ', '\t']);
+        if idx < last_non_empty_idx {
+            if let Some(without_cont) = segment.strip_suffix(['\\', '`', '^']) {
+                if without_cont.ends_with([' ', '\t']) {
+                    segment = without_cont;
+                }
+            }
+        }
+        let trimmed = segment.trim();
+        if !trimmed.is_empty() {
+            parts.push(trimmed);
+        }
+    }
+
+    parts.join(" ")
+}
+
 pub fn detect_is_code(text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -645,5 +677,50 @@ mod tests {
         let fallback = middle_truncate_filename(long_ext, 10);
         assert_eq!(fallback.chars().count(), 10);
         assert!(fallback.contains("..."));
+    }
+
+    #[test]
+    fn normalize_single_line_text_handles_continuations_and_preserves_quotes() {
+        // Bash line continuation with CRLF, trailing spaces, indentation, and blank-ish continuation line
+        let bash = "git commit \\\r\n  -m \"fix:  indent\" \\   \n  \\\n  --amend";
+        assert_eq!(
+            normalize_single_line_text(bash),
+            "git commit -m \"fix:  indent\" --amend"
+        );
+
+        // PowerShell backtick and CMD caret continuations
+        let ps = "git log `\n  --oneline `\t\n  -n 5";
+        assert_eq!(normalize_single_line_text(ps), "git log --oneline -n 5");
+
+        let cmd = "git push ^\r\n  origin main ^ \r\n  --force-with-lease";
+        assert_eq!(
+            normalize_single_line_text(cmd),
+            "git push origin main --force-with-lease"
+        );
+
+        // Plain newlines, blank lines, and Unicode line separators
+        assert_eq!(
+            normalize_single_line_text("  line1\r\n\r\n\tline2\rline3\u{2028}line4\u{2029}line5  "),
+            "line1 line2 line3 line4 line5"
+        );
+
+        // Preserves Windows trailing backslash, escaped backslash, and trailing continuation on last non-empty line
+        assert_eq!(
+            normalize_single_line_text("dir C:\\Users\\demo\\\necho next"),
+            "dir C:\\Users\\demo\\ echo next"
+        );
+        assert_eq!(
+            normalize_single_line_text("echo \\\\\nnext"),
+            "echo \\\\ next"
+        );
+        assert_eq!(
+            normalize_single_line_text("git status \\\n\n  "),
+            "git status \\"
+        );
+
+        // Empty, whitespace-only, and single-line inputs
+        assert_eq!(normalize_single_line_text(""), "");
+        assert_eq!(normalize_single_line_text("   \r\n\t\n  "), "");
+        assert_eq!(normalize_single_line_text("  git status  "), "git status");
     }
 }

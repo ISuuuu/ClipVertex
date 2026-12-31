@@ -216,10 +216,12 @@ fn lookup_zh(key: &str) -> Option<&'static str> {
         "BackdropAcrylic" => "亚克力",
         "ChkSoundEffects" => "交互提示音",
         "MenuPastePlainText" => "纯文本贴入",
+        "MenuCopySingleLine" => "复制为一行",
         "MenuOpenUrl" => "打开链接",
         "MenuFormatJson" => "格式化 JSON",
         "MenuPinScreen" => "钉在屏幕上",
         "ToastPlainPasted" => "已纯文本贴入",
+        "ToastSingleLineCopied" => "已复制为一行",
         "ToastJsonFormatted" => "已复制格式化 JSON",
         "ToastUrlOpened" => "已打开链接",
         "ToastPinOpened" => "已固定到屏幕",
@@ -578,10 +580,12 @@ fn lookup_en(key: &str) -> Option<&'static str> {
         "BackdropAcrylic" => "Acrylic",
         "ChkSoundEffects" => "Sound cues",
         "MenuPastePlainText" => "Paste plain text",
+        "MenuCopySingleLine" => "Copy as single line",
         "MenuOpenUrl" => "Open URL",
         "MenuFormatJson" => "Format JSON",
         "MenuPinScreen" => "Pin to screen",
         "ToastPlainPasted" => "Pasted plain",
+        "ToastSingleLineCopied" => "Copied as single line",
         "ToastJsonFormatted" => "JSON formatted",
         "ToastUrlOpened" => "Opened URL",
         "ToastPinOpened" => "Pinned to screen",
@@ -934,5 +938,16 @@ mod tests {
             assert!(!zh.is_empty() && zh != key, "missing zh for {key}");
             assert!(!en.is_empty() && en != key, "missing en for {key}");
         }
+    }
+
+    #[test]
+    fn copy_single_line_keys_are_translated() {
+        assert_eq!(tr("zh-CN", "MenuCopySingleLine"), "复制为一行");
+        assert_eq!(tr("zh-CN", "ToastSingleLineCopied"), "已复制为一行");
+        assert_eq!(tr("en-US", "MenuCopySingleLine"), "Copy as single line");
+        assert_eq!(
+            tr("en-US", "ToastSingleLineCopied"),
+            "Copied as single line"
+        );
     }
 }

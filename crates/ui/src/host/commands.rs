@@ -11,7 +11,9 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 
-use domain::card_meta::{analyze_card_meta, normalize_plain_text, try_format_json};
+use domain::card_meta::{
+    analyze_card_meta, normalize_plain_text, normalize_single_line_text, try_format_json,
+};
 use domain::cvbak::FullBackupInfo;
 use domain::diagnostics::{build_diagnostic_report, format_diagnostic_report_json};
 use domain::i18n::{tr, tr_fmt1, tr_fmt2, tr_fmt3};
@@ -136,8 +138,24 @@ fn prompt_values(
     result.confirmed.then_some(Some(result.values))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextCopyMode {
+    Default,
+    PlainText,
+    SingleLine,
+}
+
 /// Copies a card to the clipboard (expanding macros and template prompts).
 pub(crate) fn copy_card(host: &Rc<RefCell<HostState>>, id: i64, plain: bool) {
+    let mode = if plain {
+        TextCopyMode::PlainText
+    } else {
+        TextCopyMode::Default
+    };
+    copy_card_with_mode(host, id, mode);
+}
+
+fn copy_card_with_mode(host: &Rc<RefCell<HostState>>, id: i64, mode: TextCopyMode) {
     let _modal = begin_modal(host);
     let snapshot = {
         let Ok(guard) = host.try_borrow() else {
@@ -162,7 +180,7 @@ pub(crate) fn copy_card(host: &Rc<RefCell<HostState>>, id: i64, plain: bool) {
     let state = &mut *guard;
     let item = to_item(&card);
     let ok = if item.is_image() || item.is_file() {
-        copy_item_to_clipboard_synced(state, &item, plain)
+        copy_item_to_clipboard_synced(state, &item, mode != TextCopyMode::Default)
     } else {
         let prior = if contains_macro(&item.content) {
             get_clipboard_text()
@@ -175,23 +193,32 @@ pub(crate) fn copy_card(host: &Rc<RefCell<HostState>>, id: i64, plain: bool) {
             input_values.as_ref(),
             &state.lang,
         );
-        if plain {
-            text = normalize_plain_text(&text);
-            state.clip_flow.copy_text(&text)
-        } else if let Some((rich_fmt, rich_content)) = load_rich_payload(state, item.id) {
-            let copied = copy_text_with_rich(
-                &text,
-                &rich_fmt,
-                &rich_content,
-                false,
-                state.clip_flow.guard(),
-            );
-            if copied {
-                state.clip_flow.sync_clipboard_sequence();
+        match mode {
+            TextCopyMode::SingleLine => {
+                text = normalize_single_line_text(&text);
+                state.clip_flow.copy_text(&text)
             }
-            copied
-        } else {
-            state.clip_flow.copy_text(&text)
+            TextCopyMode::PlainText => {
+                text = normalize_plain_text(&text);
+                state.clip_flow.copy_text(&text)
+            }
+            TextCopyMode::Default => {
+                if let Some((rich_fmt, rich_content)) = load_rich_payload(state, item.id) {
+                    let copied = copy_text_with_rich(
+                        &text,
+                        &rich_fmt,
+                        &rich_content,
+                        false,
+                        state.clip_flow.guard(),
+                    );
+                    if copied {
+                        state.clip_flow.sync_clipboard_sequence();
+                    }
+                    copied
+                } else {
+                    state.clip_flow.copy_text(&text)
+                }
+            }
         }
     };
     if ok {
@@ -201,7 +228,11 @@ pub(crate) fn copy_card(host: &Rc<RefCell<HostState>>, id: i64, plain: bool) {
         if state.settings_mgr.settings.copy_then_hide && !state.is_pinned {
             state.hide_window_immediate();
         } else {
-            let message = tr(&state.lang, "ToastCopied").to_string();
+            let key = match mode {
+                TextCopyMode::SingleLine => "ToastSingleLineCopied",
+                TextCopyMode::PlainText | TextCopyMode::Default => "ToastCopied",
+            };
+            let message = tr(&state.lang, key).to_string();
             state.set_toast(message);
         }
     }
@@ -478,6 +509,7 @@ fn open_card_menu(host: &Rc<RefCell<HostState>>, id: i64) {
     };
     match choice {
         CardMenuChoice::Copy => copy_card(host, id, false),
+        CardMenuChoice::CopySingleLine => copy_card_with_mode(host, id, TextCopyMode::SingleLine),
         CardMenuChoice::PastePlain => paste_card(host, id, true),
         CardMenuChoice::EditNote => edit_card_note(host, id),
         CardMenuChoice::SaveImageAsPng => save_card_image_as_png(host, id),
@@ -2052,6 +2084,7 @@ fn copy_multi_borrowed(state: &mut HostState, paste: bool) {
 fn apply_card_choice(state: &mut HostState, id: i64, choice: CardMenuChoice) {
     match choice {
         CardMenuChoice::Copy
+        | CardMenuChoice::CopySingleLine
         | CardMenuChoice::PastePlain
         | CardMenuChoice::EditNote
         | CardMenuChoice::SaveImageAsPng
